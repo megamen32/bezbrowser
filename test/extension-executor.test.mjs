@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createExecutor } from '../extension/executor.js';
+import { deferred, mockChrome, until } from './extension-fixtures.mjs';
+
+function setup(options = {}) {
+  const mock = mockChrome(options);
+  const executor = createExecutor({ chrome: mock.chrome, now: options.now ?? (() => 1000) });
+  const connection = executor.createConnection('epoch-1', () => true);
+  const lease = { tabId: 1, leaseId: 'lease-1', fence: 1, expiresAt: 10000 };
+  executor.updateLease(connection, lease);
+  let sequence = 0;
+  const command = (operation, args = {}, overrides = {}) => ({ type: 'command', id: `c-${++sequence}`,
+    epoch: connection.epoch, operation, args: { tabId: 1, ...args }, lease, ...overrides });
+  return { ...mock, executor, connection, lease, command };
+}
+
+test('handoff interrupts remaining click steps and waits for the old accepted CDP call', async t => {
+  const evaluation = deferred();
+  const s = setup({ sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? evaluation.promise : {} });
+  t.after(() => s.executor.dispose());
+  const old = s.executor.execute(s.command('click', { selector: '#submit' }), s.connection);
+  const oldRejected = assert.rejects(old, { code: 'LEASE_LOST' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
+  const nextLease = { ...s.lease, leaseId: 'lease-2', fence: 2 };
+  s.executor.updateLease(s.connection, nextLease);
+  const next = s.executor.execute(s.command('navigate', { url: 'https://next.test/' }, { lease: nextLease }), s.connection);
+  assert.equal(s.calls.some(call => call.args[1] === 'Page.navigate'), false);
+  evaluation.resolve({ result: { value: { x: 15, y: 30 } } });
+  await oldRejected;
+  await next;
+  assert.equal(s.calls.some(call => call.args[1]?.startsWith?.('Input.')), false);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Page.navigate').length, 1);
+});
+
+test('two tabs run independently while a second command on one tab waits', async t => {
+  const first = deferred(); const second = deferred();
+  const s = setup({ sendCommand: async (target, method) => method === 'Runtime.evaluate'
+    ? (target.tabId === 1 ? first.promise : second.promise) : {} });
+  t.after(() => s.executor.dispose());
+  const lease2 = { ...s.lease, tabId: 2, leaseId: 'tab-2' };
+  s.executor.updateLease(s.connection, lease2);
+  const a = s.executor.execute(s.command('evaluate', { expression: '1' }), s.connection);
+  const b = s.executor.execute(s.command('evaluate', { tabId: 2, expression: '2' }, { lease: lease2 }), s.connection);
+  const later = s.executor.execute(s.command('navigate', { url: 'https://later.test/' }), s.connection);
+  await until(() => s.calls.filter(call => call.args[1] === 'Runtime.evaluate').length === 2);
+  assert.equal(s.calls.some(call => call.args[1] === 'Page.navigate'), false);
+  second.resolve({ result: { value: 2 } }); await b;
+  first.resolve({ result: { value: 1 } }); await a; await later;
+});
+
+test('new connection epoch prevents old in-flight multi-step mutation from continuing', async t => {
+  const pending = deferred();
+  const s = setup({ sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? pending.promise : {} });
+  t.after(() => s.executor.dispose());
+  const old = s.executor.execute(s.command('type', { selector: '#input', text: 'old' }), s.connection);
+  const rejected = assert.rejects(old, { code: 'STALE_EPOCH' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
+  s.executor.createConnection('epoch-2', () => true);
+  pending.resolve({ result: { value: true } });
+  await rejected;
+  assert.equal(s.calls.some(call => call.args[1] === 'Input.insertText'), false);
+});
+
+test('revoked same-fence lease cannot be resurrected; renewal extends current authority', async t => {
+  let clock = 1000;
+  const s = setup({ now: () => clock }); t.after(() => s.executor.dispose());
+  s.executor.updateLease(s.connection, { ...s.lease, expiresAt: 0 });
+  assert.equal(s.executor.updateLease(s.connection, s.lease), false);
+  await assert.rejects(s.executor.execute(s.command('navigate', { url: 'https://x.test' }), s.connection), { code: 'LEASE_EXPIRED' });
+  const renewed = { ...s.lease, fence: 2, expiresAt: 30000 };
+  s.executor.updateLease(s.connection, renewed);
+  clock = 12000;
+  await s.executor.execute(s.command('navigate', { url: 'https://x.test' }, { lease: { ...renewed, expiresAt: 10000 } }), s.connection);
+});
+
+test('expiry and cancellation are checked after the queue before another mutation', async t => {
+  const pending = deferred(); let clock = 1000;
+  const s = setup({ now: () => clock, sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? pending.promise : {} });
+  t.after(() => s.executor.dispose());
+  const active = s.executor.execute(s.command('evaluate', { expression: 'work()' }), s.connection);
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
+  const cancelled = s.command('tabs.close');
+  const queued = s.executor.execute(cancelled, s.connection);
+  const rejected = assert.rejects(queued, { code: 'CANCELLED' });
+  s.executor.cancel(s.connection, cancelled.id);
+  clock = 11000;
+  pending.resolve({ result: { value: true } }); await active; await rejected;
+  assert.equal(s.calls.some(call => call.api === 'tabs.remove'), false);
+  await assert.rejects(s.executor.execute(s.command('tabs.update', { update: { pinned: true } }), s.connection), { code: 'LEASE_EXPIRED' });
+});
+
+test('raw CDP child sessions, extension uninstall and all tab operations have no custom human gate', async t => {
+  const s = setup(); t.after(() => s.executor.dispose());
+  await s.executor.execute(s.command('cdp', { method: 'Target.createTarget', params: { url: 'about:blank' }, sessionId: 'child-1' }), s.connection);
+  assert.deepEqual(s.calls.find(call => call.args[1] === 'Target.createTarget').args[0], { tabId: 1, sessionId: 'child-1' });
+  await s.executor.execute(s.command('extensions.uninstall', { extensionId: 'example-extension' }), s.connection);
+  assert.equal(s.calls.some(call => call.api === 'management.uninstall'), true);
+  await s.executor.execute(s.command('tabs.close'), s.connection);
+  assert.equal(s.calls.some(call => call.api === 'tabs.remove'), true);
+});
+
+test('keypress cleanup follows cancellation but does not cross a lease handoff', async t => {
+  const keyDown = deferred();
+  const s = setup({ sendCommand: async (_target, method, params) =>
+    method === 'Input.dispatchKeyEvent' && params.type === 'keyDown' ? keyDown.promise : {} });
+  t.after(() => s.executor.dispose());
+  const command = s.command('key', { key: 'Control+A' });
+  const pending = s.executor.execute(command, s.connection);
+  const rejected = assert.rejects(pending, { code: 'CANCELLED' });
+  await until(() => s.calls.some(call => call.args[2]?.type === 'keyDown'));
+  s.executor.cancel(s.connection, command.id);
+  keyDown.resolve({}); await rejected;
+  const events = s.calls.filter(call => call.args[1] === 'Input.dispatchKeyEvent').map(call => call.args[2]);
+  assert.deepEqual(events.map(value => value.type), ['keyDown', 'keyUp']);
+  assert.equal(events[0].modifiers, 2);
+});
+
+test('snapshots bound accessibility output and full-page capture uses CSS metrics', async t => {
+  const s = setup({ sendCommand: async (_target, method) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes: Array.from({ length: 600 }, (_, i) =>
+      ({ nodeId: String(i), role: { value: 'button' }, name: { value: 'x'.repeat(5000) } })) };
+    if (method === 'Runtime.evaluate') return { result: { value: { url: 'https://x.test', title: 'X' } } };
+    if (method === 'Page.getLayoutMetrics') return { cssContentSize: { x: 0, y: 0, width: 800, height: 1600 } };
+    if (method === 'Page.captureScreenshot') return { data: 'base64-test' };
+    return {};
+  } }); t.after(() => s.executor.dispose());
+  const snapshot = await s.executor.execute(s.command('snapshot'), s.connection);
+  assert.equal(snapshot.truncated, true);
+  assert.ok(JSON.stringify(snapshot).length < 205000);
+  const screenshot = await s.executor.execute(s.command('screenshot', { fullPage: true }), s.connection);
+  assert.equal(screenshot.data, 'base64-test');
+  assert.deepEqual(s.calls.find(call => call.args[1] === 'Page.captureScreenshot').args[2].clip,
+    { x: 0, y: 0, width: 800, height: 1600, scale: 1 });
+});

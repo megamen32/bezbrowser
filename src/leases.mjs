@@ -1,0 +1,165 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+
+export class BrowserError extends Error {
+  constructor(code, message, details = {}) {
+    super(message); this.name = 'BrowserError'; this.code = code; this.details = details;
+  }
+}
+
+export const fail = (code, message, details) => { throw new BrowserError(code, message, details); };
+const tokenEqual = (a, b) => typeof a === 'string' && typeof b === 'string' &&
+  Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+export class LeaseStore {
+  constructor(stateDir, { now = Date.now } = {}) {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    this.now = now;
+    this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+      CREATE TABLE IF NOT EXISTS leases (
+        browser_id TEXT NOT NULL, tab_id INTEGER NOT NULL, lease_id TEXT NOT NULL,
+        fence INTEGER NOT NULL, principal TEXT NOT NULL, owner_label TEXT NOT NULL,
+        expires_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL,
+        PRIMARY KEY(browser_id,tab_id));
+      CREATE TABLE IF NOT EXISTS commands (
+        id TEXT PRIMARY KEY, request_id TEXT, request_hash TEXT, principal TEXT NOT NULL,
+        browser_id TEXT NOT NULL, tab_id INTEGER, operation TEXT NOT NULL,
+        task_id TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, result_json TEXT, error_json TEXT, connection_epoch TEXT);
+      CREATE UNIQUE INDEX IF NOT EXISTS command_request ON commands(principal,request_id)
+        WHERE request_id IS NOT NULL;`);
+    if (!this.db.prepare('PRAGMA table_info(commands)').all().some(column => column.name === 'connection_epoch'))
+      this.db.exec('ALTER TABLE commands ADD COLUMN connection_epoch TEXT');
+    const error = JSON.stringify({ code: 'OUTCOME_UNKNOWN', message: 'Server restarted after dispatch; inspect the browser before retrying.', details: { outcomeUnknown: true } });
+    this.db.prepare("UPDATE commands SET status='unknown',updated_at=?,error_json=? WHERE status='sent'").run(now(), error);
+  }
+
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result = fn(); this.db.exec('COMMIT'); return result; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  row(browserId, tabId) {
+    return this.db.prepare('SELECT * FROM leases WHERE browser_id=? AND tab_id=?').get(browserId, tabId);
+  }
+
+  publicLease(row, includeToken = true) {
+    if (!row) return null;
+    return { browserId: row.browser_id, tabId: row.tab_id, ...(includeToken ? { leaseId: row.lease_id } : {}),
+      fence: row.fence, owner: row.owner_label, expiresAt: row.expires_at, ttlMs: row.ttl_ms };
+  }
+
+  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = 300000, leaseId, force = false }) {
+    if (!Number.isSafeInteger(tabId) || tabId < 0) fail('INVALID_TAB', 'tabId must be a nonnegative integer.');
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
+    return this.transaction(() => {
+      const current = this.row(browserId, tabId);
+      const same = current && tokenEqual(current.lease_id, leaseId) && current.principal === principal;
+      if (current?.expires_at > this.now() && !same && !force)
+        fail('TAB_LEASED', 'This tab has an active lease. Use its leaseId, wait for expiry, or explicitly request force:true.', this.publicLease(current, false));
+      const next = {
+        browser_id: browserId, tab_id: tabId,
+        lease_id: same && current.expires_at > this.now() ? current.lease_id : randomUUID(),
+        fence: same && current.expires_at > this.now() ? current.fence : (current?.fence ?? 0) + 1,
+        principal, owner_label: owner || (same ? current.owner_label : principal),
+        expires_at: this.now() + ttlMs, ttl_ms: ttlMs,
+      };
+      this.db.prepare(`INSERT INTO leases VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(browser_id,tab_id) DO UPDATE SET lease_id=excluded.lease_id,
+        fence=excluded.fence,principal=excluded.principal,owner_label=excluded.owner_label,
+        expires_at=excluded.expires_at,ttl_ms=excluded.ttl_ms`).run(
+        next.browser_id, next.tab_id, next.lease_id, next.fence, next.principal,
+        next.owner_label, next.expires_at, next.ttl_ms);
+      return this.publicLease(next);
+    });
+  }
+
+  check({ browserId, tabId, leaseId, principal = 'owner', renew = true }) {
+    return this.transaction(() => {
+      const current = this.row(browserId, tabId);
+      if (!current || !tokenEqual(current.lease_id, leaseId) || current.principal !== principal)
+        fail('LEASE_REQUIRED', 'Claim this exact tab and supply its leaseId.', { browserId, tabId });
+      if (current.expires_at <= this.now()) fail('LEASE_EXPIRED', 'The tab lease has expired. Claim it again.', this.publicLease(current, false));
+      if (renew) {
+        current.expires_at = this.now() + current.ttl_ms;
+        this.db.prepare('UPDATE leases SET expires_at=? WHERE browser_id=? AND tab_id=? AND fence=?')
+          .run(current.expires_at, browserId, tabId, current.fence);
+      }
+      return this.publicLease(current);
+    });
+  }
+
+  release({ browserId, tabId, leaseId, principal = 'owner' }) {
+    return this.transaction(() => {
+      const current = this.row(browserId, tabId);
+      if (!current || !tokenEqual(current.lease_id, leaseId) || current.principal !== principal)
+        fail('LEASE_REQUIRED', 'The current leaseId is required to release a tab.', { browserId, tabId });
+      current.expires_at = 0; current.fence++;
+      this.db.prepare('UPDATE leases SET expires_at=0,fence=? WHERE browser_id=? AND tab_id=?')
+        .run(current.fence, browserId, tabId);
+      return this.publicLease(current);
+    });
+  }
+
+  revokeTab(browserId, tabId) {
+    const current = this.row(browserId, tabId);
+    if (!current) return null;
+    this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE browser_id=? AND tab_id=?').run(browserId, tabId);
+    return this.publicLease(this.row(browserId, tabId));
+  }
+
+  revokeBrowser(browserId) {
+    if (browserId) this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE browser_id=? AND expires_at>0').run(browserId);
+    else this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE expires_at>0').run();
+  }
+
+  list(browserId) {
+    const rows = browserId ? this.db.prepare('SELECT * FROM leases WHERE browser_id=?').all(browserId)
+      : this.db.prepare('SELECT * FROM leases').all();
+    return rows.filter(row => row.expires_at > this.now()).map(row => this.publicLease(row, false));
+  }
+
+  owned(browserId, tabId, principal) {
+    const row = this.row(browserId, tabId);
+    return row && row.principal === principal && row.expires_at > this.now() ? this.publicLease(row) : null;
+  }
+
+  commandStart({ id, requestId, requestHash, principal = 'owner', browserId, tabId, operation, taskId, connectionEpoch }) {
+    this.db.prepare(`INSERT INTO commands
+      (id,request_id,request_hash,principal,browser_id,tab_id,operation,task_id,status,created_at,updated_at,result_json,error_json,connection_epoch)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id, requestId ?? null, requestHash ?? null, principal, browserId, tabId ?? null,
+      operation, taskId ?? null, 'sent', this.now(), this.now(), null, null, connectionEpoch ?? null);
+  }
+
+  commandFinish(id, result, error) {
+    const status = error ? (error.code === 'OUTCOME_UNKNOWN' || error.details?.outcomeUnknown ? 'unknown' : 'failed') : 'completed';
+    this.db.prepare('UPDATE commands SET status=?,updated_at=?,result_json=?,error_json=? WHERE id=? AND status=\'sent\'')
+      .run(status, this.now(), result === undefined ? null : JSON.stringify(result), error ? JSON.stringify({ code: error.code || 'EXECUTOR_ERROR', message: error.message, details: error.details }) : null, id);
+  }
+
+  decodeCommand(row) {
+    return row && { commandId: row.id, requestId: row.request_id, requestHash: row.request_hash, principal: row.principal,
+      browserId: row.browser_id, tabId: row.tab_id, operation: row.operation, taskId: row.task_id,
+      connectionEpoch: row.connection_epoch,
+      status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+      result: row.result_json ? JSON.parse(row.result_json) : undefined,
+      error: row.error_json ? JSON.parse(row.error_json) : undefined };
+  }
+
+  commandGet(commandId, principal) {
+    const row = this.db.prepare('SELECT * FROM commands WHERE id=? AND principal=?').get(commandId, principal);
+    if (!row) fail('COMMAND_NOT_FOUND', 'No command receipt exists for this caller.', { commandId });
+    return this.decodeCommand(row);
+  }
+
+  commandFind(requestId, principal) {
+    return this.decodeCommand(this.db.prepare('SELECT * FROM commands WHERE request_id=? AND principal=?').get(requestId, principal));
+  }
+
+  close() { this.db.close(); }
+}

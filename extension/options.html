@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>bezbrowser</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <header><span class="mark">b</span><div><h1>bezbrowser</h1><p>Этот профиль Chrome и ваш MCP-сервер</p></div></header>
+    <section class="connection" aria-live="polite">
+      <span id="indicator" class="indicator"></span>
+      <div><strong id="state">Проверяем подключение</strong><p id="detail"></p></div>
+    </section>
+    <form id="settings">
+      <label for="serverUrl">Адрес сервера</label>
+      <input id="serverUrl" name="serverUrl" type="url" required spellcheck="false" placeholder="wss://browser.example.com/bridge">
+      <p class="hint">Для сервера на этом компьютере подходит ws://127.0.0.1:PORT/bridge.</p>
+      <label for="deviceKey">Ключ подключения</label>
+      <input id="deviceKey" name="deviceKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из установки bezbrowser-server-mcp">
+      <p id="keyHint" class="hint">Ключ хранится только в этом профиле Chrome.</p>
+      <label for="browserLabel">Название профиля</label>
+      <input id="browserLabel" name="browserLabel" maxlength="200" placeholder="Mac M1 · рабочий Chrome">
+      <div class="buttons"><button type="submit">Сохранить и подключить</button><button id="reconnect" type="button" class="secondary">Переподключить</button></div>
+      <p id="notice" role="status"></p>
+    </form>
+    <footer><span id="identity"></span><span id="version"></span></footer>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

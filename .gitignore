@@ -1,0 +1,8 @@
+node_modules/
+data/
+.state/
+dist/
+coverage/
+extension/bootstrap.json
+*.log
+.DS_Store

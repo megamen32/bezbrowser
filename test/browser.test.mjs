@@ -1,0 +1,162 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import { WebSocket } from 'ws';
+import { createBrowserService } from '../src/browser.mjs';
+import { LeaseStore } from '../src/leases.mjs';
+
+const key = 'a'.repeat(64);
+const proof = text => createHmac('sha256', key).update(text).digest('hex');
+
+async function fixture(t, handler) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'bezbrowser-core-'));
+  const service = createBrowserService({ stateDir, deviceKey: key, requestTimeoutMs: 3000 });
+  const http = createServer(); service.bridge.attach(http); http.listen(0, '127.0.0.1'); await once(http, 'listening');
+  let extension;
+  t.after(async () => { extension?.terminate(); await service.close(); await new Promise(r => http.close(r)); rmSync(stateDir, {recursive:true,force:true}); });
+  const frames = [];
+  async function connect(bootId = 'worker-1') {
+    const socket = new WebSocket(`ws://127.0.0.1:${http.address().port}/bridge`);
+    extension = socket;
+    let epoch; let nonce;
+    await new Promise((resolve, reject) => {
+      socket.on('error', reject);
+      socket.on('message', async raw => {
+        const frame = JSON.parse(raw); frames.push(frame);
+        if (frame.type === 'challenge') {
+          nonce = frame.nonce;
+          socket.send(JSON.stringify({ type:'hello',protocol:1,browserId:'test-browser',bootId,browserLabel:'fixture',extensionVersion:'0.1.0',
+            proof:proof(`bezbrowser:v1:${nonce}:test-browser:${bootId}`) }));
+        } else if (frame.type === 'welcome') {
+          epoch=frame.epoch;
+          assert.equal(frame.proof,proof(`bezbrowser:v1:welcome:${nonce}:test-browser:${bootId}:${epoch}`));
+          resolve();
+        } else if (frame.type === 'command') {
+          try {
+            let result;
+            if (frame.operation === 'tabs.list') result = [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'}];
+            else result = await handler(frame, socket);
+            if (result !== Symbol.for('no-response') && socket.readyState === WebSocket.OPEN)
+              socket.send(JSON.stringify({type:'result',id:frame.id,epoch:frame.epoch,result}));
+          } catch(error) { reject(error); }
+        } else if (frame.type === 'ping') socket.send(JSON.stringify({type:'pong',id:frame.id}));
+      });
+    });
+    return {extension,epoch};
+  }
+  await connect();
+  return {service,frames,connect,get extension(){return extension;}};
+}
+
+test('leases use durable generations and opaque tokens, and cannot be renewed after release', () => {
+  const dir=mkdtempSync(join(tmpdir(),'bezbrowser-lease-')); let now=10000;
+  const store=new LeaseStore(dir,{now:()=>now});
+  try {
+    const a=store.acquire({browserId:'b',tabId:1,principal:'a',ttlMs:1000});
+    assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'b'}),{code:'TAB_LEASED'});
+    const b=store.acquire({browserId:'b',tabId:1,principal:'b',force:true});
+    assert.ok(b.fence>a.fence); assert.notEqual(a.leaseId,b.leaseId);
+    assert.throws(()=>store.check({...a,principal:'a'}),{code:'LEASE_REQUIRED'});
+    const revoked=store.release({...b,principal:'b'}); assert.ok(revoked.fence>b.fence);
+    assert.throws(()=>store.check({...b,principal:'b'}),{code:'LEASE_EXPIRED'});
+    now+=100000;
+    const c=store.acquire({browserId:'b',tabId:1,principal:'a'});assert.ok(c.fence>revoked.fence);
+    assert.ok(!Object.hasOwn(store.list()[0],'leaseId'));
+  } finally {store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('independent tabs execute concurrently and foreign leases are rejected', async t => {
+  let running=0,maximum=0;
+  const f=await fixture(t,async frame=>{running++;maximum=Math.max(maximum,running);await new Promise(r=>setTimeout(r,30));running--;return {tabId:frame.args.tabId};});
+  const a=await f.service.callTool('browser_tab_claim',{tabId:1,owner:'a'},{principal:'a'});
+  const b=await f.service.callTool('browser_tab_claim',{tabId:2,owner:'b'},{principal:'b'});
+  await assert.rejects(f.service.callTool('browser_evaluate',{...{tabId:1,leaseId:a.leaseId},expression:'1'},{principal:'b'}),{code:'LEASE_REQUIRED'});
+  const results=await Promise.all([
+    f.service.callTool('browser_evaluate',{tabId:1,leaseId:a.leaseId,expression:'1'},{principal:'a'}),
+    f.service.callTool('browser_evaluate',{tabId:2,leaseId:b.leaseId,expression:'2'},{principal:'b'}),
+  ]);
+  assert.equal(maximum,2);assert.deepEqual(results.map(x=>x.tabId),[1,2]);
+});
+
+test('same tab operations serialize and a queued old lease is fenced on transfer', async t => {
+  let release,entered;
+  const gate=new Promise(r=>release=r);const started=new Promise(r=>entered=r);let actions=0;
+  const f=await fixture(t,async()=>{actions++;entered();await gate;return {ok:true};});
+  const a=await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  const first=f.service.callTool('browser_evaluate',{tabId:1,leaseId:a.leaseId,expression:'1'},{principal:'a'});await started;
+  const second=f.service.callTool('browser_evaluate',{tabId:1,leaseId:a.leaseId,expression:'2'},{principal:'a'});
+  const rejected=assert.rejects(second,{code:'LEASE_REQUIRED'});
+  const b=await f.service.callTool('browser_tab_claim',{tabId:1,force:true},{principal:'b'});
+  assert.ok(b.fence>a.fence);release();await first;await rejected;assert.equal(actions,1);
+});
+
+test('lost response is durable unknown and never automatically replayed', async t => {
+  let actions=0;
+  const f=await fixture(t,async(frame,socket)=>{actions++;socket.terminate();return Symbol.for('no-response');});
+  const lease=await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  let captured;
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),
+    error=>{captured=error;return error.code==='OUTCOME_UNKNOWN';});
+  const receipt=await f.service.callTool('browser_command_status',{commandId:captured.details.commandId},{principal:'a'});
+  assert.equal(receipt.status,'unknown');assert.equal(actions,1);
+  await f.connect();
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),{code:'LEASE_EXPIRED'});
+  assert.equal(actions,1);
+});
+
+test('profile administrative operations wait for tab actions and block new tab actions', async t => {
+  const order=[];let release,entered;
+  const gate=new Promise(r=>release=r);const started=new Promise(r=>entered=r);
+  const f=await fixture(t,async frame=>{order.push(frame.operation);if(frame.operation==='evaluate'&&frame.args.expression==='first'){entered();await gate;}return {ok:true};});
+  const lease=await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  const first=f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'first'},{principal:'a'});await started;
+  const admin=f.service.callTool('browser_extensions',{action:'disable',extensionId:'test-extension'},{principal:'a'});
+  const last=f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'last'},{principal:'a'});
+  release();await Promise.all([first,admin,last]);assert.deepEqual(order,['evaluate','extensions.enable','evaluate']);
+});
+
+test('a queued profile mutation cannot cross into a new browser connection', async t => {
+  let entered;
+  const started = new Promise(resolve => { entered = resolve; });
+  const operations = [];
+  const f = await fixture(t, async frame => {
+    operations.push(frame.operation);
+    if (frame.operation === 'evaluate') { entered(); return Symbol.for('no-response'); }
+    return { ok: true };
+  });
+  const lease = await f.service.callTool('browser_tab_claim', { tabId: 1 }, { principal: 'a' });
+  const first = f.service.callTool('browser_evaluate', { tabId: 1, leaseId: lease.leaseId, expression: 'first' }, { principal: 'a' });
+  const firstRejected = assert.rejects(first, { code: 'OUTCOME_UNKNOWN' });
+  await started;
+  const queued = f.service.callTool('browser_extensions', { action: 'disable', extensionId: 'test-extension' }, { principal: 'a' });
+  const queueRejected = assert.rejects(queued, { code: 'BROWSER_RECONNECTED' });
+  await f.connect('worker-2');
+  await Promise.all([firstRejected, queueRejected]);
+  assert.deepEqual(operations, ['evaluate']);
+});
+
+test('retrying a completed tab creation cannot lease a reused tab ID in a new connection', async t => {
+  let creates = 0;
+  const f = await fixture(t, async frame => {
+    assert.equal(frame.operation, 'tabs.create'); creates++;
+    return { tabId: 7, url: 'https://created.test' };
+  });
+  const args = { action: 'create', url: 'https://created.test', requestId: 'create-once' };
+  const first = await f.service.callTool('browser_tabs', args, { principal: 'a' });
+  const sameConnection = await f.service.callTool('browser_tabs', args, { principal: 'a' });
+  assert.equal(first.lease.leaseId, sameConnection.lease.leaseId);
+  await f.connect('worker-2');
+  await assert.rejects(f.service.callTool('browser_tabs', args, { principal: 'a' }), error => {
+    assert.equal(error.code, 'BROWSER_RECONNECTED');
+    assert.equal(error.details.historicalResult.tabId, 7);
+    assert.equal(error.details.dispatched, false);
+    return true;
+  });
+  assert.equal(creates, 1);
+  assert.equal(f.service.store.owned('test-browser', 7, 'a'), null);
+});

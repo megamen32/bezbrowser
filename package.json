@@ -1,0 +1,26 @@
+{
+  "name": "bezbrowser-server-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone browser MCP server with an outbound Chrome extension bridge, durable tasks, and tab leases",
+  "license": "MIT",
+  "engines": { "node": ">=22.13.0" },
+  "bin": { "bezbrowser-server-mcp": "src/cli.mjs" },
+  "scripts": {
+    "start": "node src/cli.mjs serve",
+    "test": "node --test test/*.test.mjs",
+    "test:mcp": "node --test test/mcp*.test.mjs test/tasks*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-tasks": "0.2.3",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "ajv": "8.17.1",
+    "ws": "^8.22.0",
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0"
+  }
+}

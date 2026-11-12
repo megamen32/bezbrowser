@@ -1,0 +1,33 @@
+import { createTransport } from './transport.js';
+import { RECONNECT_ALARM } from './common.js';
+
+const transport = createTransport();
+const start = () => { void transport.start().catch(() => {}); };
+
+chrome.runtime.onStartup.addListener(start);
+chrome.runtime.onInstalled.addListener(start);
+chrome.runtime.onExtensionLoaded?.addListener(start);
+chrome.runtime.onEnabled?.addListener(start);
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === RECONNECT_ALARM) transport.ensureConnected();
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && ['serverUrl', 'deviceKey', 'browserLabel'].some(key => key in changes)) {
+    void transport.reconfigure();
+  }
+});
+chrome.action.onClicked.addListener(() => { void chrome.runtime.openOptionsPage(); });
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id) return;
+  if (message?.type === 'bezbrowser.status') {
+    respond(transport.getStatus()); return;
+  }
+  if (message?.type === 'bezbrowser.reconnect') {
+    transport.reconnect().then(respond, () => respond({ state: 'error' }));
+    return true;
+  }
+});
+
+// Every service-worker activation can recover its connection, including restart
+// after suspension. Listener registration above is synchronous.
+start();

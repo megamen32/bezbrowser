@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, webcrypto } from 'node:crypto';
+import { createTransport } from '../extension/transport.js';
+import { normalizeServerUrl, hmacProof } from '../extension/common.js';
+import { FakeSocket, fakeTimers, mockChrome, deferred, until } from './extension-fixtures.mjs';
+
+const DEVICE_KEY = '00ffeeddccbbaa99887766554433221100-test-literal';
+const NONCE = Buffer.alloc(32, 7).toString('base64url');
+const sign = message => createHmac('sha256', DEVICE_KEY).update(message).digest('hex');
+
+async function setup(t, options = {}) {
+  FakeSocket.instances = [];
+  const mock = mockChrome({ stored: { serverUrl: 'wss://bezbrowser.test/bridge', deviceKey: DEVICE_KEY,
+    browserLabel: 'test', bootstrapInitialized: true, ...options.stored }, sendCommand: options.sendCommand });
+  const timers = fakeTimers();
+  const transport = createTransport({ chrome: mock.chrome, crypto: webcrypto, WebSocket: FakeSocket,
+    fetch: async () => ({ ok: false }), random: () => .5, ...timers });
+  t.after(() => transport.dispose());
+  await transport.start();
+  return { ...mock, timers, transport, socket: FakeSocket.instances.at(-1) };
+}
+
+async function authenticate(socket, epoch = 'epoch-1') {
+  socket.receive({ type: 'challenge', protocol: 1, nonce: NONCE });
+  await until(() => socket.sent.some(message => message.type === 'hello'));
+  const hello = socket.sent.find(message => message.type === 'hello');
+  assert.equal(hello.proof, sign(`bezbrowser:v1:${NONCE}:${hello.browserId}:${hello.bootId}`));
+  socket.receive({ type: 'welcome', protocol: 1, epoch,
+    proof: sign(`bezbrowser:v1:welcome:${NONCE}:${hello.browserId}:${hello.bootId}:${epoch}`) });
+  return hello;
+}
+
+test('literal UTF-8 device key authenticates both directions and heartbeat is application data', async t => {
+  const s = await setup(t);
+  const hello = await authenticate(s.socket);
+  await until(() => s.transport.getStatus().state === 'connected');
+  assert.equal(JSON.stringify(s.socket.sent).includes(DEVICE_KEY), false);
+  assert.equal('deviceKey' in s.transport.getStatus(), false);
+  assert.equal(s.storage.browserId, hello.browserId);
+  assert.equal(await hmacProof(webcrypto, DEVICE_KEY, 'hello'), sign('hello'));
+  s.timers.fireInterval(20000);
+  assert.equal(s.socket.sent.at(-1).type, 'ping');
+  s.socket.receive({ type: 'ping', id: 'server-ping' });
+  await until(() => s.socket.sent.some(message => message.type === 'pong' && message.id === 'server-ping'));
+  assert.ok(s.calls.some(call => call.api === 'alarms.create' && call.args[1].periodInMinutes === .5));
+});
+
+test('an unauthenticated welcome or a command before authentication executes nothing', async t => {
+  const s = await setup(t);
+  s.socket.receive({ type: 'challenge', protocol: 1, nonce: NONCE });
+  await until(() => s.socket.sent.some(message => message.type === 'hello'));
+  s.socket.receive({ type: 'welcome', protocol: 1, epoch: 'untrusted', proof: '0'.repeat(64) });
+  await until(() => s.socket.readyState === 3);
+  assert.equal(s.transport.getStatus().error.code, 'SERVER_AUTH_FAILED');
+  assert.equal(s.calls.some(call => call.api === 'tabs.query'), false);
+  await s.transport.reconnect();
+  const socket = FakeSocket.instances.at(-1);
+  socket.receive({ type: 'command', id: 'pre-auth', epoch: 'untrusted', operation: 'tabs.list', args: {} });
+  await until(() => socket.readyState === 3);
+  assert.equal(s.calls.some(call => call.api === 'tabs.query'), false);
+});
+
+test('disconnect never replays a command or sends its response on a replacement socket', async t => {
+  const operation = deferred();
+  const s = await setup(t, { sendCommand: async (_target, method) =>
+    method === 'Runtime.evaluate' ? operation.promise : {} });
+  const originalHello = await authenticate(s.socket);
+  await until(() => s.transport.getStatus().state === 'connected');
+  const lease = { tabId: 1, leaseId: 'l1', fence: 1, expiresAt: 100000 };
+  s.socket.receive({ type: 'lease', epoch: 'epoch-1', lease });
+  s.socket.receive({ type: 'command', id: 'in-flight', epoch: 'epoch-1', operation: 'evaluate',
+    args: { tabId: 1, expression: 'sideEffect()' }, lease });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
+  s.socket.close();
+  await s.transport.reconnect();
+  const replacement = FakeSocket.instances.at(-1);
+  const nextHello = await authenticate(replacement, 'epoch-2');
+  await until(() => s.transport.getStatus().epoch === 'epoch-2');
+  assert.equal(nextHello.browserId, originalHello.browserId);
+  operation.resolve({ result: { value: 'old result' } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(s.calls.filter(call => call.args[1] === 'Runtime.evaluate').length, 1);
+  assert.equal(replacement.sent.some(message => message.type === 'result' && message.id === 'in-flight'), false);
+  assert.equal(s.socket.sent.some(message => message.type === 'result' && message.id === 'in-flight'), false);
+});
+
+test('duplicate command ids execute only once and debugger events carry the current epoch/session', async t => {
+  const s = await setup(t);
+  await authenticate(s.socket);
+  await until(() => s.transport.getStatus().state === 'connected');
+  const command = { type: 'command', id: 'one-create', epoch: 'epoch-1', operation: 'tabs.create', args: { url: 'https://x.test' } };
+  s.socket.receive(command);
+  await until(() => s.socket.sent.some(message => message.type === 'result' && message.id === command.id));
+  s.socket.receive(command);
+  await until(() => s.socket.sent.some(message => message.error?.code === 'DUPLICATE_COMMAND'));
+  assert.equal(s.calls.filter(call => call.api === 'tabs.create').length, 1);
+  assert.equal(s.calls.find(call => call.api === 'tabs.create').args[0].active, false);
+  s.chrome.debugger.onEvent.emit({ tabId: 1, sessionId: 'child-1' }, 'Runtime.consoleAPICalled', { args: [] });
+  assert.deepEqual(s.socket.sent.at(-1), { type: 'event', epoch: 'epoch-1', event: 'cdp',
+    data: { tabId: 1, sessionId: 'child-1', method: 'Runtime.consoleAPICalled', params: { args: [] } } });
+});
+
+test('optional bootstrap initializes config once and public status never returns the key', async t => {
+  FakeSocket.instances = [];
+  const mock = mockChrome(); let loads = 0;
+  const timers = fakeTimers();
+  const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...timers,
+    fetch: async () => { loads++; return { ok: true, json: async () =>
+      ({ serverUrl: 'wss://boot.test', deviceKey: DEVICE_KEY, browserLabel: 'Boot profile' }) }; } });
+  t.after(() => transport.dispose());
+  await transport.start(); await transport.reconfigure();
+  assert.equal(loads, 1);
+  assert.equal(mock.storage.serverUrl, 'wss://boot.test/bridge');
+  assert.equal(transport.getStatus().browserLabel, 'Boot profile');
+  assert.equal(JSON.stringify(transport.getStatus()).includes(DEVICE_KEY), false);
+});
+
+test('invalid replacement configuration does not reconnect using stale credentials', async t => {
+  const s = await setup(t);
+  await s.chrome.storage.local.set({ serverUrl: 'not a URL' });
+  await s.transport.reconfigure();
+  const count = FakeSocket.instances.length;
+  s.transport.ensureConnected();
+  assert.equal(s.transport.getStatus().state, 'unconfigured');
+  assert.equal(FakeSocket.instances.length, count);
+  assert.equal(normalizeServerUrl('http://127.0.0.1:1234'), 'ws://127.0.0.1:1234/bridge');
+  assert.throws(() => normalizeServerUrl('ws://remote.test'), { code: 'INVALID_CONFIG' });
+});

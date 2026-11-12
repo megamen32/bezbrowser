@@ -1,0 +1,70 @@
+# bezbrowser
+
+Собственный браузерный транспорт: установленное расширение Chrome подключается к самостоятельному `bezbrowser-server-mcp`. Агент получает MCP tools и работает с конкретной вкладкой по lease.
+
+## Ответственность компонентов
+
+| Компонент | Ответственность |
+| --- | --- |
+| Chrome extension | `chrome.debugger`, вкладки, `chrome.management`, исходящее WS/WSS соединение, автоматическое переподключение |
+| bezbrowser-server-mcp | MCP HTTP и stdio, авторизация, подключения, leases, очереди, Tasks, SQLite и результаты команд |
+| GPTAdmin Node | Обычный запуск или проксирование child MCP |
+
+Браузерная логика целиком находится в bezbrowser. Для связи расширения с сервером центральный GPTAdmin Hub не требуется. Публичный WSS можно подать через существующий ingress или bezhook прямо на `/bridge` этого процесса.
+
+`chrome.debugger` использует разрешение установленного расширения. Рабочий канал не обращается к DevTools MCP `--autoConnect` и не запрашивает повторное разрешение remote debugging. Chrome может показывать собственную панель отладки и применять ограничения своих API.
+
+## Возможности
+
+- Несколько browser/profile identities и несколько независимых агентов.
+- Отдельная аренда каждой вкладки, продление, освобождение и явный `force:true` для передачи управления.
+- Параллельная работа разных вкладок. Команды одной вкладки выполняются последовательно; административные изменения профиля ждут текущие команды.
+- Навигация, accessibility snapshot, screenshot фоновой вкладки, JavaScript, click/type/key и raw CDP с optional child session.
+- Просмотр, включение, отключение и удаление расширений через `chrome.management`.
+- MCP SDK 2, stateless Streamable HTTP, современный Tasks extension, legacy MCP compatibility и stdio adapter.
+- Durable Tasks и command receipts. После потери ответа действие получает неизвестный исход и не выполняется повторно автоматически.
+- Автозапуск user service на macOS/Linux, фиксированный extension ID, private Node bootstrap и проверяемое переключение releases.
+
+Дополнительных продуктовых запретов на удаление, отправку или raw CDP нет. Фактические ошибки и подтверждения самой Chrome API передаются вызывающему агенту.
+
+## Установка
+
+Нужен Node.js 22.13 или новее. На Mac Intel со старым Node установщик умеет подготовить собственный зафиксированный runtime.
+
+```bash
+npm ci
+npm test
+node --test scripts/install.test.mjs
+node scripts/install.mjs --prefix /absolute/path/to/bezbrowser --browser-label workstation
+```
+
+Последняя команда готовит release, приватную конфигурацию, bootstrap расширения и готовую stdio child definition. Следующий шаг activation указан в её JSON результате. Полная установка, запуск сервиса, загрузка расширения и откат описаны в [docs/INSTALL.md](docs/INSTALL.md).
+
+Фиксированный extension ID: `gobhoocjlpfamhhjpnckaclmedbidoha`.
+
+Сервер по умолчанию слушает `127.0.0.1:17865`: MCP endpoint `/mcp`, исходящие соединения расширений `/bridge`, проверка процесса `/health`. Ключи генерируются при установке и остаются в приватных локальных файлах.
+
+## Работа агента
+
+1. `browser_status` показывает подключённые профили.
+2. `browser_tabs` с `action: "create"` возвращает новую вкладку и lease. Для существующей вкладки используются `browser_tabs` и `browser_tab_claim`.
+3. В команды передаются точные `browserId`, `tabId`, `leaseId`. Автоматического выбора активной вкладки нет.
+4. `browser_tab_release` освобождает аренду; `browser_tabs` с `action: "close"` закрывает принадлежащую агенту вкладку.
+
+У HTTP клиентов заголовок `X-Bezbrowser-Client-Id`, у stdio параметр `--client-id` задают стабильный namespace агента. При общем bearer credential это разделение координации. Для отдельных аутентифицированных клиентов сервер также принимает отдельные credentials в `tokens`.
+
+`requestId` позволяет запросить результат той же команды. Потерянный ответ не является основанием повторять действие. Исторический результат `tabs.create` после смены соединения не выдаёт новую аренду на старый номер вкладки: агент заново проверяет текущие вкладки. `browser_command_status` читает сохранённый receipt.
+
+## Проверки
+
+Основной набор проверяет настоящий HTTP MCP, stdio subprocess, authenticated WebSocket, Tasks после полного перезапуска, fencing, изоляцию очередей, отмену и неизвестные исходы. Chrome API в этих проверках моделируется.
+
+Для полного теста с отдельным временным Chromium profile:
+
+```bash
+BEZBROWSER_CHROME=/absolute/path/to/chromium node --test test/chrome-integration.test.mjs
+```
+
+Он запускает собственный браузер с расширением, создаёт две тестовые вкладки, выполняет ввод и CDP, проверяет PNG screenshot, Tasks и автоматическое восстановление соединения. Chromium должен поддерживать загрузку unpacked extension в тестовом процессе. Пользовательский профиль для этого теста не используется.
+
+Контракт внутреннего транспорта: [docs/PROTOCOL.md](docs/PROTOCOL.md).

@@ -1,0 +1,46 @@
+# bezbrowser transport v1
+
+This is an internal executor transport. The public API is MCP. The standalone server owns all durable state, leases, Tasks and authentication. GPTAdmin has no browser-specific responsibilities.
+
+MCP 2026-07-28 advertises `extensions: {"io.modelcontextprotocol/tasks": {}}`, supports `tasks/get`, `tasks/update`, cooperative `tasks/cancel`, and task subscriptions through `subscriptions/listen`.
+Legacy MCP advertises `tasks: {list: {}, requests: {tools: {call: {}}}}` with create/get/list/result support. Legacy cancellation is not advertised or accepted because it requires immediate terminal cancellation; tool error results are projected to legacy `failed` status while retaining the original result.
+
+## Connection
+
+Extension connects to configured ws:// loopback or wss:// server path `/bridge`.
+Server sends `{type:'challenge', protocol:1, nonce}` (32 random bytes as base64url).
+Extension sends `{type:'hello', protocol:1, browserId, browserLabel, bootId, extensionVersion, proof}`.
+`proof` is HMAC-SHA256 with configured device key, encoded hex, over UTF-8 `bezbrowser:v1:<nonce>:<browserId>:<bootId>`.
+Server replies `{type:'welcome', epoch, protocol:1, proof}`. The server proof is HMAC-SHA256 with the device key as literal UTF-8 bytes, hex encoded, over `bezbrowser:v1:welcome:<nonce>:<browserId>:<bootId>:<epoch>`. The extension verifies it before accepting the epoch. Nothing executes before welcome.
+`browserId` is a profile-local persistent UUID, `bootId` is a fresh service-worker UUID. The server mints a new connection epoch per accepted socket. Server and extension exchange `{type:'ping', id}` / `{type:'pong', id}` every 20 seconds.
+
+## RPC
+
+Command: `{type:'command', id, epoch, operation, args, lease?, deadline?}`.
+Result: `{type:'result', id, epoch, result}` or `{type:'result', id, epoch, error:{code,message,details?}}`.
+Cancel: `{type:'cancel', id, epoch}`. Cancellation is cooperative.
+Event: `{type:'event', epoch, event, data}`. Debugger events use event=`cdp`, data includes tabId, method, params. Detach and tab closure are explicit events.
+Never replay a command automatically after connection loss. An in-flight disconnect has unknown outcome. Replies use only their original socket and epoch.
+
+Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease}` updates it before sending commands. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
+
+Operations:
+- `status`: runtime/version diagnostics, no page data.
+- `tabs.list`: chrome.tabs.query. Result array with tabId, windowId, title, url, active, incognito.
+- `tabs.create`: chrome.tabs.create(args), defaults active:false. Returns tab metadata.
+- `tabs.update`: args={tabId, update}; needs lease.
+- `tabs.close`: args={tabId}; needs lease.
+- `cdp`: args={tabId,method,params?,sessionId?}; needs lease, lazily chrome.debugger.attach(tabId,'1.3'), sendCommand. Optional sessionId addresses a flat child session of that tab; CDP events include data.sessionId when present. No arbitrary method restrictions beyond Chrome itself.
+- `snapshot`: args={tabId}; needs lease; AX tree and document context, bounded result.
+- `screenshot`: args={tabId,format?,quality?,fullPage?}; needs lease; Page.captureScreenshot via debugger.
+- `evaluate`: args={tabId,expression,awaitPromise?}; needs lease; Runtime.evaluate with returnByValue.
+- `navigate`: args={tabId,url}; needs lease; Page.navigate.
+- `click`: args={tabId,selector?,x?,y?,button?}; needs lease; DOM lookup/evaluation for selector and CDP input.
+- `type`: args={tabId,text,selector?,clear?}; needs lease; CDP Input.insertText, no shared clipboard.
+- `key`: args={tabId,key,code?,modifiers?}; needs lease; Input.dispatchKeyEvent.
+- `extensions.list`: chrome.management.getAll.
+- `extensions.get`: args={extensionId}; chrome.management.get.
+- `extensions.enable`: args={extensionId,enabled}; chrome.management.setEnabled.
+- `extensions.uninstall`: args={extensionId}; chrome.management.uninstall. Chrome may require its own confirmation, no extra custom prompt.
+
+The extension options UI stores `serverUrl`, `deviceKey`, `browserLabel` in storage.local. Optional packaged bootstrap config may initialize these on first install; no private material is committed. A persistent native host can additionally supply config; it is not part of the working RPC data path.

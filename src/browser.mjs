@@ -1,0 +1,220 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { BrowserBridge } from './bridge.mjs';
+import { LeaseStore, BrowserError, fail } from './leases.mjs';
+
+const browserProperty = { browserId: { type: 'string', description: 'Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.' } };
+const leaseProperties = { ...browserProperty,
+  tabId: { type: 'integer', minimum: 0, description: 'Exact tab ID returned by browser_tabs.' },
+  leaseId: { type: 'string', description: 'Opaque lease returned by browser_tab_claim or browser_tabs create.' },
+  requestId: { type: 'string', description: 'Optional stable idempotency key. Reusing it does not replay an uncertain command.' },
+  timeoutMs: { type: 'integer', minimum: 1, description: 'Execution deadline in milliseconds.' },
+};
+const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const tabSchema = (properties = {}, required = []) => schema({ ...leaseProperties, ...properties }, ['tabId', 'leaseId', ...required]);
+const tool = (name, description, inputSchema, readOnly = false) => ({ name, description, inputSchema,
+  annotations: { readOnlyHint: readOnly, openWorldHint: true, idempotentHint: readOnly } });
+
+const definitions = [
+  tool('browser_status', 'List connected bezbrowser extensions and current leases. Does not connect through Chrome autoConnect.', schema(), true),
+  tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
+    ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },
+    url: { type: 'string' }, active: { type: 'boolean', default: false }, windowId: { type: 'integer' },
+    owner: { type: 'string', description: 'Human-readable agent/run label, not an authentication credential.' },
+    update: { type: 'object', additionalProperties: true }, ttlMs: { type: 'integer', minimum: 1000 },
+  })),
+  tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
+    ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
+    owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000, default: 300000 }, force: { type: 'boolean', default: false },
+  }, ['tabId'])),
+  tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
+  tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
+  tool('browser_screenshot', 'Capture the owned tab through CDP, including background tabs.', tabSchema({
+    format: { type: 'string', enum: ['png', 'jpeg', 'webp'], default: 'png' }, quality: { type: 'integer', minimum: 0, maximum: 100 }, fullPage: { type: 'boolean' },
+  }), true),
+  tool('browser_navigate', 'Navigate the owned tab to an explicitly supplied URL.', tabSchema({ url: { type: 'string' } }, ['url'])),
+  tool('browser_evaluate', 'Evaluate JavaScript in the owned page through Runtime.evaluate. No product-level action denylist.', tabSchema({
+    expression: { type: 'string' }, awaitPromise: { type: 'boolean', default: true },
+  }, ['expression'])),
+  tool('browser_click', 'Click a CSS selector or viewport coordinates in the owned tab.', tabSchema({
+    selector: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, button: { type: 'string', enum: ['left','right','middle'], default: 'left' },
+  })),
+  tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. Does not use the shared clipboard.', tabSchema({
+    text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
+  }, ['text'])),
+  tool('browser_key', 'Dispatch a keyboard key to the owned tab.', tabSchema({
+    key: { type: 'string' }, code: { type: 'string' }, modifiers: { type: 'integer', minimum: 0 },
+  }, ['key'])),
+  tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
+    method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
+  }, ['method'])),
+  tool('browser_extensions', 'List, inspect, enable, disable or uninstall extensions using chrome.management. Chrome-native confirmation requirements are returned as actual platform errors.', schema({
+    ...browserProperty, action: { type: 'string', enum: ['list','get','enable','disable','uninstall'] }, extensionId: { type: 'string' },
+    requestId: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 1 },
+  }, ['action'])),
+  tool('browser_command_status', 'Read a durable execution receipt. An unknown outcome is never automatically replayed.', schema({ commandId: { type: 'string' } }, ['commandId']), true),
+  tool('list_pages', 'List browser tabs. Compatibility alias for browser_tabs list.', schema(browserProperty), true),
+  tool('new_page', 'Create a tab and return its exclusive lease. Compatibility alias for browser_tabs create.', schema({
+    ...browserProperty, url: { type: 'string' }, active: { type: 'boolean', default: false }, owner: { type: 'string' },
+  })),
+  tool('close_page', 'Close the explicitly owned tab.', tabSchema()),
+  tool('navigate_page', 'Navigate the explicitly owned tab.', tabSchema({ url: { type: 'string' } }, ['url'])),
+  tool('take_snapshot', 'Read the explicitly owned tab accessibility tree.', tabSchema(), true),
+  tool('take_screenshot', 'Capture the explicitly owned tab.', tabSchema({ format: { type: 'string', enum: ['png','jpeg','webp'] }, fullPage: { type: 'boolean' } }), true),
+  tool('evaluate_script', 'Evaluate a JavaScript expression in the explicitly owned tab.', tabSchema({ expression: { type: 'string' }, awaitPromise: { type: 'boolean' } }, ['expression'])),
+];
+
+const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(k => [k, stable(value[k])])) : value;
+const hash = value => createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
+
+export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 60000, bridge: suppliedBridge }) {
+  const store = new LeaseStore(stateDir);
+  // A fresh server must never reuse tab IDs from an unobserved Chrome incarnation.
+  store.revokeBrowser();
+  const bridge = suppliedBridge ?? new BrowserBridge({ deviceKey, requestTimeoutMs,
+    onCommand: command => store.commandStart(command), onOutcome: (id, result, error) => store.commandFinish(id, result, error) });
+  const queues = new Map(); const profileGates = new Map(); const inFlight = new Map();
+  bridge.on('disconnected', connection => store.revokeBrowser(connection.browserId));
+  bridge.on('browserEvent', event => {
+    if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
+      const id = event.data?.tabId; if (Number.isSafeInteger(id)) store.revokeTab(event.browserId, id);
+    }
+    if (event.event === 'tab.replaced' && Number.isSafeInteger(event.data?.removedTabId))
+      store.revokeTab(event.browserId, event.data.removedTabId);
+  });
+
+  function enqueue(key, run) {
+    const previous = queues.get(key) ?? Promise.resolve();
+    const work = previous.catch(() => {}).then(run);
+    queues.set(key, work);
+    work.finally(() => { if (queues.get(key) === work) queues.delete(key); }).catch(() => {});
+    return work;
+  }
+
+  function caller(context) { return context?.principal || 'owner'; }
+
+  function profileOperation(browserId, run) {
+    const prefix = `${browserId}:tab:`;
+    const waits = [...queues.entries()].filter(([key]) => key.startsWith(prefix)).map(([,work]) => work);
+    if (profileGates.has(browserId)) waits.push(profileGates.get(browserId));
+    const work = Promise.allSettled(waits).then(run);
+    profileGates.set(browserId, work);
+    work.finally(() => { if (profileGates.get(browserId) === work) profileGates.delete(browserId); }).catch(() => {});
+    return work;
+  }
+
+  async function dispatch(connection, operation, args, context, lease, options = {}) {
+    if (context.signal?.aborted) fail('ABORTED', 'Cancelled before dispatch.', { dispatched: false });
+    if (bridge.resolve(connection.browserId) !== connection)
+      fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect the current browser before continuing.', { dispatched: false });
+    const requestId = options.requestId ?? args.requestId ?? context.requestId ?? randomUUID();
+    const requestHash = hash({ browserId: connection.browserId, operation, args, leaseId: lease?.leaseId, fence: lease?.fence });
+    const principal = caller(context); const flightKey = `${principal}\0${requestId}`;
+    const prior = store.commandFind(requestId, principal);
+    if (prior) {
+      if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used for different arguments.', { commandId: prior.commandId });
+      if (prior.status === 'completed') {
+        if (operation === 'tabs.create' && prior.connectionEpoch !== connection.epoch)
+          fail('BROWSER_RECONNECTED', 'This tab was created in an earlier connection. Its recorded tab ID cannot receive a new lease automatically. Inspect the current tabs and claim the intended tab.',
+            { commandId: prior.commandId, historicalResult: prior.result, dispatched: false });
+        return prior.result;
+      }
+      if (inFlight.has(flightKey)) return inFlight.get(flightKey);
+      throw new BrowserError(prior.error?.code || 'OUTCOME_UNKNOWN', prior.error?.message || 'This command has no confirmed result. It will not be replayed.',
+        { ...prior.error?.details, commandId: prior.commandId, status: prior.status });
+    }
+    const timeoutMs = options.timeoutMs ?? args.timeoutMs ?? requestTimeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) fail('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.');
+    const work = bridge.command({ browserId: connection.browserId, operation, args, lease,
+      signal: context.signal, principal, taskId: context.taskId, requestId, requestHash, timeoutMs });
+    inFlight.set(flightKey, work);
+    try { return await work; } finally { if (inFlight.get(flightKey) === work) inFlight.delete(flightKey); }
+  }
+
+  async function withLease(connection, args, context, operation, operationArgs) {
+    if (!Number.isSafeInteger(args.tabId)) fail('INVALID_TAB', 'An explicit integer tabId is required.');
+    if (typeof args.leaseId !== 'string' || !args.leaseId) fail('LEASE_REQUIRED', 'Claim the tab and supply its leaseId.');
+    const profileBarrier = profileGates.get(connection.browserId) ?? Promise.resolve();
+    return enqueue(`${connection.browserId}:tab:${args.tabId}`, async () => {
+      await profileBarrier.catch(() => {});
+      if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect its tabs and claim again.');
+      const lease = store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId: args.leaseId, principal: caller(context) });
+      return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId, ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}) }, context, lease,
+        { requestId: args.requestId ?? context.requestId });
+    });
+  }
+
+  async function callTool(name, input = {}, context = {}) {
+    const args = { ...input };
+    const aliases = { list_pages: 'browser_tabs', new_page: 'browser_tabs', close_page: 'browser_tabs',
+      navigate_page: 'browser_navigate', take_snapshot: 'browser_snapshot', take_screenshot: 'browser_screenshot', evaluate_script: 'browser_evaluate' };
+    if (name === 'new_page') args.action = 'create';
+    if (name === 'close_page') args.action = 'close';
+    if (name === 'list_pages') args.action = 'list';
+    name = aliases[name] || name;
+    if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
+    if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1,
+      browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0 };
+    if (name === 'browser_command_status') {
+      const result = store.commandGet(args.commandId, caller(context)); delete result.principal; delete result.requestHash; return result;
+    }
+    const connection = bridge.resolve(args.browserId);
+    if (name === 'browser_tab_claim') {
+      // Verify this ID exists in the connected profile; never resolve an active/first tab.
+      const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, signal: context.signal, principal: caller(context) });
+      const list = Array.isArray(tabs) ? tabs : tabs.tabs;
+      if (!Array.isArray(list) || !list.some(tab => (tab.tabId ?? tab.id) === args.tabId)) fail('TAB_NOT_FOUND', 'The requested tab is not in this connected browser.', { tabId: args.tabId });
+      if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
+      const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
+      bridge.setLease(connection.browserId, lease); return lease;
+    }
+    if (name === 'browser_tab_release') {
+      const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
+      bridge.setLease(connection.browserId, lease); return { released: true, browserId: lease.browserId, tabId: lease.tabId, fence: lease.fence };
+    }
+    if (name === 'browser_tabs') {
+      const action = args.action || 'list';
+      if (action === 'list') return { browserId: connection.browserId, tabs: await dispatch(connection, 'tabs.list', {}, context, undefined,
+        { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs }), leases: store.list(connection.browserId) };
+      if (action === 'create') return profileOperation(connection.browserId, async () => {
+        const result = await dispatch(connection, 'tabs.create', { url: args.url || 'about:blank', active: args.active ?? false,
+          ...(args.windowId !== undefined ? { windowId: args.windowId } : {}) }, context, undefined,
+          { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs });
+        if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected after tab creation. Inspect tabs before continuing.');
+        const tabId = result.tabId ?? result.id;
+        const lease = store.owned(connection.browserId, tabId, caller(context)) ??
+          store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs });
+        bridge.setLease(connection.browserId, lease);
+        return { browserId: connection.browserId, tab: result, lease };
+      });
+      if (action === 'update') return withLease(connection, args, context, 'tabs.update', { update: args.update || { ...(args.url ? { url: args.url } : {}), ...(args.active !== undefined ? { active: args.active } : {}) } });
+      if (action === 'close') {
+        const result = await withLease(connection, args, context, 'tabs.close', {});
+        store.revokeTab(connection.browserId, args.tabId); return result;
+      }
+      fail('INVALID_ACTION', 'Unsupported tabs action.');
+    }
+    if (name === 'browser_extensions') {
+      const operations = { list: 'extensions.list', get: 'extensions.get', enable: 'extensions.enable', disable: 'extensions.enable', uninstall: 'extensions.uninstall' };
+      const operation = operations[args.action]; if (!operation) fail('INVALID_ACTION', 'Unsupported extensions action.');
+      if (args.action !== 'list' && !args.extensionId) fail('EXTENSION_REQUIRED', 'An explicit extensionId is required.');
+      return profileOperation(connection.browserId, () => dispatch(connection, operation,
+        { ...(args.extensionId ? { extensionId: args.extensionId } : {}), ...(['enable','disable'].includes(args.action) ? { enabled: args.action === 'enable' } : {}) },
+        context, undefined, { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs }));
+    }
+    const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
+      browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };
+    const operation = operations[name]; if (!operation) fail('UNKNOWN_TOOL', name);
+    const operationArgs = { ...args }; for (const k of ['browserId','leaseId','requestId','timeoutMs']) delete operationArgs[k];
+    const result = await withLease(connection, args, context, operation, operationArgs);
+    if (operation === 'screenshot') {
+      if (result.image) return result;
+      const data = typeof result === 'string' ? result : result.data;
+      return { image: { data, mimeType: `image/${args.format === 'jpeg' ? 'jpeg' : args.format === 'webp' ? 'webp' : 'png'}` } };
+    }
+    return result;
+  }
+
+  return { bridge, store, toolDefinitions: () => definitions, callTool,
+    async close() { await bridge.close(); store.close(); } };
+}

@@ -1,0 +1,276 @@
+import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
+  serializeError, hmacProof, verifyHmacProof } from './common.js';
+import { createExecutor } from './executor.js';
+
+/** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used. */
+export function createTransport({
+  chrome = globalThis.chrome,
+  WebSocket = globalThis.WebSocket,
+  crypto = globalThis.crypto,
+  fetch = globalThis.fetch?.bind(globalThis),
+  now = Date.now,
+  random = Math.random,
+  setTimeout = globalThis.setTimeout.bind(globalThis),
+  clearTimeout = globalThis.clearTimeout.bind(globalThis),
+  setInterval = globalThis.setInterval.bind(globalThis),
+  clearInterval = globalThis.clearInterval.bind(globalThis),
+  executor = createExecutor({ chrome, now }),
+} = {}) {
+  const bootId = crypto.randomUUID();
+  let browserId;
+  let config = { serverUrl: '', deviceKey: '', browserLabel: '' };
+  let current;
+  let reconnectTimer;
+  let failures = 0;
+  let desired = false;
+  let state = 'stopped';
+  let lastError;
+  let configurationWork = Promise.resolve();
+
+  function isCurrent(context) { return desired && current === context && !context.closed; }
+  function isAuthenticated(context) { return isCurrent(context) && context.authenticated; }
+  function getStatus() {
+    return { state, serverUrl: config.serverUrl, browserId, browserLabel: config.browserLabel,
+      bootId, protocol: PROTOCOL, extensionVersion: chrome.runtime.getManifest().version,
+      hasDeviceKey: Boolean(config.deviceKey),
+      ...(current?.authenticated ? { epoch: current.epoch, connectedSince: current.connectedSince } : {}),
+      ...(lastError ? { error: lastError } : {}) };
+  }
+
+  function send(context, packet) {
+    if (!isCurrent(context) || context.socket.readyState !== 1) return false;
+    try { context.socket.send(JSON.stringify(packet)); return true; }
+    catch { closeContext(context, 'CONNECTION_LOST', 'Соединение с сервером прервано.'); return false; }
+  }
+
+  function clearReconnect() {
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+  function scheduleReconnect() {
+    if (!desired || !config.serverUrl || !config.deviceKey || reconnectTimer !== undefined) return;
+    state = 'backoff';
+    const delay = Math.min(30000, 500 * 2 ** Math.min(failures++, 6));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      ensureConnected();
+    }, Math.round(delay * (0.8 + random() * 0.4)));
+  }
+  function endContext(context) {
+    if (context.closed) return;
+    context.closed = true;
+    if (context.handshakeTimer !== undefined) clearTimeout(context.handshakeTimer);
+    if (context.heartbeatTimer !== undefined) clearInterval(context.heartbeatTimer);
+    if (current === context) {
+      current = undefined;
+      scheduleReconnect();
+    }
+  }
+  function closeContext(context, code, message) {
+    if (!context || context.closed) return;
+    if (isCurrent(context) && code) lastError = { code, message };
+    endContext(context);
+    try { context.socket.close(1000, code ? 'Transport reset' : 'Reconfigured'); } catch { /* already closed */ }
+  }
+  function protocolError(context, message = 'Сервер прислал недопустимое сообщение протокола.') {
+    closeContext(context, 'PROTOCOL_ERROR', message);
+  }
+
+  async function loadConfiguration() {
+    const stored = await chrome.storage.local.get([
+      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized',
+    ]);
+    const writes = {};
+    if (!stored.browserId || typeof stored.browserId !== 'string') {
+      writes.browserId = crypto.randomUUID();
+    }
+    browserId = writes.browserId ?? stored.browserId;
+    if (!stored.bootstrapInitialized) {
+      writes.bootstrapInitialized = true;
+      if (fetch) {
+        try {
+          const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
+          if (response.ok) {
+            const bootstrap = normalizeConfig(await response.json());
+            for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
+              if (!stored[key] && bootstrap[key]) writes[key] = bootstrap[key];
+            }
+          }
+        } catch {
+          // bootstrap.json is optional. Credentials and file contents are never logged.
+        }
+      }
+    }
+    if (Object.keys(writes).length) await chrome.storage.local.set(writes);
+    return normalizeConfig({ ...stored, ...writes });
+  }
+
+  function startHeartbeats(context) {
+    context.heartbeatTimer = setInterval(() => {
+      if (!isAuthenticated(context)) return;
+      if (now() - context.lastReceived > 45000) {
+        closeContext(context, 'HEARTBEAT_TIMEOUT', 'Сервер перестал отвечать.');
+        return;
+      }
+      send(context, { type: 'ping', id: crypto.randomUUID() });
+    }, 20000);
+  }
+
+  async function handleMessage(context, message) {
+    if (!isCurrent(context)) return;
+    if (!message || typeof message !== 'object' || Array.isArray(message)) return protocolError(context);
+    context.lastReceived = now();
+    if (message.type === 'challenge') {
+      if (context.nonce || context.authenticated || message.protocol !== PROTOCOL ||
+          typeof message.nonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(message.nonce)) {
+        return protocolError(context);
+      }
+      context.nonce = message.nonce;
+      state = 'authenticating';
+      const proof = await hmacProof(crypto, context.deviceKey,
+        `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
+      send(context, { type: 'hello', protocol: PROTOCOL, browserId,
+        browserLabel: config.browserLabel, bootId,
+        extensionVersion: chrome.runtime.getManifest().version, proof });
+      return;
+    }
+    if (message.type === 'welcome') {
+      if (!context.nonce || context.authenticated || message.protocol !== PROTOCOL ||
+          !((typeof message.epoch === 'string' && message.epoch.length > 0) || Number.isSafeInteger(message.epoch))) {
+        return protocolError(context);
+      }
+      const valid = await verifyHmacProof(crypto, context.deviceKey,
+        `bezbrowser:v1:welcome:${context.nonce}:${browserId}:${bootId}:${message.epoch}`, message.proof);
+      if (!isCurrent(context)) return;
+      if (!valid) return closeContext(context, 'SERVER_AUTH_FAILED', 'Не удалось подтвердить ключ сервера.');
+      context.epoch = message.epoch;
+      context.authenticated = true;
+      context.connectedSince = now();
+      context.connection = executor.createConnection(context.epoch,
+        () => isAuthenticated(context),
+        (event, data) => send(context, { type: 'event', epoch: context.epoch, event, data }));
+      clearTimeout(context.handshakeTimer);
+      context.handshakeTimer = undefined;
+      failures = 0; lastError = undefined; state = 'connected';
+      startHeartbeats(context);
+      return;
+    }
+    if (message.type === 'error') {
+      return closeContext(context, 'SERVER_REJECTED', 'Сервер отклонил подключение.');
+    }
+    if (!context.authenticated) return protocolError(context, 'Команда получена до подтверждения сервера.');
+    if (message.type === 'ping') return send(context, { type: 'pong', id: message.id });
+    if (message.type === 'pong') return;
+    if (message.type === 'lease') {
+      if (message.epoch !== context.epoch) return;
+      executor.updateLease(context.connection, message.lease);
+      return;
+    }
+    if (message.type === 'cancel') {
+      if (message.epoch === context.epoch && context.inflight.has(message.id)) {
+        executor.cancel(context.connection, message.id);
+      }
+      return;
+    }
+    if (message.type !== 'command') return protocolError(context);
+    if (typeof message.id !== 'string' || !message.id) return protocolError(context);
+    if (context.seen.has(message.id)) {
+      send(context, { type: 'result', id: message.id, epoch: message.epoch,
+        error: { code: 'DUPLICATE_COMMAND', message: 'This command id was already received on this connection.' } });
+      return;
+    }
+    context.seen.add(message.id);
+    context.inflight.add(message.id);
+    // Do not await execution in the message pump: lease revocations and cancellation
+    // must be processed while a Chrome command is in flight.
+    void executor.execute(message, context.connection).then(result => {
+      send(context, { type: 'result', id: message.id, epoch: message.epoch, result });
+    }, error => {
+      send(context, { type: 'result', id: message.id, epoch: message.epoch, error: serializeError(error) });
+    }).finally(() => context.inflight.delete(message.id));
+  }
+
+  function ensureConnected() {
+    if (!desired || current || !config.serverUrl || !config.deviceKey) return;
+    clearReconnect();
+    state = 'connecting';
+    let socket;
+    try { socket = new WebSocket(config.serverUrl); }
+    catch {
+      lastError = { code: 'CONNECTION_FAILED', message: 'Не удалось открыть соединение с сервером.' };
+      scheduleReconnect(); return;
+    }
+    const context = { socket, deviceKey: config.deviceKey, closed: false, authenticated: false,
+      lastReceived: now(), inflight: new Set(), seen: new Set(), messagePump: Promise.resolve() };
+    current = context;
+    context.handshakeTimer = setTimeout(() => closeContext(context,
+      'HANDSHAKE_TIMEOUT', 'Сервер не завершил подтверждение подключения.'), 15000);
+    socket.onmessage = event => {
+      context.messagePump = context.messagePump.then(async () => {
+        if (!isCurrent(context)) return;
+        let message;
+        try { message = JSON.parse(event.data); } catch { return protocolError(context); }
+        await handleMessage(context, message);
+      }).catch(() => protocolError(context));
+    };
+    socket.onerror = () => closeContext(context, 'CONNECTION_FAILED', 'Не удалось связаться с сервером.');
+    socket.onclose = event => {
+      if (isCurrent(context) && !context.authenticated && event?.code === 1008) {
+        lastError = { code: 'AUTHENTICATION_FAILED', message: 'Сервер не принял ключ подключения.' };
+      }
+      endContext(context);
+    };
+  }
+
+  async function applyConfiguration() {
+    let next;
+    try { next = await loadConfiguration(); }
+    catch (error) {
+      if (current) closeContext(current);
+      config = { serverUrl: '', deviceKey: '', browserLabel: '' };
+      clearReconnect(); state = 'unconfigured';
+      lastError = error instanceof ExecutorError ? serializeError(error) :
+        { code: 'CONFIGURATION_FAILED', message: 'Не удалось прочитать настройки расширения.' };
+      return getStatus();
+    }
+    const changed = next.serverUrl !== config.serverUrl || next.deviceKey !== config.deviceKey ||
+      next.browserLabel !== config.browserLabel;
+    config = next;
+    if (changed) {
+      clearReconnect();
+      if (current) closeContext(current);
+      clearReconnect(); failures = 0;
+    }
+    if (!config.serverUrl || !config.deviceKey) {
+      if (current) closeContext(current);
+      clearReconnect(); state = 'unconfigured';
+    } else if (desired) ensureConnected();
+    return getStatus();
+  }
+
+  function reconfigure() {
+    configurationWork = configurationWork.catch(() => {}).then(applyConfiguration);
+    return configurationWork;
+  }
+  async function start() {
+    desired = true;
+    try { await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }); } catch { /* older Chrome */ }
+    await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+    return reconfigure();
+  }
+  function reconnect() {
+    clearReconnect();
+    if (current) closeContext(current);
+    clearReconnect(); failures = 0;
+    return start();
+  }
+  function stop() {
+    desired = false;
+    clearReconnect();
+    if (current) closeContext(current);
+    state = 'stopped';
+  }
+  function dispose() { stop(); executor.dispose(); }
+
+  return { start, stop, reconfigure, reconnect, ensureConnected, getStatus, dispose };
+}
