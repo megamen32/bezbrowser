@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { absolutePath, atomicWrite, digest, exists, isInside, MANAGED_MARKER, parseArgs, requireSupportedNode, run } from './lib/install-utils.mjs';
+import { stopLaunchdService } from './lib/launchd.mjs';
 
 const xml = (text) => String(text).replace(/[<>&"']/gu, (character) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[character]);
 const systemd = (text) => `"${String(text).replace(/%/gu, '%%').replace(/\\/gu, '\\\\').replace(/"/gu, '\\"')}"`;
@@ -60,11 +61,9 @@ function isRunning(service) {
   return result.status === 0 && (service.type === 'launchd' ? /state = running/u.test(result.stdout) : result.stdout.trim() === 'active');
 }
 
-function stop(service) {
+async function stop(service) {
   if (service.type === 'launchd') {
-    const result = spawnSync('launchctl', ['bootout', service.target], { encoding: 'utf8' });
-    if (result.error) throw result.error;
-    if (result.status !== 0 && !/could not find|no such process|not found|not loaded/iu.test(`${result.stderr}\n${result.stdout}`)) throw new Error(`launchctl could not stop the managed service (exit ${result.status}).`);
+    await stopLaunchdService(service.target);
   } else if (service.type === 'systemd') {
     const result = spawnSync('systemctl', ['--user', 'stop', service.label], { encoding: 'utf8' });
     if (result.error) throw result.error;
@@ -126,7 +125,7 @@ export async function activateRelease({ prefix: inputPrefix, release: inputRelea
       if (!previousService.includes(MANAGED_MARKER)) throw new Error('A foreign service file uses this label; it was preserved.');
     }
     wasRunning = isRunning(service);
-    if (service.type !== 'none' && (previousService !== null || wasRunning)) { stop(service); stopped = true; }
+    if (service.type !== 'none' && (previousService !== null || wasRunning)) { await stop(service); stopped = true; }
     if (await currentRelease(prefix) !== previous) throw new Error('Current release changed before activation.');
     await switchCurrent(prefix, release);
     changed = true;
@@ -141,7 +140,7 @@ export async function activateRelease({ prefix: inputPrefix, release: inputRelea
   } catch (error) {
     if (changed && await currentRelease(prefix) === release) {
       try {
-        if (service.type !== 'none') stop(service);
+        if (service.type !== 'none') await stop(service);
         await switchCurrent(prefix, previous);
         if (service.file) {
           if (service.type === 'systemd' && previousService === null) run('systemctl', ['--user', 'disable', service.label]);
