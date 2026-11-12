@@ -29,6 +29,16 @@ Deployment agent: текущая инфраструктура, bootstrap и inst
 
 Первый runtime установлен на `shell:mac-intel-node`, `/Users/nikitarozanov/.local/share/bezbrowser`. Работают standalone LaunchAgent, private Node 24.22.3 и ordinary stdio child `bezbrowser`. WSS публикует отдельный bezhook sidecar; это не новая обязанность GPTAdmin Node.
 
-Зависимость live WSS: общий FRP ingress должен передавать HTTP/1.1 Upgrade/Connection. Исправление принадлежит Server Administration; в этой задаче изменяются только нужные proxy headers, с отдельным source commit и проверкой реального WSS.
+Общий FRP ingress передаёт HTTP/1.1 Upgrade/Connection. Исправление опубликовано отдельным Server Administration commit `43b7b329df9a8db3c46fbf69bbb1621404e3bbcf`; собственный публичный MCP и WSS использованы при живой приёмке.
 
-Оставшийся приёмочный переход: загрузить расширение в личный Chrome Mac Intel, проверить его browser identity и живой вызов. До появления этого подключения готовность daemon не считается завершённой заменой личного браузерного транспорта. Существующий noVNC доступен через SSO, но активная сессия установки ещё не авторизована.
+Расширение установлено штатным Load unpacked через Nova в личный Chrome Mac Intel, профиль `Default` / «Никита». Extension ID: `gobhoocjlpfamhhjpnckaclmedbidoha`. Подключённый browserId: `7f335643-a76b-4a60-b397-01ee7d86852f`.
+
+Приёмка через собственный публичный MCP завершилась `2026-11-12T11:20:51.997Z`. Два независимых клиента выполнили ввод и click в своих неактивных тестовых вкладках. Обращение другого principal и устаревшая аренда отклонены, одна реальная MCP Task завершена. Оба фоновых снимка получены: 233 и 189 мс, каждый 2400 × 1128. Обе созданные вкладки закрыты. Receipt на Intel: `/Users/nikitarozanov/.local/share/bezbrowser/state/acceptance/976484ec-5449-4f57-82f7-29bb75478411.json`.
+
+Живая приёмка личного профиля завершена. Обычный Reload через Nova в `11:26:49 UTC` сохранил browserId и восстановил WSS с новым bootId `70806e8b-d797-49f0-9190-0b653f10a1ba`, без диалога Allow. После reconnect вызов через GPTAdmin stdio child создал отдельную неактивную вкладку, выполнил evaluate и закрыл её.
+
+## Дальнейшие проверки и обновления
+
+Полный перезапуск личного Chrome является отдельной проверкой; результаты Reload расширения и перезапуска изолированного тестового Chromium её не заменяют.
+
+Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e4c5b01355-cbba1a44/extension`, хотя при установке выбирался `PREFIX/current/extension`. Переключение `current` и обычный Reload не обновляют загруженный extension release. Действующая установка прошла приёмку. До появления отдельного механизма обновления постоянного каталога расширения новые версии нужно выбирать через штатный Load unpacked, сохраняя прежние файлы для отката. Подробности: [INSTALL.md](INSTALL.md) и [DEPLOYMENT.md](DEPLOYMENT.md).
