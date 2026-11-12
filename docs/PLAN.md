@@ -25,4 +25,10 @@ Deployment agent: текущая инфраструктура, bootstrap и inst
 
 ## Состояние
 
-Подготовка. Существующего проекта bezbrowser в проверенных канонических каталогах и GitHub не найдено. Entity Finder ошибочно сопоставляет имя со Scramjet; требуется отдельная точная запись после создания проекта.
+Создан самостоятельный проект `megamen32/bezbrowser`, canonical source на server-100: `/home/roomhacker/bezbrowser`. Browser transport, MCP/Tasks и installer реализованы. Пройдены проверки HTTP, stdio, WS, двух агентов, fencing, restart и реального Chromium с расширением.
+
+Первый runtime установлен на `shell:mac-intel-node`, `/Users/nikitarozanov/.local/share/bezbrowser`. Работают standalone LaunchAgent, private Node 24.22.3 и ordinary stdio child `bezbrowser`. WSS публикует отдельный bezhook sidecar; это не новая обязанность GPTAdmin Node.
+
+Зависимость live WSS: общий FRP ingress должен передавать HTTP/1.1 Upgrade/Connection. Исправление принадлежит Server Administration; в этой задаче изменяются только нужные proxy headers, с отдельным source commit и проверкой реального WSS.
+
+Оставшийся приёмочный переход: загрузить расширение в личный Chrome Mac Intel, проверить его browser identity и живой вызов. До появления этого подключения готовность daemon не считается завершённой заменой личного браузерного транспорта. Существующий noVNC доступен через SSO, но активная сессия установки ещё не авторизована.

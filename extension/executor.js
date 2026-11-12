@@ -74,11 +74,19 @@ export function keyDescription(input, suppliedCode, suppliedModifiers) {
 }
 
 /** All Chrome calls originate here. The server remains the durable lease authority. */
-export function createExecutor({ chrome, now = Date.now } = {}) {
+export function createExecutor({ chrome, now = Date.now,
+  setTimeout = globalThis.setTimeout.bind(globalThis),
+  clearTimeout = globalThis.clearTimeout.bind(globalThis),
+  recoveryTimeoutMs = 5000,
+} = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
   const attached = new Set();
+  const focusInitialized = new Set();
   const heldInputs = new Map();
+  const runners = new Map();
+  const runningTabs = new Map();
+  const recoveries = new Map();
   let latestConnection;
   let disposed = false;
 
@@ -93,18 +101,33 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
   });
   const onDetach = (source, reason) => {
     attached.delete(source.tabId);
+    focusInitialized.delete(source.tabId);
     heldInputs.delete(source.tabId);
+    const recovery = recoveries.get(source.tabId);
+    if (recovery) completeRecovery(recovery);
+    const runner = runningTabs.get(source.tabId);
+    if (runner?.pendingNative) interrupt(runner, 'DEBUGGER_DETACHED', 'Chrome detached the debugger.', true);
     emit('debugger.detached', { tabId: source.tabId, reason });
   };
   const onRemoved = (id, info) => {
     attached.delete(id);
+    focusInitialized.delete(id);
     heldInputs.delete(id);
+    const recovery = recoveries.get(id);
+    if (recovery) completeRecovery(recovery);
+    const runner = runningTabs.get(id);
+    if (runner?.pendingNative) interrupt(runner, 'TAB_CLOSED', 'The tab was closed.', true);
     latestConnection?.leases.delete(id);
     emit('tab.closed', { tabId: id, ...info });
   };
   const onReplaced = (addedTabId, removedTabId) => {
     attached.delete(removedTabId);
+    focusInitialized.delete(removedTabId);
     heldInputs.delete(removedTabId);
+    const recovery = recoveries.get(removedTabId);
+    if (recovery) completeRecovery(recovery);
+    const runner = runningTabs.get(removedTabId);
+    if (runner?.pendingNative) interrupt(runner, 'TAB_REPLACED', 'Chrome replaced the tab.', true);
     latestConnection?.leases.delete(removedTabId);
     emit('tab.replaced', { addedTabId, removedTabId });
   };
@@ -114,13 +137,72 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
   chrome.tabs.onReplaced?.addListener(onReplaced);
 
   function createConnection(epoch, isActive, emitEvent = () => {}) {
-    const connection = { epoch, isActive, emit: emitEvent, leases: new Map(), cancelled: new Set() };
+    if (latestConnection) disconnect(latestConnection);
+    const connection = { epoch, isActive, emit: emitEvent, leases: new Map(), cancelled: new Set(),
+      runners: new Map(), disconnected: false };
     latestConnection = connection;
     return connection;
   }
 
+  function completeRecovery(recovery) {
+    // A late detach response must never clear a replacement session's state.
+    if (recoveries.get(recovery.tabId) !== recovery) return;
+    recoveries.delete(recovery.tabId);
+    attached.delete(recovery.tabId);
+    focusInitialized.delete(recovery.tabId);
+    heldInputs.delete(recovery.tabId);
+    recovery.resolve({ detached: true });
+  }
+
+  function beginRecovery(runner) {
+    const id = runner.command.args.tabId;
+    if (runningTabs.get(id) !== runner || runner.recovery) return;
+    let resolve;
+    const done = new Promise(yes => { resolve = yes; });
+    const recovery = { tabId: id, runner, done, resolve };
+    runner.recovery = recovery;
+    recoveries.set(id, recovery);
+    // This request belongs to the current runner, before its queue is released.
+    // Chrome's detach also rejects its outstanding sendCommand requests.
+    let detached;
+    try { detached = Promise.resolve(chrome.debugger.detach({ tabId: id })); }
+    catch (error) { detached = Promise.reject(error); }
+    void detached.then(() => completeRecovery(recovery), error => {
+      if (recoveries.get(id) !== recovery) return;
+      if (/Debugger is not attached|No tab with given id/i.test(error?.message ?? '')) {
+        completeRecovery(recovery);
+      } else {
+        recovery.resolve({ detached: false, code: 'DEBUGGER_DETACH_FAILED',
+          message: error?.message ?? 'Chrome did not detach the debugger.' });
+      }
+    });
+  }
+
+  function interrupt(runner, code, message, alreadyDetached = false) {
+    if (!runner || runner.finished || runner.error) return;
+    runner.error = runner.dispatched
+      ? new ExecutorError('OUTCOME_UNKNOWN', `${message} Chrome may already have applied the operation.`,
+        { outcomeUnknown: true, reason: code, commandId: runner.command.id })
+      : new ExecutorError(code, message);
+    if (!alreadyDetached && runner.pendingNative) beginRecovery(runner);
+    runner.abort(runner.error);
+  }
+
+  function disconnect(connection) {
+    if (!connection || connection.disconnected) return;
+    connection.disconnected = true;
+    for (const runner of connection.runners.values()) {
+      interrupt(runner, 'STALE_EPOCH', 'The browser connection ended.');
+    }
+  }
+
+  function cancel(connection, id) {
+    connection.cancelled.add(id);
+    interrupt(connection.runners.get(id), 'CANCELLED', 'Cancellation was requested.');
+  }
+
   function updateLease(connection, lease) {
-    if (connection !== latestConnection || !connection.isActive()) return false;
+    if (connection.disconnected || connection !== latestConnection || !connection.isActive()) return false;
     const id = tabId(lease?.tabId);
     if (typeof lease.leaseId !== 'string' || !lease.leaseId ||
         !Number.isSafeInteger(lease.fence) || lease.fence < 1 ||
@@ -136,7 +218,9 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
   }
 
   function guard(command, connection, leased, { cleanup = false } = {}) {
-    if (disposed || connection !== latestConnection || !connection.isActive() || command.epoch !== connection.epoch) {
+    const runner = runners.get(command);
+    if (runner?.error) throw runner.error;
+    if (disposed || connection.disconnected || connection !== latestConnection || !connection.isActive() || command.epoch !== connection.epoch) {
       fail('STALE_EPOCH', 'This command belongs to an inactive browser connection.');
     }
     if (!cleanup && connection.cancelled.has(command.id)) fail('CANCELLED', 'Command cancelled.');
@@ -156,22 +240,54 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
     }
   }
 
+  async function debuggerCall(command, connection, invoke, { cleanup = false } = {}) {
+    guard(command, connection, true, { cleanup });
+    const runner = runners.get(command);
+    const pending = {};
+    runner.pendingNative = pending;
+    runner.dispatched = true;
+    try {
+      // Both outcomes have handlers even when interruption wins the race.
+      const native = Promise.resolve(invoke());
+      const result = await Promise.race([native, runner.aborted.then(error => { throw error; })]);
+      // Check before pendingNative is cleared. If interrupt detached the target,
+      // attach/focus callers must not resurrect their cached session state.
+      if (runner.error) throw runner.error;
+      return result;
+    } catch (error) {
+      throw runner.error ?? error;
+    } finally {
+      if (runner.pendingNative === pending) runner.pendingNative = undefined;
+    }
+  }
+
   async function attach(command, connection) {
     guard(command, connection, true);
     const id = command.args.tabId;
     if (!attached.has(id)) {
-      await chrome.debugger.attach({ tabId: id }, '1.3');
+      await debuggerCall(command, connection, () => chrome.debugger.attach({ tabId: id }, '1.3'));
       attached.add(id);
     }
     // A lease handoff, disconnect or cancellation may have happened during attach.
     guard(command, connection, true);
+    if (!focusInitialized.has(id)) {
+      // Keep this target rendering before input. Chromium's ForceRedraw path can
+      // otherwise stall background screenshots after input. This emulates page
+      // focus; it does not select a browser tab or focus a browser window.
+      await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
+        { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
+      focusInitialized.add(id);
+      guard(command, connection, true);
+    }
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {
     if (!cleanup) await attach(command, connection);
     guard(command, connection, true, { cleanup });
-    return chrome.debugger.sendCommand({ tabId: command.args.tabId,
-      ...(sessionId ? { sessionId } : {}) }, method, params);
+    const result = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
+      { tabId: command.args.tabId, ...(sessionId ? { sessionId } : {}) }, method, params), { cleanup });
+    guard(command, connection, true, { cleanup });
+    return result;
   }
 
   async function evaluate(command, connection, expression, awaitPromise = false) {
@@ -184,7 +300,9 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
     return response;
   }
 
-  function rememberInput(id, value) {
+  function rememberInput(command, connection, value) {
+    guard(command, connection, true);
+    const id = command.args.tabId;
     const values = heldInputs.get(id) ?? [];
     values.push(value); heldInputs.set(id, values);
   }
@@ -208,7 +326,7 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
   async function dispatchKey(command, connection, description) {
     const { text: keyText, unmodifiedText, ...up } = description;
     const release = { method: 'Input.dispatchKeyEvent', params: { type: 'keyUp', ...up } };
-    rememberInput(command.args.tabId, release);
+    rememberInput(command, connection, release);
     try {
       await cdp(command, connection, 'Input.dispatchKeyEvent', { type: 'keyDown', ...description });
     } finally {
@@ -310,7 +428,7 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
         await cdp(command, connection, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
         const release = { method: 'Input.dispatchMouseEvent',
           params: { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: 1 } };
-        rememberInput(args.tabId, release);
+        rememberInput(command, connection, release);
         try {
           await cdp(command, connection, 'Input.dispatchMouseEvent',
             { type: 'mousePressed', x, y, button, buttons: BUTTONS[button], clickCount: 1 });
@@ -366,6 +484,56 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
     return result ?? null;
   }
 
+  async function runQueued(command, connection) {
+    const leased = TAB_OPERATIONS.has(command.operation);
+    guard(command, connection, leased);
+    const id = leased ? command.args.tabId : undefined;
+    if (leased && recoveries.has(id)) {
+      fail('DEBUGGER_RECOVERY_PENDING', 'Chrome has not confirmed the previous debugger detach.',
+        { tabId: id, dispatched: false });
+    }
+    let abort;
+    const aborted = new Promise(resolve => { abort = resolve; });
+    const runner = { command, connection, aborted, abort, dispatched: false, finished: false };
+    runners.set(command, runner);
+    connection.runners.set(command.id, runner);
+    if (leased) runningTabs.set(id, runner);
+    function armDeadline() {
+      const remaining = command.deadline - now();
+      if (remaining <= 0) interrupt(runner, 'DEADLINE_EXCEEDED', 'The command deadline elapsed.');
+      else runner.deadlineTimer = setTimeout(armDeadline, Math.min(remaining, 2147483647));
+    }
+    if (command.deadline !== undefined) armDeadline();
+    try {
+      const result = await run(command, connection);
+      if (runner.error) throw runner.error;
+      return result;
+    }
+    catch (error) { throw runner.error ?? error; }
+    finally {
+      if (runner.deadlineTimer !== undefined) clearTimeout(runner.deadlineTimer);
+      try {
+        if (runner.recovery) {
+          let timer;
+          const recovery = await Promise.race([runner.recovery.done, new Promise(resolve => {
+            timer = setTimeout(() => resolve({ detached: false, code: 'DEBUGGER_DETACH_TIMEOUT' }), recoveryTimeoutMs);
+          })]);
+          clearTimeout(timer);
+          if (!recovery.detached) {
+            runner.error.details = { ...runner.error.details, recoveryCode: recovery.code, tabId: id };
+            emit('debugger.recovery', { tabId: id, commandId: command.id, code: recovery.code,
+              message: recovery.message ?? 'Chrome did not confirm debugger detach before the recovery deadline.' });
+          }
+        }
+      } finally {
+        runner.finished = true;
+        runners.delete(command);
+        if (connection.runners.get(command.id) === runner) connection.runners.delete(command.id);
+        if (leased && runningTabs.get(id) === runner) runningTabs.delete(id);
+      }
+    }
+  }
+
   async function execute(command, connection) {
     if (!command || typeof command.id !== 'string' || !command.id) fail('INVALID_COMMAND', 'Command id is required.');
     const leased = TAB_OPERATIONS.has(command.operation);
@@ -373,7 +541,7 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
     const queueKey = leased ? `tab:${tabId(command.args?.tabId)}` :
       PROFILE_MUTATIONS.has(command.operation) ? 'profile' : undefined;
     const previous = queueKey === undefined ? undefined : queues.get(queueKey);
-    const result = (previous ?? Promise.resolve()).catch(() => {}).then(() => run(command, connection));
+    const result = (previous ?? Promise.resolve()).catch(() => {}).then(() => runQueued(command, connection));
     if (queueKey !== undefined) queues.set(queueKey, result);
     try { return await result; }
     finally {
@@ -383,6 +551,7 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
   }
 
   function dispose() {
+    disconnect(latestConnection);
     disposed = true;
     chrome.debugger.onEvent.removeListener(onDebuggerEvent);
     chrome.debugger.onDetach.removeListener(onDetach);
@@ -390,6 +559,5 @@ export function createExecutor({ chrome, now = Date.now } = {}) {
     chrome.tabs.onReplaced?.removeListener(onReplaced);
   }
 
-  return { createConnection, updateLease, execute,
-    cancel: (connection, id) => connection.cancelled.add(id), dispose };
+  return { createConnection, updateLease, execute, cancel, disconnect, dispose };
 }

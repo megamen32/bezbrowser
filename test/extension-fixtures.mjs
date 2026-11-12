@@ -10,7 +10,7 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
-export function mockChrome({ stored = {}, sendCommand } = {}) {
+export function mockChrome({ stored = {}, sendCommand, detach } = {}) {
   const calls = [];
   const storage = { ...stored };
   const tabRows = new Map([[1, { id: 1, windowId: 1, title: 'One', url: 'https://example.test/', active: true, incognito: false }]]);
@@ -31,6 +31,7 @@ export function mockChrome({ stored = {}, sendCommand } = {}) {
     debugger: {
       onEvent: event(), onDetach: event(),
       async attach(...args) { record('debugger.attach', args); },
+      async detach(...args) { record('debugger.detach', args); return detach?.(...args); },
       async sendCommand(...args) {
         record('debugger.sendCommand', args);
         if (sendCommand) return sendCommand(...args);
@@ -79,11 +80,21 @@ export function fakeTimers() {
   const timers = new Map();
   return {
     now: () => clock,
-    setTimeout: (fn, delay) => { timers.set(++id, { fn, delay, interval: false }); return id; },
+    setTimeout: (fn, delay) => { timers.set(++id, { fn, delay, due: clock + delay, interval: false }); return id; },
     clearTimeout: key => timers.delete(key),
     setInterval: (fn, delay) => { timers.set(++id, { fn, delay, interval: true }); return id; },
     clearInterval: key => timers.delete(key),
     fireInterval(delay) { clock += delay; for (const timer of [...timers.values()]) if (timer.interval && timer.delay === delay) timer.fn(); },
+    advance(ms) {
+      const end = clock + ms;
+      for (;;) {
+        const next = [...timers.entries()].filter(([, timer]) => !timer.interval && timer.due <= end)
+          .sort((a, b) => a[1].due - b[1].due)[0];
+        if (!next) break;
+        clock = next[1].due; timers.delete(next[0]); next[1].fn();
+      }
+      clock = end;
+    },
     timers,
   };
 }

@@ -67,4 +67,6 @@ BEZBROWSER_CHROME=/absolute/path/to/chromium node --test test/chrome-integration
 
 Он запускает собственный браузер с расширением, создаёт две тестовые вкладки, выполняет ввод и CDP, проверяет PNG screenshot, Tasks и автоматическое восстановление соединения. Chromium должен поддерживать загрузку unpacked extension в тестовом процессе. Пользовательский профиль для этого теста не используется.
 
+Результаты проверки фоновых снимков и известная особенность Chromium 153 описаны в [docs/CHROME_SCREENSHOTS.md](docs/CHROME_SCREENSHOTS.md). Эмуляция фокуса относится к отдельному target и не переключает активную вкладку браузера.
+
 Контракт внутреннего транспорта: [docs/PROTOCOL.md](docs/PROTOCOL.md).

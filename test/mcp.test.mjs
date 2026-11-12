@@ -137,6 +137,7 @@ test('task subscriptions acknowledge first and deliver only authorized task snap
   const response = await f.post('subscriptions/listen', { notifications: { taskIds: [taskId] } }, { signal: controller.signal });
   assert.equal(response.status, 200, response.status === 200 ? '' : await response.text());
   assert.match(response.headers.get('content-type'), /text\/event-stream/);
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
   const reader = response.body.getReader();
   const messages = [];
   let buffer = '';

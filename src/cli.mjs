@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './ws-runtime.mjs';
 import { parseArgs } from 'node:util';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';

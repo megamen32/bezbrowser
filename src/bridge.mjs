@@ -1,3 +1,4 @@
+import './ws-runtime.mjs';
 import { EventEmitter } from 'node:events';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';

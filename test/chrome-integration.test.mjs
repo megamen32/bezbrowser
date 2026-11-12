@@ -94,6 +94,21 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     assert.equal(created.resultType,'task');
     const completed=await waitFor(async()=>{const result=await rpc('tasks/get',{taskId:created.taskId},'agent-a',true);return result.status==='completed'?result:false;});
     assert.match(JSON.stringify(completed),/task-finished/);
+    const pending=await call('browser_evaluate',{...argsA,expression:'document.title="native-task-running"; new Promise(()=>{})',awaitPromise:true},'agent-a',true);
+    assert.equal(pending.resultType,'task');
+    await waitFor(async()=>{
+      const listed=await call('browser_tabs',{action:'list'});
+      return listed.structuredContent.tabs.some(tab=>(tab.tabId??tab.id)===argsA.tabId&&tab.title==='native-task-running');
+    });
+    await rpc('tasks/cancel',{taskId:pending.taskId},'agent-a',true);
+    const cancelled=await waitFor(async()=>{
+      const result=await rpc('tasks/get',{taskId:pending.taskId},'agent-a',true);
+      return result.status==='failed'?result:false;
+    });
+    assert.match(JSON.stringify(cancelled),/OUTCOME_UNKNOWN/);
+    const nextOwner=(await call('browser_tab_claim',{tabId:argsA.tabId,force:true},'agent-b')).structuredContent;
+    const recovered=await call('browser_evaluate',{tabId:argsA.tabId,leaseId:nextOwner.leaseId,expression:'6*7'},'agent-b');
+    assert.ok(JSON.stringify(recovered.structuredContent).includes('42'));
     await runtime.close();runtime=await startServer({...config,port});
     t.diagnostic('Server restarted; waiting for extension reconnect.');
     await waitFor(()=>runtime.service.bridge.list().length===1);
@@ -113,7 +128,9 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     assert.equal(runtime.service.bridge.list()[0].browserId,browserId);
     assert.notEqual(runtime.service.bridge.list()[0].bootId,bootId);
     const restarted=(await call('browser_tabs',{action:'create',url:html('After Chrome restart')})).structuredContent;
-    const alive=await call('browser_evaluate',{tabId:restarted.lease.tabId,leaseId:restarted.lease.leaseId,expression:'document.title'});
-    assert.match(JSON.stringify(alive),/After Chrome restart/);
+    await waitFor(async()=>{
+      const alive=await call('browser_evaluate',{tabId:restarted.lease.tabId,leaseId:restarted.lease.leaseId,expression:'document.title'});
+      return /After Chrome restart/.test(JSON.stringify(alive));
+    });
     await call('browser_tabs',{action:'close',tabId:restarted.lease.tabId,leaseId:restarted.lease.leaseId});
   });

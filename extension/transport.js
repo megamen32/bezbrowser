@@ -14,7 +14,7 @@ export function createTransport({
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
   setInterval = globalThis.setInterval.bind(globalThis),
   clearInterval = globalThis.clearInterval.bind(globalThis),
-  executor = createExecutor({ chrome, now }),
+  executor = createExecutor({ chrome, now, setTimeout, clearTimeout }),
 } = {}) {
   const bootId = crypto.randomUUID();
   let browserId;
@@ -59,6 +59,7 @@ export function createTransport({
   function endContext(context) {
     if (context.closed) return;
     context.closed = true;
+    executor.disconnect(context.connection);
     if (context.handshakeTimer !== undefined) clearTimeout(context.handshakeTimer);
     if (context.heartbeatTimer !== undefined) clearInterval(context.heartbeatTimer);
     if (current === context) {

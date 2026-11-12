@@ -1,3 +1,4 @@
+import './ws-runtime.mjs';
 import { createServer } from 'node:http';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, statSync, mkdirSync, openSync, closeSync, writeFileSync, unlinkSync } from 'node:fs';

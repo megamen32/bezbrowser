@@ -45,8 +45,53 @@ test('two tabs run independently while a second command on one tab waits', async
   const later = s.executor.execute(s.command('navigate', { url: 'https://later.test/' }), s.connection);
   await until(() => s.calls.filter(call => call.args[1] === 'Runtime.evaluate').length === 2);
   assert.equal(s.calls.some(call => call.args[1] === 'Page.navigate'), false);
+  for (const id of [1, 2]) {
+    const calls = s.calls.filter(call => call.args[0]?.tabId === id);
+    const focus = calls.findIndex(call => call.args[1] === 'Emulation.setFocusEmulationEnabled');
+    assert.ok(focus > calls.findIndex(call => call.api === 'debugger.attach'));
+    assert.ok(focus < calls.findIndex(call => call.args[1] === 'Runtime.evaluate'));
+    assert.deepEqual(calls[focus].args[2], { enabled: true });
+  }
+  assert.equal(s.calls.some(call => call.api === 'tabs.update' || call.args[1] === 'Page.bringToFront'), false);
   second.resolve({ result: { value: 2 } }); await b;
   first.resolve({ result: { value: 1 } }); await a; await later;
+});
+
+test('handoff during focus initialization stops old input and preserves the per-tab queue', async t => {
+  const initializing = deferred();
+  const s = setup({ sendCommand: async (_target, method) =>
+    method === 'Emulation.setFocusEmulationEnabled' ? initializing.promise : {} });
+  t.after(() => s.executor.dispose());
+  const old = s.executor.execute(s.command('type', { text: 'old' }), s.connection);
+  const rejected = assert.rejects(old, { code: 'LEASE_LOST' });
+  await until(() => s.calls.some(call => call.args[1] === 'Emulation.setFocusEmulationEnabled'));
+  const nextLease = { ...s.lease, leaseId: 'next-owner', fence: 2 };
+  s.executor.updateLease(s.connection, nextLease);
+  const next = s.executor.execute(s.command('navigate', { url: 'https://new-owner.test/' }, { lease: nextLease }), s.connection);
+  assert.equal(s.calls.some(call => call.args[1] === 'Page.navigate'), false);
+  initializing.resolve({});
+  await rejected; await next;
+  assert.equal(s.calls.some(call => call.args[1] === 'Input.insertText'), false);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Emulation.setFocusEmulationEnabled').length, 1);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Page.navigate').length, 1);
+});
+
+test('lease loss during attach defers target focus initialization to the new owner', async t => {
+  const attaching = deferred();
+  const s = setup(); t.after(() => s.executor.dispose());
+  const original = s.chrome.debugger.attach;
+  s.chrome.debugger.attach = async (...args) => { await original(...args); await attaching.promise; };
+  const old = s.executor.execute(s.command('type', { text: 'old' }), s.connection);
+  const rejected = assert.rejects(old, { code: 'LEASE_LOST' });
+  await until(() => s.calls.some(call => call.api === 'debugger.attach'));
+  const nextLease = { ...s.lease, leaseId: 'next-owner', fence: 2 };
+  s.executor.updateLease(s.connection, nextLease);
+  attaching.resolve({}); await rejected;
+  assert.equal(s.calls.some(call => call.args[1] === 'Emulation.setFocusEmulationEnabled'), false);
+  await s.executor.execute(s.command('type', { text: 'new' }, { lease: nextLease }), s.connection);
+  assert.equal(s.calls.filter(call => call.api === 'debugger.attach').length, 1);
+  assert.deepEqual(s.calls.filter(call => call.args[1] === 'Input.insertText').map(call => call.args[2]), [{ text: 'new' }]);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Emulation.setFocusEmulationEnabled').length, 1);
 });
 
 test('new connection epoch prevents old in-flight multi-step mutation from continuing', async t => {
@@ -54,7 +99,7 @@ test('new connection epoch prevents old in-flight multi-step mutation from conti
   const s = setup({ sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? pending.promise : {} });
   t.after(() => s.executor.dispose());
   const old = s.executor.execute(s.command('type', { selector: '#input', text: 'old' }), s.connection);
-  const rejected = assert.rejects(old, { code: 'STALE_EPOCH' });
+  const rejected = assert.rejects(old, error => error.code === 'OUTCOME_UNKNOWN' && error.details.reason === 'STALE_EPOCH');
   await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
   s.executor.createConnection('epoch-2', () => true);
   pending.resolve({ result: { value: true } });
@@ -79,13 +124,14 @@ test('expiry and cancellation are checked after the queue before another mutatio
   const s = setup({ now: () => clock, sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? pending.promise : {} });
   t.after(() => s.executor.dispose());
   const active = s.executor.execute(s.command('evaluate', { expression: 'work()' }), s.connection);
+  const activeRejected = assert.rejects(active, { code: 'LEASE_EXPIRED' });
   await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
   const cancelled = s.command('tabs.close');
   const queued = s.executor.execute(cancelled, s.connection);
   const rejected = assert.rejects(queued, { code: 'CANCELLED' });
   s.executor.cancel(s.connection, cancelled.id);
   clock = 11000;
-  pending.resolve({ result: { value: true } }); await active; await rejected;
+  pending.resolve({ result: { value: true } }); await activeRejected; await rejected;
   assert.equal(s.calls.some(call => call.api === 'tabs.remove'), false);
   await assert.rejects(s.executor.execute(s.command('tabs.update', { update: { pinned: true } }), s.connection), { code: 'LEASE_EXPIRED' });
 });
@@ -100,19 +146,20 @@ test('raw CDP child sessions, extension uninstall and all tab operations have no
   assert.equal(s.calls.some(call => call.api === 'tabs.remove'), true);
 });
 
-test('keypress cleanup follows cancellation but does not cross a lease handoff', async t => {
+test('keypress cancellation detaches pending native input without continuing old steps', async t => {
   const keyDown = deferred();
   const s = setup({ sendCommand: async (_target, method, params) =>
     method === 'Input.dispatchKeyEvent' && params.type === 'keyDown' ? keyDown.promise : {} });
   t.after(() => s.executor.dispose());
   const command = s.command('key', { key: 'Control+A' });
   const pending = s.executor.execute(command, s.connection);
-  const rejected = assert.rejects(pending, { code: 'CANCELLED' });
+  const rejected = assert.rejects(pending, error => error.code === 'OUTCOME_UNKNOWN' && error.details.reason === 'CANCELLED');
   await until(() => s.calls.some(call => call.args[2]?.type === 'keyDown'));
   s.executor.cancel(s.connection, command.id);
   keyDown.resolve({}); await rejected;
   const events = s.calls.filter(call => call.args[1] === 'Input.dispatchKeyEvent').map(call => call.args[2]);
-  assert.deepEqual(events.map(value => value.type), ['keyDown', 'keyUp']);
+  assert.deepEqual(events.map(value => value.type), ['keyDown']);
+  assert.equal(s.calls.filter(call => call.api === 'debugger.detach').length, 1);
   assert.equal(events[0].modifiers, 2);
 });
 

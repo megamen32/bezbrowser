@@ -73,11 +73,21 @@ test('disconnect never replays a command or sends its response on a replacement 
     args: { tabId: 1, expression: 'sideEffect()' }, lease });
   await until(() => s.calls.some(call => call.args[1] === 'Runtime.evaluate'));
   s.socket.close();
+  await until(() => s.calls.some(call => call.api === 'debugger.detach'));
   await s.transport.reconnect();
   const replacement = FakeSocket.instances.at(-1);
   const nextHello = await authenticate(replacement, 'epoch-2');
   await until(() => s.transport.getStatus().epoch === 'epoch-2');
   assert.equal(nextHello.browserId, originalHello.browserId);
+  const nextLease = { ...lease, leaseId: 'new-connection-lease', fence: 2 };
+  replacement.receive({ type: 'lease', epoch: 'epoch-2', lease: nextLease });
+  replacement.receive({ type: 'command', id: 'after-reconnect', epoch: 'epoch-2', operation: 'navigate',
+    args: { tabId: 1, url: 'https://after-reconnect.test/' }, lease: nextLease });
+  await until(() => replacement.sent.some(message => message.type === 'result' && message.id === 'after-reconnect'));
+  assert.equal(replacement.sent.find(message => message.id === 'after-reconnect').error, undefined);
+  assert.equal(s.calls.filter(call => call.api === 'debugger.detach').length, 1);
+  assert.equal(s.calls.filter(call => call.api === 'debugger.attach').length, 2);
+  // The new owner ran while the old native promise was still unresolved.
   operation.resolve({ result: { value: 'old result' } });
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(s.calls.filter(call => call.args[1] === 'Runtime.evaluate').length, 1);
