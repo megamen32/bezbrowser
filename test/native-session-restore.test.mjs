@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildSessionLaunchPlan, createSessionRestoreMarker } from '../scripts/install-extension.mjs';
+
+const buildPlan = options => buildSessionLaunchPlan({ restoreMarker: createSessionRestoreMarker(), ...options });
+const userDataDir = '/tmp/Chrome profile root';
+const active = ['Default', 'Profile 3', 'Profile 8', 'Profile 9'];
+
+test('all active profiles restore in one startup without a profile override and with an owned marker', () => {
+  const plan = buildPlan({ userDataDir, profileNames: ['Profile 3', 'Profile 8', 'Profile 9', 'Default'],
+    localState: { profile: { last_active_profiles: active, last_used: 'Default' } } });
+  assert.deepEqual(plan.expectedNativeProfiles, active);
+  assert.deepEqual(plan.additionalProfiles, []);
+  assert.equal(plan.launches.length, 1);
+  assert.deepEqual(plan.launches[0].args, ['--user-data-dir=' + userDataDir, '--restore-last-session', plan.restoreMarker.url]);
+  assert.ok(plan.launches.every(launch => launch.args.every(arg => !arg.startsWith('--profile-directory'))));
+  const prefix = 'data:text/html;charset=utf-8,';
+  assert.ok(plan.restoreMarker.url.startsWith(prefix));
+  const html = decodeURIComponent(plan.restoreMarker.url.slice(prefix.length));
+  assert.ok(html.includes('data-bezbrowser-install="' + plan.restoreMarker.id + '"'));
+  assert.ok(html.includes('setTimeout(()=>window.close(),1000)'));
+  const otherMarker = createSessionRestoreMarker();
+  assert.notEqual(otherMarker.id, plan.restoreMarker.id);
+  assert.notEqual(otherMarker.url, plan.restoreMarker.url);
+});
+
+test('an inactive selected profile gets exactly one additional explicit startup without a marker', () => {
+  const plan = buildPlan({ userDataDir, profileNames: [...active, 'Profile 7', 'Profile 7'],
+    localState: { profile: { last_active_profiles: active, last_used: 'Default' } } });
+  assert.deepEqual(plan.additionalProfiles, ['Profile 7']);
+  assert.equal(plan.launches.length, 2);
+  assert.equal(plan.launches[0].kind, 'native-session-restore');
+  assert.equal(plan.launches[1].kind, 'additional-profile');
+  assert.equal(plan.launches[1].profile, 'Profile 7');
+  assert.equal(plan.launches.flatMap(item => item.args).filter(arg => arg.startsWith('--profile-directory')).length, 1);
+  assert.deepEqual(plan.launches[1].args, ['--user-data-dir=' + userDataDir, '--profile-directory=Profile 7', '--restore-last-session']);
+});
+
+test('one native profile or last-used fallback starts explicitly and leaves no self-closing marker', () => {
+  for (const profile of [
+    { last_active_profiles: ['Profile 3'], last_used: 'Default' },
+    { last_active_profiles: [], last_used: 'Profile 3' },
+  ]) {
+    const plan = buildPlan({ userDataDir, profileNames: ['Profile 3', 'Default'], localState: { profile } });
+    assert.deepEqual(plan.expectedNativeProfiles, ['Profile 3']);
+    assert.deepEqual(plan.additionalProfiles, ['Default']);
+    assert.deepEqual(plan.launches[0].args, ['--user-data-dir=' + userDataDir, '--profile-directory=Profile 3', '--restore-last-session']);
+    assert.equal(plan.restoreMarker, null);
+    assert.equal(plan.launches.length, 2);
+  }
+});
+
+test('fresh profiles use the requested profile, then Default when no request is available', () => {
+  for (const localState of [{}, { profile: { last_active_profiles: ['../outside', null, '.'], last_used: '../outside' } }]) {
+    for (const names of [['Profile 7', 'Profile 7'], []]) {
+      const expected = names[0] || 'Default';
+      const plan = buildPlan({ userDataDir, profileNames: names, localState });
+      assert.deepEqual(plan.expectedNativeProfiles, [expected]);
+      assert.deepEqual(plan.additionalProfiles, []);
+      assert.equal(plan.launches.length, 1);
+      assert.equal(plan.nativeSelectionSource, names.length ? 'requested_profile' : 'Default');
+      assert.equal(plan.restoreMarker, null);
+      assert.ok(plan.launches[0].args.includes('--profile-directory=' + expected));
+    }
+  }
+});
+
+test('fresh Local State determines restored profiles independently of older requested union without mutating inputs', () => {
+  const localState = { profile: { last_active_profiles: ['Default', 'Profile 8'], last_used: 'Default' } };
+  const before = structuredClone(localState);
+  const names = [...active];
+  const plan = buildPlan({ userDataDir, profileNames: names, localState });
+  assert.deepEqual(plan.expectedNativeProfiles, ['Default', 'Profile 8']);
+  assert.deepEqual(plan.additionalProfiles, ['Profile 3', 'Profile 9']);
+  assert.deepEqual(localState, before);
+  assert.deepEqual(names, active);
+});
+
+test('custom arguments preserve native launch behavior, and conflicting profile selection or marker fails', () => {
+  const plan = buildPlan({ userDataDir, profileNames: ['Default'], extraArgs: ['--window-size=1200,800'],
+    localState: { profile: { last_active_profiles: active } } });
+  assert.deepEqual(plan.launches[0].args, ['--user-data-dir=' + userDataDir, '--restore-last-session', '--window-size=1200,800', plan.restoreMarker.url]);
+  for (const override of ['--profile-directory=Profile 3', '--profile-directory', '--user-data-dir=/elsewhere']) {
+    assert.throws(() => buildPlan({ userDataDir, profileNames: ['Default'], extraArgs: [override] }),
+      error => error.code === 'CONFLICTING_LAUNCH_ARGUMENT');
+  }
+  assert.throws(() => buildSessionLaunchPlan({ userDataDir, profileNames: active,
+    localState: { profile: { last_active_profiles: active } } }), error => error.code === 'INVALID_RESTORE_MARKER');
+});
