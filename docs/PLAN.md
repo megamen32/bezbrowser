@@ -39,7 +39,7 @@ Deployment agent: текущая инфраструктура, bootstrap и inst
 
 ## Дальнейшие проверки и обновления
 
-Полный перезапуск личного Chrome является отдельной проверкой; результаты Reload расширения и перезапуска изолированного тестового Chromium её не заменяют.
+В первоначальной приёмке полный перезапуск личного Chrome оставался отдельной проверкой. 13 ноября выполнены реальные перезапуски личных Chrome Intel/M1, Brave Intel и Edge M1. Результаты Reload расширения учитываются отдельно от перезапуска всего браузера.
 
 Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e4c5b01355-cbba1a44/extension`, хотя при установке выбирался `PREFIX/current/extension`. Переключение `current` и обычный Reload не обновляют загруженный extension release. Действующая установка прошла приёмку. Новый install-extension автоматизирует выбор физического каталога с сохранением того же extension ID. Прежние файлы остаются доступными для отката. Подробности: [INSTALL.md](INSTALL.md) и [DEPLOYMENT.md](DEPLOYMENT.md).
 
@@ -76,4 +76,24 @@ Canonical defaults доставлены на шесть хостов: 20 кон�
 
 CI browser fixture сохраняет точный список разрешённых extensions и включает проверенный CDP screenshot surface mode. Реальные bezbrowser и Vibe acceptance пройдены; AgentHerder PR65 merged `b371e9a0e57f12f44bf069ef5277e71afb81991f`. Отдельный общий five-harness run не дошёл до моделей из-за отсутствующего pinned runtime manifest, без созданных browser fixtures; успех этого запуска не заявлен.
 
-Оставшийся этап: применить готовые native templates к Intel Chrome Profile8/9, M1 Chrome Profile2..6/Edge Default и перевести primary Chrome server100 из временной в постоянную регистрацию. После этого зафиксировать матрицу фактически подключённых профилей и cold-start receipts.
+Native templates применены к Intel Chrome Profile8/9 и M1 Chrome Profile2..6/Edge Default. Primary Chrome server100 также переведён в постоянную регистрацию. На Intel подтверждены пять подключений и native flags38; на M1 все восемь профилей прошли полный acceptance. Отдельные экземпляры managed44, managed88 и CI получают расширение из постоянного launcher. Подробные результаты и границы проверок сохраняются в deployment receipts.
+
+## Исправление восстановления нескольких профилей
+
+PR3, merge `e478e09b4e7250bfeabff631d0e6d94e96e79733`, меняет порядок запуска: несколько ранее активных профилей восстанавливаются одним первым процессом без `--profile-directory`. Собственная локальная страница закрывается сама и позволяет пройти обычный startup без profile picker. Дополнительно открываются только выбранные профили вне native restore set. Один профиль запускается напрямую.
+
+На настоящем headed Chrome152 Linux две независимые сессии сохранили browserId и исходные HTTP-вкладки после вызова самой команды установки. Новый процесс работал без CDP listener, marker закрылся, native flags38 сохранились. Все шесть целевых unit tests прошли. Mac fixture с двумя профилями завершился до вызова wrapper из-за недоступности обеих свежих identities; этот запуск не считается успешной проверкой восстановления сессии.
+
+При распространении на Intel и M1 часть вкладок пришлось открыть повторно из сохранённых списков и нативных Session backups. Полное восстановление истории и раскладки окон не заявляется. На Intel итоговые HTTP(S)-URL совпали; разница осталась в двух options pages другого расширения. На M1 все шесть восстановительных create и release подтверждены; позднейшие два изменения набора URL зафиксированы без приписывания причины и без принудительного изменения текущей сессии.
+
+Исправленный installer artifact `c992dedd5c866389a35af235b2f5316fec589330` установлен на всех шести машинах. Команда `~/.local/bin/bezbrowser-install-extension` прошла `--help` и `--list-profiles` на каждой. Runtime daemon от этой поставки не перезапускался.
+
+## Миграция профиля Chrome119
+
+Два дополнительных настоящих профиля на server88 обнаружены в conventional Chrome user-data-dir: Default и Profile4. Установленный Chrome119 был ниже minimum_chrome_version 125 расширения. Подготовлены полная резервная копия закрытого user-data-dir и восстановимый старый пакет, затем установлен официальный Chrome157.0.8103.78-1 с проверкой подписи репозитория и хеша пакета. Штатный первый запуск нового Chrome выполнил миграцию профилей.
+
+После этой миграции Chrome оставил в прежнем Secure Preferences authenticators без самих защищённых значений. PR4, merge 9bbded5a12ede7d3e3255309a61072771f2fcffd, исправляет ложный PREF_STORE_CONFLICT: наличие значения в другом store остаётся конфликтом, один оставшийся authenticator не считается preference. Другой store не меняется. Проверены 30 focused cases и 72 независимых комбинации обоих направлений store, ordinary/account scope, absent/null/false/true/{}/0. Реальный Default dry-run прошёл с неизменными хешами обоих файлов.
+
+Матрица 21 установок, доказательства, ограничения восстановления вкладок и итоговые receipts собраны в [FLEET-20261113.md](FLEET-20261113.md).
+
+Финальный native installer artifact 044d29633bd2c17c1d830b2c8c1fe3dc02df8628 доставлен на все 6 hosts. PR5 merge 40448c5c10eade0310a410eafd8fb84389886c4b добавляет Linux user-service launch, независимый от lifetime вызывающей задачи; оба профиля реального canary сохранили IDs и URL. Генератор новых generic child definitions приведён к доставленному default без принудительного общего client ID, с сохранённым явным opt-in для устойчивого namespace Tasks.

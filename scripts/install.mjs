@@ -148,7 +148,7 @@ async function install(args) {
     staged: true, reused, ...activation, release, configPath, stateDir: config.stateDir, nodePath,
     sourceSha256, extensionId: id, extensionPath: path.join(args.activate ? current : release, 'extension'),
     serverUrl, healthUrl: `http://${loopback(config.host) ? urlHost : '127.0.0.1'}:${config.port}/health`,
-    child: { transport: 'stdio', command: nodePath, args: [path.join(current, 'src/cli.mjs'), 'stdio', '--config', configPath, '--client-id', `gptadmin-node-${digest(prefix).slice(0, 12)}`] },
+    child: { transport: 'stdio', command: nodePath, args: [path.join(current, 'src/cli.mjs'), 'stdio', '--config', configPath] },
     activateCommand: [nodePath, path.join(release, 'scripts/service.mjs'), 'activate', '--prefix', prefix, '--release', release, '--expected-current', '<previous-release-path-or-none>', '--service', service],
   };
   console.log(JSON.stringify(result, null, 2));
