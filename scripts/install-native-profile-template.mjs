@@ -202,7 +202,10 @@ async function planInstall({templatePath, profilePath}) {
   const writes = [];
   for (const [store, item] of Object.entries(template.stores)) {
     const before = snapshots[store];
-    for (const key of Object.keys(item.values)) {
+    // Native migrations can leave authenticators after moving their values.
+    // validateTemplate pairs every imported authenticator with its protected
+    // value in this store, so only those values can conflict across stores.
+    for (const key of Object.keys(item.values).filter(key => !key.startsWith('protection.macs.'))) {
       if (STORES.some(other => other !== store && get(snapshots[other].value, key.split('.')) !== undefined)) blockers.push({code: 'PREF_STORE_CONFLICT', message: 'Preference exists in a different native store; initialize this profile with the matching browser before importing: ' + key});
     }
     const id = template.extension.id;

@@ -185,3 +185,62 @@ for (const foreignWrite of [false, true]) test('multi-store failure ' + (foreign
   const receipt = JSON.parse(await fs.readFile(failed.receiptPath, 'utf8'));
   assert.equal(receipt.rollback[0].status, foreignWrite ? 'not-restored' : 'restored');
 });
+
+
+function includeAccountTemplate(f) {
+  f.values['account_values.extensions.ui.developer_mode'] = true;
+  f.values['protection.macs.account_values.extensions.ui.developer_mode'] = 'native-account-mode-hmac';
+  f.values['protection.macs.account_values.extensions.ui.developer_mode_encrypted_hash'] = 'native-account-mode-encrypted';
+}
+
+test('native migration orphan authenticators leave the old preference store byte-identical', async t => {
+  const f = await fixture(t);
+  includeAccountTemplate(f);
+  f.template.stores = {Preferences: {values: f.values}};
+  await fs.writeFile(f.templatePath, JSON.stringify(f.template));
+  const orphanValues = Object.fromEntries(Object.entries(f.values)
+    .filter(([key]) => key.startsWith('protection.macs.'))
+    .map(([key]) => [key, 'old-orphan-authenticator']));
+  const oldStore = mergeStore(f.initial, orphanValues);
+  const before = Buffer.from(JSON.stringify(oldStore, null, 2) + '\n');
+  await fs.writeFile(f.store, before);
+  const plan = await inspectProfile(f);
+  assert.deepEqual(plan.blockers, []);
+  const result = await installTemplate(f);
+  assert.equal(result.status, 'installed');
+  assert.deepEqual(await fs.readFile(f.store), before);
+  const preferences = JSON.parse(await fs.readFile(path.join(f.profilePath, 'Preferences'), 'utf8'));
+  assert.deepEqual(preferences, mergeStore({unrelated: true}, f.values));
+  const receipt = JSON.parse(await fs.readFile(result.receiptPath, 'utf8'));
+  assert.deepEqual(receipt.changes.map(change => change.store), ['Preferences']);
+});
+
+test('existing protected values in another store remain conflicts, even when falsy or empty', async t => {
+  for (const valuePath of ['extensions.settings.' + ID, 'extensions.ui.developer_mode', 'account_values.extensions.ui.developer_mode']) {
+    for (const value of [false, null, {}]) {
+      for (const withAuthenticators of [false, true]) {
+        await t.test(valuePath + ' = ' + JSON.stringify(value) + ', auth=' + withAuthenticators, async child => {
+          const f = await fixture(child);
+          includeAccountTemplate(f);
+          await fs.writeFile(f.templatePath, JSON.stringify(f.template));
+          const values = {[valuePath]: value};
+          if (withAuthenticators) {
+            const keys = valuePath.startsWith('extensions.settings.')
+              ? ['protection.macs.extensions.settings.' + ID, 'protection.macs.extensions.settings_encrypted_hash.' + ID]
+              : ['protection.macs.' + valuePath, 'protection.macs.' + valuePath + '_encrypted_hash'];
+            for (const key of keys) values[key] = 'existing-native-authenticator';
+          }
+          const otherStore = path.join(f.profilePath, 'Preferences');
+          const before = Buffer.from(JSON.stringify(mergeStore({foreign: 'keep'}, values), null, 2) + '\n');
+          await fs.writeFile(otherStore, before);
+          const secureBefore = await fs.readFile(f.store);
+          const plan = await inspectProfile(f);
+          assert.ok(plan.blockers.some(item => item.code === 'PREF_STORE_CONFLICT' && item.message.endsWith(valuePath)));
+          await assert.rejects(installTemplate(f), /Preference exists in a different native store/);
+          assert.deepEqual(await fs.readFile(otherStore), before);
+          assert.deepEqual(await fs.readFile(f.store), secureBefore);
+        });
+      }
+    }
+  }
+});
