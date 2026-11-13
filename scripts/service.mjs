@@ -28,7 +28,7 @@ async function switchCurrent(prefix, release) {
   try { await fs.rename(temporary, current); } finally { await fs.rm(temporary, { force: true }); }
 }
 
-function serviceDefinition(receipt, requested) {
+export function serviceDefinition(receipt, requested) {
   const type = requested === 'auto' ? (process.platform === 'darwin' ? 'launchd' : process.platform === 'linux' ? 'systemd' : 'none') : requested;
   const label = `com.bezrabotnyi.bezbrowser.${digest(receipt.prefix).slice(0, 12)}`;
   const argv = [receipt.nodePath, path.join(receipt.prefix, 'current/src/cli.mjs'), 'serve', '--config', receipt.configPath];
@@ -47,7 +47,7 @@ function serviceDefinition(receipt, requested) {
     return {
       type, label: `${label}.service`, argv,
       file: path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user', `${label}.service`),
-      text: `# ${MANAGED_MARKER}\n[Unit]\nDescription=bezbrowser standalone MCP and extension bridge\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=${argv.map(systemd).join(' ')}\nWorkingDirectory=${systemd(path.join(receipt.prefix, 'current'))}\nRestart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`,
+      text: `# ${MANAGED_MARKER}\n[Unit]\nDescription=bezbrowser standalone MCP and extension bridge\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=${argv.map(systemd).join(' ')}\nWorkingDirectory=${path.join(receipt.prefix, 'current').replace(/%/gu, '%%')}\nRestart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`,
     };
   }
   throw new Error(`Unsupported service type: ${type}`);
