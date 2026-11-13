@@ -42,3 +42,24 @@ Deployment agent: текущая инфраструктура, bootstrap и inst
 Полный перезапуск личного Chrome является отдельной проверкой; результаты Reload расширения и перезапуска изолированного тестового Chromium её не заменяют.
 
 Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e4c5b01355-cbba1a44/extension`, хотя при установке выбирался `PREFIX/current/extension`. Переключение `current` и обычный Reload не обновляют загруженный extension release. Действующая установка прошла приёмку. До появления отдельного механизма обновления постоянного каталога расширения новые версии нужно выбирать через штатный Load unpacked, сохраняя прежние файлы для отката. Подробности: [INSTALL.md](INSTALL.md) и [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Распространение по флоту, 13 ноября 2026
+
+Пользователь поручил установить bezbrowser во все свои браузеры и использовать его по умолчанию. Работа ведётся в ветке `deploy/fleet-browser-default-20261113`; source/runtime остаются раздельными этапами. Исходный проверенный runtime: `16862bf1b01974019ad8ef6f6f4e49500d850acb`, archive SHA256 `844c4bfc253442662e926f881b4edcca516bdf62d21f51da338cdc0bcf06d27c`.
+
+Целевые ноды: Mac Intel, Mac M1, Mac mini, server-100, server-44, server-88. Airlock VPS исключён из операций. Старые записи тех же компьютеров в GPTAdmin не считаются отдельными машинами. Установленные приложения, сохранённые профили и реально подключённые профили учитываются отдельно. Совместимость Safari и других движков не предполагается из наличия Chromium extension.
+
+Один самостоятельный daemon bezbrowser на ноду обслуживает несколько browser identities. Для новых профилей готовятся отдельные физические каталоги `PREFIX/profiles/<app-profile>/extension` с уникальной меткой в bootstrap и общим ключом daemon; profile storage создаёт собственный browserId. Существующий проверенный профиль Mac Intel сохраняет свою identity. GPTAdmin получает обычный child; browser-specific обязанности в Node не добавляются.
+
+Порядок работы:
+
+1. Инвентаризация приложений, профилей, владельцев и поддерживаемых путей установки.
+2. Подготовка проверенного архива, private Node при необходимости и per-profile extension files.
+3. Получение project release lease, проверка текущего runtime и activation с expected-current CAS.
+4. Установка расширений штатным способом, WSS к своей ноде, проверка реальной команды в собственных тестовых вкладках и очистка.
+5. Переключение generic children и канонических harness defaults после живой приёмки; сохранение исходных definitions для отката.
+6. Регистрация bezbrowser в project inventory, публикация результатов и точных непокрытых профилей.
+
+Владение: root координирует выпуск и Mac Intel; browser_bases ведёт Mac M1/Mac mini; chrome_constraints ведёт Linux browsers; mcp_protocol ведёт canonical routing/defaults и project inventory.
+
+Статус на начало: Mac Intel Default подключён и проверен ранее. Новые хосты и профили проходят инвентаризацию; успех установки и переключения по умолчанию пока не заявлен.
