@@ -30,7 +30,7 @@ const HELP = [
   'The personal profile receives the selected extension native records and',
   'matching Developer Mode values. Browser policy and integrity checks remain active.',
   '--restart sends one SIGINT to verified main browser processes, waits for exit,',
-  'and starts the selected profile plus previously active profiles with session restore.',
+  'and restores the previous session before opening any additional selected profile.',
   'Use --launch-arg for custom launch flags. A supervised browser should be',
   'stopped and restarted by its supervisor.',
 ].join('\n');
@@ -79,6 +79,50 @@ export function restoreProfileOrder(lastActiveProfiles, selected, lastUsed) {
   return names;
 }
 
+export function createSessionRestoreMarker(id = randomUUID()) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    throw fail('INVALID_RESTORE_MARKER', 'Session restore marker requires a UUID.');
+  }
+  const html = '<!doctype html><meta charset="utf-8"><title>Bezbrowser installation</title>' +
+    '<body data-bezbrowser-install="' + id + '">' +
+    '<script>setTimeout(()=>window.close(),1000)</script></body>';
+  return { id, url: 'data:text/html;charset=utf-8,' + encodeURIComponent(html), selfClosingDelayMs: 1000 };
+}
+
+export function buildSessionLaunchPlan({ userDataDir, profileNames, extraArgs = [], localState = {}, restoreMarker }) {
+  const root = path.resolve(userDataDir);
+  const requestedProfiles = restoreProfileOrder(profileNames, undefined, undefined);
+  const lastActiveProfiles = restoreProfileOrder(localState.profile?.last_active_profiles, undefined, undefined);
+  const fallback = restoreProfileOrder([], localState.profile?.last_used, undefined);
+  const expectedNativeProfiles = lastActiveProfiles.length ? lastActiveProfiles : (fallback.length ? fallback : [requestedProfiles[0] || 'Default']);
+  const nativeMultiProfileRestore = expectedNativeProfiles.length >= 2;
+  if (nativeMultiProfileRestore && (!restoreMarker || createSessionRestoreMarker(restoreMarker.id).url !== restoreMarker.url)) {
+    throw fail('INVALID_RESTORE_MARKER', 'A matching owned session restore marker is required for multiple profiles.');
+  }
+  const nativeProfileSet = new Set(expectedNativeProfiles);
+  const additionalProfiles = requestedProfiles.filter(name => !nativeProfileSet.has(name));
+  for (const arg of extraArgs) {
+    if (/^--(?:user-data-dir|profile-directory)(?:=|$)/.test(arg)) {
+      throw fail('CONFLICTING_LAUNCH_ARGUMENT', 'Select the target using --user-data-dir and --profile.');
+    }
+  }
+  return {
+    restoreMarker: nativeMultiProfileRestore ? { ...restoreMarker } : null,
+    requestedProfiles,
+    expectedNativeProfiles,
+    additionalProfiles,
+    nativeSelectionSource: lastActiveProfiles.length ? 'last_active_profiles' : (fallback.length ? 'last_used' : (requestedProfiles.length ? 'requested_profile' : 'Default')),
+    launches: [
+      { kind: 'native-session-restore', expectedProfiles: [...expectedNativeProfiles],
+        args: nativeMultiProfileRestore
+          ? ['--user-data-dir=' + root, '--restore-last-session', ...extraArgs, restoreMarker.url]
+          : ['--user-data-dir=' + root, '--profile-directory=' + expectedNativeProfiles[0], '--restore-last-session', ...extraArgs] },
+      ...additionalProfiles.map(name => ({ kind: 'additional-profile', profile: name,
+        args: ['--user-data-dir=' + root, '--profile-directory=' + name, '--restore-last-session', ...extraArgs] })),
+    ],
+  };
+}
+
 async function readLocalState(root) {
   try { return JSON.parse(await fs.readFile(path.join(root, 'Local State'), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
@@ -111,23 +155,31 @@ async function gracefullyClose(processes, receipt, save) {
 }
 
 async function launchProfiles(browser, root, profileNames, extraArgs, runDir, progress, verifyOwner) {
+  // Capture the browser's own restore selection immediately before its first
+  // process starts. Selecting one profile here prevents native multi-profile
+  // session restoration; reopening profiles afterward creates extra tabs.
+  const freshLocalState = await readLocalState(root);
+  const restoreMarker = createSessionRestoreMarker();
+  const plan = buildSessionLaunchPlan({ userDataDir: root, profileNames, extraArgs, localState: freshLocalState, restoreMarker });
   const launched = [];
-  for (const name of profileNames) {
-    const args = ['--user-data-dir=' + root, '--profile-directory=' + name, '--restore-last-session', ...extraArgs];
+  await progress(launched, plan);
+  for (const launch of plan.launches) {
+    const { args, ...details } = launch;
     if (process.platform === 'darwin' && browser.includes('.app/Contents/MacOS/')) {
       const app = browser.slice(0, browser.indexOf('.app/Contents/MacOS/') + 4);
       await exec('/usr/bin/open', ['-na', app, '--args', ...args], { timeout: 15_000 });
-      launched.push({ profile: name, via: 'LaunchServices' });
+      launched.push({ ...details, via: 'LaunchServices' });
     } else {
       const fd = openSync(path.join(runDir, 'browser-restart.log'), 'a', 0o600);
       try {
         const child = spawn(browser, args, { detached: true, stdio: ['ignore', fd, fd], env: process.env });
         await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-        child.unref(); launched.push({ profile: name, pid: child.pid });
+        child.unref(); launched.push({ ...details, pid: child.pid });
       } finally { closeSync(fd); }
     }
-    await progress(launched);
+    await progress(launched, plan);
     await delay(300);
+    // A later explicit profile launch is sent only after the first owner exists.
     await verifyOwner();
   }
   return launched;
@@ -231,7 +283,7 @@ export async function main(argv = process.argv.slice(2)) {
     receipt.status = 'installed'; await save(); checkInterrupted();
     if (values.restart) {
       receipt.launched = await launchProfiles(browser, root, receipt.restoreProfiles, extraArgs, runDir,
-        async launched => { receipt.launched = [...launched]; await save(); }, verifyOwner);
+        async (launched, plan) => { receipt.launchPlan = plan; receipt.launched = [...launched]; await save(); }, verifyOwner);
       receipt.status = 'installed-and-started'; checkInterrupted();
     }
     receipt.finishedAt = new Date().toISOString(); await save();
@@ -254,7 +306,7 @@ export async function main(argv = process.argv.slice(2)) {
         if (state.closed) {
           await refreshRestoreProfiles();
           receipt.recoveryLaunch = await launchProfiles(browser, root, receipt.restoreProfiles || [path.basename(profile)], extraArgs, runDir,
-            async launched => { receipt.recoveryLaunch = [...launched]; await save(); }, verifyOwner);
+            async (launched, plan) => { receipt.recoveryLaunchPlan = plan; receipt.recoveryLaunch = [...launched]; await save(); }, verifyOwner);
         } else {
           receipt.recoverySkipped = 'browser already running; no duplicate profile launch';
         }
