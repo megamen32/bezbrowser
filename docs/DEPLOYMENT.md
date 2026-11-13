@@ -38,7 +38,7 @@ Private runtime:
 
 Bezhook собран из immutable source commit `38719b811429f6c4965c07e32db88a387fca7f84`, версия `0.2.0+g38719b811429`, SHA256 binary `84efff4a3d9b62b8f91509537ad359affba99494cc7d240a26e376f71163df61`. Статическая сборка `darwin/amd64` проверена штатным Go test; существующий старый dist не использован.
 
-GPTAdmin хранит обычную stdio definition. Shim обращается к работающему daemon, а не создаёт вторую SQLite store. Стабильный namespace: `gptadmin-node-914e3ceb2042`.
+GPTAdmin хранит обычную stdio definition. Shim обращается к работающему daemon и его SQLite store. По умолчанию каждый процесс получает собственный client ID. Для продолжения Tasks одного логического клиента после перезапуска можно явно задать его стабильный `--client-id`; общий ID для независимых клиентов не генерируется.
 
 ## Приёмка личного Chrome
 
