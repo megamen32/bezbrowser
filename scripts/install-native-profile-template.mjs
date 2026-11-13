@@ -149,7 +149,7 @@ export async function profileProcessState(profilePath, browser, rows = processRo
   const userDataDir = path.dirname(absolute(profilePath, 'profile'));
   const blockers = [];
   const processes = rows.filter(row => {
-    if (row.uid !== os.userInfo().uid || !row.command.startsWith(browser.executable)) return false;
+    if (row.uid !== os.userInfo().uid || !(row.command === browser.executable || row.command.startsWith(browser.executable + ' '))) return false;
     if (/\s--type(?:=|\s)/.test(row.command)) return false;
     const candidates = ['--user-data-dir=' + userDataDir, '--user-data-dir ' + userDataDir, '--user-data-dir="' + userDataDir + '"', "--user-data-dir='" + userDataDir + "'"];
     if (candidates.some(candidate => {

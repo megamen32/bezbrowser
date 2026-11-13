@@ -146,6 +146,7 @@ test('process ownership excludes sibling roots and helper processes', async t =>
     {pid: 100, uid: os.userInfo().uid, command: browser.executable + ' --user-data-dir=' + dir + ' --headless=new'},
     {pid: 101, uid: os.userInfo().uid, command: browser.executable + ' --user-data-dir=' + dir + '-sibling --headless=new'},
     {pid: 102, uid: os.userInfo().uid, command: browser.executable + ' --type=renderer --user-data-dir=' + dir},
+    {pid: 103, uid: os.userInfo().uid, command: browser.executable + '-foreign --user-data-dir=' + dir},
   ];
   const state = await profileProcessState(f.profilePath, browser, rows);
   assert.deepEqual(state.processes, [{pid: 100}]);
