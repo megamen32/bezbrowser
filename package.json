@@ -5,8 +5,13 @@
   "type": "module",
   "description": "Standalone browser MCP server with an outbound Chrome extension bridge, durable tasks, and tab leases",
   "license": "MIT",
-  "engines": { "node": ">=22.13.0" },
-  "bin": { "bezbrowser-server-mcp": "src/cli.mjs" },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "bezbrowser-server-mcp": "src/cli.mjs",
+    "bezbrowser-install-extension": "scripts/install-extension.mjs"
+  },
   "scripts": {
     "start": "node src/cli.mjs serve",
     "test": "node --test test/*.test.mjs",

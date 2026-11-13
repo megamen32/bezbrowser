@@ -41,7 +41,7 @@ Deployment agent: текущая инфраструктура, bootstrap и inst
 
 Полный перезапуск личного Chrome является отдельной проверкой; результаты Reload расширения и перезапуска изолированного тестового Chromium её не заменяют.
 
-Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e4c5b01355-cbba1a44/extension`, хотя при установке выбирался `PREFIX/current/extension`. Переключение `current` и обычный Reload не обновляют загруженный extension release. Действующая установка прошла приёмку. До появления отдельного механизма обновления постоянного каталога расширения новые версии нужно выбирать через штатный Load unpacked, сохраняя прежние файлы для отката. Подробности: [INSTALL.md](INSTALL.md) и [DEPLOYMENT.md](DEPLOYMENT.md).
+Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e4c5b01355-cbba1a44/extension`, хотя при установке выбирался `PREFIX/current/extension`. Переключение `current` и обычный Reload не обновляют загруженный extension release. Действующая установка прошла приёмку. Новый install-extension автоматизирует выбор физического каталога с сохранением того же extension ID. Прежние файлы остаются доступными для отката. Подробности: [INSTALL.md](INSTALL.md) и [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Распространение по флоту, 13 ноября 2026
 
@@ -63,3 +63,17 @@ Chrome сохранил физический путь `PREFIX/releases/0.1.0-97e
 Владение: root координирует выпуск и Mac Intel; browser_bases ведёт Mac M1/Mac mini; chrome_constraints ведёт Linux browsers; mcp_protocol ведёт canonical routing/defaults и project inventory.
 
 Статус на начало: Mac Intel Default подключён и проверен ранее. Новые хосты и профили проходят инвентаризацию; успех установки и переключения по умолчанию пока не заявлен.
+
+## Автоматическая постоянная установка, 13 ноября 2026
+
+Исследование и живые проверки обнаружили, что одного `Extensions.loadUnpacked` недостаточно: флаг `INSTALLED_VIA_CDP` удаляет такую запись при следующем старте браузера. Обычный native reload создаёт постоянную запись. Этот путь проверен на Chrome 152 Linux, Chrome 157 Mac Intel/M1 и Brave 157 Mac Intel.
+
+Добавлены factory native template, importer закрытого профиля и одна команда `scripts/install-extension.mjs`. Шаблон создаётся тем же установленным браузером в отдельном пустом профиле. Importer переносит только запись выбранного расширения, same-scope authenticators и Developer Mode. Агрегированные подписи и чужие настройки сохраняются. Проверены CAS при конкурентном изменении файла и откат отдельных stores.
+
+Полный product workflow factory + importer выдержал два cold restart на Mac Intel и живую приёмку через публичный MCP: два независимых клиента, ввод и click, fencing, Task, два снимка, закрытие собственных тестовых вкладок. Реальный Brave Default также пережил обычный перезапуск без временного CDP-порта и прошёл ту же приёмку.
+
+Canonical defaults доставлены на шесть хостов: 20 конфигураций harnesses, 14 старых Vibe entries выведены из default routing. Source: ServersAdministartion PR49, merge `402cb3daac22feb762099e06083d622b2a2d1ecd`. Новые сессии публичного GPTAdmin MCP получают тот же default в initialize instructions.
+
+CI browser fixture сохраняет точный список разрешённых extensions и включает проверенный CDP screenshot surface mode. Реальные bezbrowser и Vibe acceptance пройдены; AgentHerder PR65 merged `b371e9a0e57f12f44bf069ef5277e71afb81991f`. Отдельный общий five-harness run не дошёл до моделей из-за отсутствующего pinned runtime manifest, без созданных browser fixtures; успех этого запуска не заявлен.
+
+Оставшийся этап: применить готовые native templates к Intel Chrome Profile8/9, M1 Chrome Profile2..6/Edge Default и перевести primary Chrome server100 из временной в постоянную регистрацию. После этого зафиксировать матрицу фактически подключённых профилей и cold-start receipts.
