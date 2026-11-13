@@ -154,6 +154,88 @@ async function gracefullyClose(processes, receipt, save) {
   throw fail('BROWSER_EXIT_INCOMPLETE', 'Browser did not finish its normal shutdown. No profile records were written.');
 }
 
+const LINUX_GRAPHICAL_ENV = ['DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'DESKTOP_SESSION'];
+
+export async function linuxLaunchEnvironment({ env = process.env, uid = process.getuid?.(), stat = fs.lstat } = {}) {
+  const result = { ...env };
+  if ((!result.XDG_RUNTIME_DIR || !result.DBUS_SESSION_BUS_ADDRESS) && Number.isSafeInteger(uid) && uid >= 0) {
+    const runtime = '/run/user/' + uid;
+    try {
+      const [directory, bus] = await Promise.all([stat(runtime), stat(path.join(runtime, 'bus'))]);
+      if (directory.isDirectory() && directory.uid === uid && bus.isSocket() && bus.uid === uid) {
+        if (!result.XDG_RUNTIME_DIR) result.XDG_RUNTIME_DIR = runtime;
+        if (!result.DBUS_SESSION_BUS_ADDRESS && result.XDG_RUNTIME_DIR === runtime) {
+          result.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + path.join(runtime, 'bus');
+        }
+      }
+    } catch { /* An absent user bus leaves the normal direct-launch fallback available. */ }
+  }
+  return result;
+}
+
+export async function selectLinuxLaunchBackend({ platform = process.platform, env = process.env,
+  uid = process.getuid?.(), stat = fs.lstat, execute = exec } = {}) {
+  if (platform !== 'linux') return { kind: 'direct', reason: 'non-linux' };
+  const executorEnv = await linuxLaunchEnvironment({ env, uid, stat });
+  let version;
+  try {
+    const result = await execute('systemd-run', ['--version'], { env: executorEnv, timeout: 5000, maxBuffer: 64 * 1024 });
+    version = Number(result.stdout.match(/^systemd\s+(\d+)/m)?.[1]);
+    if (!Number.isSafeInteger(version) || version < 240) return { kind: 'direct', reason: 'systemd-service-type-unavailable' };
+  } catch { return { kind: 'direct', reason: 'systemd-run-unavailable' }; }
+  try {
+    await execute('systemctl', ['--user', 'show-environment'], { env: executorEnv, timeout: 5000, maxBuffer: 128 * 1024 });
+  } catch { return { kind: 'direct', reason: 'user-manager-unavailable' }; }
+  const graphicalEnvironment = Object.fromEntries(LINUX_GRAPHICAL_ENV
+    .filter(name => typeof executorEnv[name] === 'string')
+    .map(name => [name, executorEnv[name]]));
+  return { kind: 'systemd-user-service', systemdVersion: version, graphicalEnvironment, executorEnv };
+}
+
+export function buildSystemdLaunchArgs({ backend, browser, args, unit }) {
+  if (!/^bezbrowser-install-[a-f0-9-]+-[0-9]+\.service$/.test(unit)) {
+    throw fail('INVALID_BROWSER_UNIT', 'Invalid owned browser unit name.');
+  }
+  const literalArguments = backend.systemdVersion >= 254;
+  // Older systemd versions expand dollars in ExecStart arguments. Double each
+  // literal dollar so profile paths and explicit launch arguments stay unchanged.
+  const commandArgs = literalArguments ? args : args.map(arg => arg.replace(/\$/g, () => '$$'));
+  return ['--user', '--quiet', '--collect', '--service-type=exec', '--property=Restart=no',
+    '--no-ask-password', '--unit=' + unit, '--description=Bezbrowser browser session',
+    ...(literalArguments ? ['--expand-environment=no'] : []),
+    ...Object.entries(backend.graphicalEnvironment).map(([name, value]) => '--setenv=' + name + '=' + value),
+    '--', browser, ...commandArgs];
+}
+
+export async function submitSystemdLaunch({ backend, browser, args, unit, record, persist, execute = exec }) {
+  const commandArgs = buildSystemdLaunchArgs({ backend, browser, args, unit });
+  Object.assign(record, { via: 'systemd-user-service', unit, launchStatus: 'submitting' });
+  // This is the submission boundary. Keep the owned unit in the durable receipt
+  // before asking the user manager to start anything.
+  await persist(record);
+  try {
+    await execute('systemd-run', commandArgs, { env: backend.executorEnv, timeout: 15_000, maxBuffer: 128 * 1024 });
+    record.launchStatus = 'acknowledged';
+    await persist(record);
+    return record;
+  } catch (cause) {
+    record.launchStatus = 'uncertain';
+    record.submissionErrorCode = cause.code ?? null;
+    const error = Object.assign(fail('BROWSER_LAUNCH_UNCERTAIN',
+      'Browser launch was not confirmed. Inspect the saved receipt and owned unit ' + unit + ' before retrying.'),
+      { launchMayHaveStarted: true, unit, cause });
+    try { await persist(record); } catch (saveError) { error.receiptUpdateError = saveError.message; }
+    throw error;
+  }
+}
+
+export function canRecoverAfterLaunchFailure(error, launched = []) {
+  return error?.launchMayHaveStarted !== true && !launched.some(item =>
+    item.via === 'systemd-user-service' &&
+    ['submitting', 'acknowledged', 'uncertain'].includes(item.launchStatus));
+}
+
 async function launchProfiles(browser, root, profileNames, extraArgs, runDir, progress, verifyOwner) {
   // Capture the browser's own restore selection immediately before its first
   // process starts. Selecting one profile here prevents native multi-profile
@@ -161,14 +243,29 @@ async function launchProfiles(browser, root, profileNames, extraArgs, runDir, pr
   const freshLocalState = await readLocalState(root);
   const restoreMarker = createSessionRestoreMarker();
   const plan = buildSessionLaunchPlan({ userDataDir: root, profileNames, extraArgs, localState: freshLocalState, restoreMarker });
+  const linuxBackend = process.platform === 'linux' ? await selectLinuxLaunchBackend() : null;
+  if (linuxBackend) {
+    plan.launchBackend = { kind: linuxBackend.kind, reason: linuxBackend.reason,
+      systemdVersion: linuxBackend.systemdVersion, graphicalEnvironment: linuxBackend.graphicalEnvironment };
+    if (linuxBackend.kind === 'systemd-user-service') {
+      const unitId = randomUUID();
+      plan.launches = plan.launches.map((launch, index) => ({ ...launch,
+        systemdUnit: 'bezbrowser-install-' + unitId + '-' + index + '.service' }));
+    }
+  }
   const launched = [];
   await progress(launched, plan);
   for (const launch of plan.launches) {
-    const { args, ...details } = launch;
+    const { args, systemdUnit, ...details } = launch;
     if (process.platform === 'darwin' && browser.includes('.app/Contents/MacOS/')) {
       const app = browser.slice(0, browser.indexOf('.app/Contents/MacOS/') + 4);
       await exec('/usr/bin/open', ['-na', app, '--args', ...args], { timeout: 15_000 });
       launched.push({ ...details, via: 'LaunchServices' });
+    } else if (linuxBackend?.kind === 'systemd-user-service') {
+      const record = { ...details };
+      launched.push(record);
+      await submitSystemdLaunch({ backend: linuxBackend, browser, args, unit: systemdUnit, record,
+        persist: async () => { await progress(launched, plan); } });
     } else {
       const fd = openSync(path.join(runDir, 'browser-restart.log'), 'a', 0o600);
       try {
@@ -293,7 +390,9 @@ export async function main(argv = process.argv.slice(2)) {
     receipt.status = 'failed'; receipt.error = { code: error.code || 'INSTALL_FAILED', message: error.message };
     if (error.receiptPath) receipt.importReceiptPath = error.receiptPath;
     receipt.rollbackFailed = error.rollbackFailed === true;
-    if (shutdownStarted && receipt.signalledPids.length && !receipt.rollbackFailed && importApi) {
+    const recoveryAllowed = canRecoverAfterLaunchFailure(error, receipt.launched);
+    if (!recoveryAllowed) receipt.recoverySkipped = 'browser launch already submitted; inspect the owned user unit before retrying';
+    if (shutdownStarted && receipt.signalledPids.length && !receipt.rollbackFailed && importApi && recoveryAllowed) {
       try {
         // A signal may have succeeded before a later shutdown step failed.
         const deadline = Date.now() + 10_000;
