@@ -40,6 +40,15 @@ node scripts/install.mjs --prefix /absolute/path/to/bezbrowser --browser-label w
 
 Последняя команда готовит release, приватную конфигурацию, bootstrap расширения и готовую stdio child definition. Следующий шаг activation указан в её JSON результате. Полная установка, запуск сервиса, загрузка расширения и откат описаны в [docs/INSTALL.md](docs/INSTALL.md).
 
+Постоянная установка расширения в существующий профиль выполняется одной командой, включая автоматическое восстановление браузера:
+
+```bash
+node scripts/install-extension.mjs --browser chrome --profile "Default" \
+  --extension /absolute/final/extension --restart
+```
+
+Команда также поддерживает Brave, Edge, Chromium и произвольные unpacked extensions. Временный профиль браузера сам создаёт корректные записи установки; личному профилю не требуется CDP-разрешение. Список профилей: `node scripts/install-extension.mjs --browser chrome --list-profiles`. Подробности и пакетная установка из готового шаблона: [docs/native-profile-install.md](docs/native-profile-install.md).
+
 Фиксированный extension ID: `gobhoocjlpfamhhjpnckaclmedbidoha`.
 
 Сервер по умолчанию слушает `127.0.0.1:17865`: MCP endpoint `/mcp`, исходящие соединения расширений `/bridge`, проверка процесса `/health`. Ключи генерируются при установке и остаются в приватных локальных файлах.

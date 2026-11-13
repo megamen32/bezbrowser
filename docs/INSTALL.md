@@ -118,32 +118,52 @@ node /path/to/bezbrowser/current/src/cli.mjs serve \
 
 Если процесс установки был прерван, проверьте владельца `PREFIX/.activation-lock/owner.json` и фактический `current`, прежде чем повторять activation. Скрипт не присваивает чужую lock автоматически.
 
-## 5. Загрузить расширение в нужный Chrome profile
+## 5. Установить расширение в нужный профиль
 
-В обычном Chrome:
+Постоянная установка выполняется одной командой:
 
-1. Откройте `chrome://extensions` в нужном профиле.
-2. Включите Developer mode.
-3. Нажмите **Load unpacked** и выберите `PREFIX/releases/RELEASE_ID/extension`, где каталог release взят из поля `release` результата installer.
-4. Проверьте ID из результата installer, browserId и состояние подключения. Зафиксируйте фактический каталог, который Chrome сохранил для расширения.
+```bash
+node scripts/install-extension.mjs \
+  --browser chrome \
+  --profile "Default" \
+  --extension /absolute/final/extension \
+  --restart
+```
 
-Первый запуск читает локальный `bootstrap.json`. Не нужно копировать device key в чат или командную строку. Уже настроенный профиль сохраняет свою конфигурацию; изменение URL существующего подключения выполняется в настройках расширения.
+Вместо `chrome` поддерживаются `brave`, `edge` и `chromium` на macOS и Linux. Для нестандартного расположения передайте `--browser-executable` и `--user-data-dir`. Команда работает с любым корректным unpacked extension, включая расширение без ключа в manifest.
 
-При `--activate` поле `extensionPath` installer указывает на `PREFIX/current/extension`. Его можно выбрать при первоначальной установке, но Chrome может разрешить symlink и сохранить физический release path. Именно это произошло при установке в личный Chrome Mac Intel через Nova. Зафиксированная установка и receipt живой приёмки описаны в [DEPLOYMENT.md](DEPLOYMENT.md).
+```bash
+node scripts/install-extension.mjs --browser chrome --list-profiles
+node scripts/install-extension.mjs --browser chrome --profile "Profile 8" \
+  --extension /absolute/my-extension --restart
+```
 
-На этой установке обычный Reload успешно сохранил browserId и восстановил WSS без нового диалога Allow. После reconnect проверен реальный browser call через GPTAdmin stdio child. Это проверка перезагрузки уже выбранного release, а не перехода расширения на новый каталог.
+Установщик запускает тот же браузер в отдельном временном профиле. Штатные API браузера создают постоянную запись и необходимые данные проверки целостности. После завершения временного процесса установщик добавляет записи выбранного расширения в целевой закрытый профиль. На Mac подписи остаются привязаны к исходным путям настроек. Ключи не пересчитываются.
 
-Если на машине уже есть доступный browser CDP endpoint с поддержкой `Extensions.loadUnpacked`, оператор может использовать этот штатный Chrome API. Сначала проверяется capability конкретного Chrome. Installer не запускает consent approvers, не редактирует Chrome Preferences/TCC и не изменяет бинарник Chrome.
+`--restart` разрешает штатное завершение выбранного браузера и восстановление активных профилей с сессией. Рабочие процессы проверяются по владельцу и user-data-dir. Для браузера под управлением supervisor используйте его обычный stop/start. Параметр `--launch-arg=ARG` сохраняет необходимые пользовательские параметры запуска. Без `--restart` целевой браузер должен быть закрыт.
 
-После загрузки расширение использует `chrome.debugger`, а не новый remote-debugging attach к личному Chrome. Ограничения и UI самой платформы остаются действующими. Установка в отдельный тестовый профиль подтверждает работу расширения в этом профиле; она не доказывает установку в личный профиль пользователя.
+Файл шаблона и квитанции имеют права `0600`; перед изменением preferences сохраняются исходные файлы. Изменяются запись выбранного расширения, соответствующие данные проверки целостности и Developer Mode. Остальные расширения, account data, cookies и агрегированные подписи остаются прежними.
+
+Личный профиль не получает временный CDP listener для установки. Исходящий WS/WSS и рабочие команды затем обслуживает само расширение через `chrome.debugger`. Для bezbrowser после запуска проверьте ожидаемый browserId и выполните живую приёмку:
+
+```bash
+node scripts/accept-profile.mjs --config /absolute/private/server.json \
+  --browser-id EXPLICIT_BROWSER_UUID --url https://node.example/mcp
+```
+
+### Почему одного CDP load недостаточно
+
+`Extensions.loadUnpacked` создаёт временную запись с флагом `INSTALLED_VIA_CDP`. Chrome удаляет такую запись при следующем запуске. Обычный `chrome.developerPrivate.reload` пересоздаёт её через native unpacked installer без этого флага. Factory использует именно этот путь и читает preferences после подтверждённого завершения процесса.
+
+На Linux регистрация обычно находится в JSON `Preferences`, на Mac в `Secure Preferences`. Это отдельные записи от extension storage. Пользовательский browserId хранится в `chrome.storage.local` и сохраняется при установке того же ID поверх существующего расширения.
+
+Низкоуровневый двухэтапный интерфейс, ограничения областей Developer Mode и проверенные сценарии описаны в [native-profile-install.md](native-profile-install.md) и [factory-native-install.md](factory-native-install.md).
 
 ### Обновление расширения
 
-Activation переключает `current` для daemon. Обычный Reload расширения перечитывает каталог, ранее сохранённый Chrome; он не переводит расширение на новый release, если symlink был разрешён при установке.
+Chrome сохраняет физический путь к каталогу расширения. Переключение `PREFIX/current` у daemon не переносит установленное расширение на новый release.
 
-После подготовки и activation новой версии выполните штатный Load unpacked для `PREFIX/releases/NEW_RELEASE_ID/extension` с тем же public key в manifest. Не удаляйте действующее расширение заранее. Проверьте сохранённый Chrome путь, extension ID, ожидаемый browserId и живой browser call. До подтверждения перехода сохраняйте предыдущий release, поскольку Chrome может продолжать использовать его файлы.
-
-Installer пока не поддерживает отдельный постоянный физический каталог расширения с управляемой заменой и backup. Такой механизм потребует отдельной реализации и проверки; текущая процедура обновления использует штатный выбор каталога release.
+Для нового каталога повторите установку с тем же public key и новым `--extension`. Затем проверьте ID, browserId, физический путь и живой browser call. Предыдущий каталог сохраняйте до подтверждения перехода. Для отката той же командой выберите предыдущий каталог.
 
 ## 6. Подключить обычный GPTAdmin child
 
@@ -172,4 +192,4 @@ Stdio adapter подключается к уже работающему daemon. 
 
 До переключения основного child проверьте: `/health`, появление правильного browser identity, два клиента с разными вкладками, отказ команды с устаревшей арендой, reconnect без повторного исполнения команды и реальный browser call в установленном профиле. Отдельно проверьте поведение после перезапуска Chrome.
 
-Для отката daemon используйте `service.mjs activate` с предыдущим release и `--expected-current`, равным текущему release. Для отката расширения штатно выберите каталог предыдущего release через Load unpacked и проверьте browser identity и живой вызов. Один Reload не меняет сохранённый Chrome путь. Откат кода предполагает совместимость формата постоянного состояния. Данные и config автоматически не удаляются. Если child definition уже менялась, восстановите её сохранённое значение.
+Для отката daemon используйте `service.mjs activate` с предыдущим release и `--expected-current`, равным текущему release. Для отката расширения повторите install-extension с предыдущим каталогом и проверьте browser identity и живой вызов. Один Reload не меняет сохранённый Chrome путь. Откат кода предполагает совместимость формата постоянного состояния. Данные и config автоматически не удаляются. Если child definition уже менялась, восстановите её сохранённое значение.
