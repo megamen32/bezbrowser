@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
+import { createExtensionManager } from './extension-manager.mjs';
+import { searchExtensionSources } from './extension-sources.mjs';
 
 const browserProperty = { browserId: { type: 'string', description: 'Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.' } };
 const leaseProperties = { ...browserProperty,
@@ -47,10 +49,23 @@ const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'List, inspect, enable, disable or uninstall extensions using chrome.management. Chrome-native confirmation requirements are returned as actual platform errors.', schema({
-    ...browserProperty, action: { type: 'string', enum: ['list','get','enable','disable','uninstall'] }, extensionId: { type: 'string' },
-    requestId: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 1 },
+  tool('browser_extensions', 'Manage extensions in one exact profile. list/get/enable/disable use the extension directly. install/update/reload and unattended uninstall use an optional executor on the browser host and restart that browser. Without that executor uninstall returns the native Chrome confirmation requirement. status reads the original native requestId. Chrome platform errors are returned without a product action denylist.', schema({
+    ...browserProperty, profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
+    action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','status'] },
+    extensionId: { type: 'string' },
+    source: { oneOf: [{ type: 'string', minLength: 1 }, schema({ query: { type: 'string', minLength: 1 } }, ['query'])],
+      description: 'Unpacked directory or CRX/ZIP file on the browser host, HTTPS package URL, Chrome Web Store URL/ID, or a query that must resolve to one verified match.' },
+    force: { type: 'boolean', default: false, description: 'Explicitly allow a browser restart despite other agents owning leases in its profiles.' },
+    requestId: { type: 'string', maxLength: 256, description: 'Stable native operation key; required when action is status.' },
+    timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
   }, ['action'])),
+  tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
+    ...browserProperty, profileId: { type: 'string' },
+    action: { type: 'string', enum: ['list','probe'], default: 'list' }, timeoutMs: { type: 'integer', minimum: 1 },
+  }), true),
+  tool('browser_extension_search', 'Find Chrome Web Store extension candidates by name. Returns verified IDs and URLs; does not choose an ambiguous name or require a local browser executor.', schema({
+    query: { type: 'string', minLength: 1 }, limit: { type: 'integer', minimum: 1, maximum: 20 },
+  }, ['query']), true),
   tool('browser_command_status', 'Read a durable execution receipt. An unknown outcome is never automatically replayed.', schema({ commandId: { type: 'string' } }, ['commandId']), true),
   tool('list_pages', 'List browser tabs. Compatibility alias for browser_tabs list.', schema(browserProperty), true),
   tool('new_page', 'Create a tab and return its exclusive lease. Compatibility alias for browser_tabs create.', schema({
@@ -67,7 +82,7 @@ const stable = value => Array.isArray(value) ? value.map(stable) : value && type
   ? Object.fromEntries(Object.keys(value).sort().map(k => [k, stable(value[k])])) : value;
 const hash = value => createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
 
-export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 60000, bridge: suppliedBridge }) {
+export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 60000, extensionProfiles = [], bridge: suppliedBridge }) {
   const store = new LeaseStore(stateDir);
   // A fresh server must never reuse tab IDs from an unobserved Chrome incarnation.
   store.revokeBrowser();
@@ -93,15 +108,18 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
 
   function caller(context) { return context?.principal || 'owner'; }
 
-  function profileOperation(browserId, run) {
-    const prefix = `${browserId}:tab:`;
-    const waits = [...queues.entries()].filter(([key]) => key.startsWith(prefix)).map(([,work]) => work);
-    if (profileGates.has(browserId)) waits.push(profileGates.get(browserId));
+  function profileOperation(browserIds, run, { waitForTabs = true } = {}) {
+    const ids = [...new Set(Array.isArray(browserIds) ? browserIds : [browserIds])];
+    const waits = waitForTabs ? [...queues.entries()].filter(([key]) => ids.some(id => key.startsWith(id + ':tab:'))).map(([,work]) => work) : [];
+    for (const id of ids) if (profileGates.has(id)) waits.push(profileGates.get(id));
     const work = Promise.allSettled(waits).then(run);
-    profileGates.set(browserId, work);
-    work.finally(() => { if (profileGates.get(browserId) === work) profileGates.delete(browserId); }).catch(() => {});
+    for (const id of ids) profileGates.set(id, work);
+    work.finally(() => {
+      for (const id of ids) if (profileGates.get(id) === work) profileGates.delete(id);
+    }).catch(() => {});
     return work;
   }
+  const extensions = createExtensionManager({ profiles: extensionProfiles, store, bridge, profileOperation });
 
   async function dispatch(connection, operation, args, context, lease, options = {}) {
     if (context.signal?.aborted) fail('ABORTED', 'Cancelled before dispatch.', { dispatched: false });
@@ -158,8 +176,28 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (name === 'browser_command_status') {
       const result = store.commandGet(args.commandId, caller(context)); delete result.principal; delete result.requestHash; return result;
     }
+    if (name === 'browser_profiles') {
+      if ((args.action || 'list') === 'list') return extensions.descriptors();
+      if (args.action === 'probe') return extensions.call('probe', args, context);
+      fail('INVALID_ACTION', 'Unsupported profile action.');
+    }
+    if (name === 'browser_extension_search') return searchExtensionSources({ query: args.query, limit: args.limit, signal: context.signal });
+    if (name === 'browser_extensions') {
+      if (['install', 'update', 'reload', 'status'].includes(args.action)) return extensions.call(args.action, args, context);
+      if (args.action === 'uninstall' && (args.profileId !== undefined
+        || (args.browserId !== undefined && extensions.descriptors().profiles.some(profile => profile.browserId === args.browserId))))
+        return extensions.call('uninstall', args, context);
+      if (args.profileId !== undefined) {
+        const profile = extensions.select(args);
+        if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding. Native operations remain available.');
+        args.browserId = profile.browserId;
+      }
+    }
     const connection = bridge.resolve(args.browserId);
-    if (name === 'browser_tab_claim') {
+    if (name === 'browser_extensions' && args.action === 'uninstall'
+      && extensions.descriptors().profiles.some(profile => profile.browserId === connection.browserId))
+      return extensions.call('uninstall', { ...args, browserId: connection.browserId }, context);
+    if (name === 'browser_tab_claim') return profileOperation(connection.browserId, async () => {
       // Verify this ID exists in the connected profile; never resolve an active/first tab.
       const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, signal: context.signal, principal: caller(context) });
       const list = Array.isArray(tabs) ? tabs : tabs.tabs;
@@ -167,7 +205,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
       const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
       bridge.setLease(connection.browserId, lease); return lease;
-    }
+    }, { waitForTabs: false });
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
       bridge.setLease(connection.browserId, lease); return { released: true, browserId: lease.browserId, tabId: lease.tabId, fence: lease.fence };
@@ -215,6 +253,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     return result;
   }
 
-  return { bridge, store, toolDefinitions: () => definitions, callTool,
-    async close() { await bridge.close(); store.close(); } };
+  return { bridge, store, extensions, toolDefinitions: () => definitions, callTool,
+    async close() { await extensions.close(); await bridge.close(); store.close(); } };
 }

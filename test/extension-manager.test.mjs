@@ -1,0 +1,302 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { normalizeExtensionProfiles, runExtensionWorker, createExtensionManager } from '../src/extension-manager.mjs';
+import { createBrowserService } from '../src/browser.mjs';
+import { LeaseStore, BrowserError } from '../src/leases.mjs';
+
+const extensionId = 'a'.repeat(32);
+const nativeResult = { extensionId, version: '1.0', enabled: true };
+const profile = overrides => ({ id: 'fixture', expectedHost: 'browser-host', expectedUid: 1000,
+  userDataDir: '/profiles/chrome', directory: 'Default', browser: 'chrome',
+  executor: { command: process.execPath, args: [] }, ...overrides });
+
+class Bridge extends EventEmitter {
+  constructor(ids = []) { super(); this.connections = new Map(ids.map(browserId => [browserId, { browserId, epoch: 'fixture' }])); }
+  resolve(id) { if (!id && this.connections.size === 1) return [...this.connections.values()][0];
+    const result = this.connections.get(id); if (!result) throw new BrowserError('BROWSER_NOT_CONNECTED', 'offline'); return result; }
+  list() { return [...this.connections.values()]; }
+  setLease() {}
+  async command({ operation, args }) {
+    if (operation === 'extensions.get') return { extension: { id: args.extensionId, version: '1.0', enabled: true } };
+    if (operation === 'extensions.list') return { extensions: [{ id: extensionId }] };
+    if (operation === 'tabs.list') return [{ tabId: 1 }];
+    return { ok: true };
+  }
+  async close() {}
+}
+function dir(t) { const path = mkdtempSync(join(tmpdir(), 'bez-native-manager-')); t.after(() => rmSync(path, { recursive: true, force: true })); return path; }
+function managerFixture(t, runWorker, profiles = [profile()], bridge = new Bridge()) {
+  const store = new LeaseStore(dir(t));
+  const manager = createExtensionManager({ profiles, store, bridge, runWorker, profileOperation: (_ids, run) => Promise.resolve().then(run) });
+  t.after(async () => { await manager.close(); store.close(); });
+  return { manager, store, bridge };
+}
+
+test('native configuration identifies exact host/user/profile and treats executor arguments as literal', () => {
+  assert.deepEqual(normalizeExtensionProfiles(), []);
+  const p = profile({ executor: { command: process.execPath, args: ['a;$(echo unsafe)', 'with spaces'] } });
+  assert.deepEqual(normalizeExtensionProfiles([p]), [p]);
+  for (const invalid of [profile({ expectedUid: undefined }), profile({ expectedHost: '' }),
+    profile({ directory: '../Default' }), profile({ userDataDir: 'relative' }), profile({ executor: { command: 'node', args: [] } })])
+    assert.throws(() => normalizeExtensionProfiles([invalid]), TypeError);
+  assert.throws(() => normalizeExtensionProfiles([profile(), profile()]), /unique/);
+  assert.throws(() => normalizeExtensionProfiles([profile({ browserId: 'b' }), profile({ id: 'other', browserId: 'b' })]), /exactly one/);
+});
+
+test('direct browser and installed-extension control works with no native executor configured', async t => {
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge: new Bridge(['remote-browser']) });
+  t.after(() => service.close());
+  const profiles = await service.callTool('browser_profiles');
+  assert.equal(profiles.localServerRequired, false);
+  assert.equal(profiles.browsersWithoutNativeExecutor[0].browserId, 'remote-browser');
+  assert.equal((await service.callTool('browser_extensions', { action: 'list' })).extensions[0].id, extensionId);
+  await assert.rejects(service.callTool('browser_extensions', { action: 'install', source: '/package' }), { code: 'NATIVE_EXECUTOR_UNAVAILABLE' });
+  assert.equal(service.toolDefinitions().length, 23);
+});
+
+test('native install is idempotent per principal, including concurrent requests and changed arguments', async t => {
+  let calls = 0;
+  const { manager } = managerFixture(t, async () => { calls++; await delay(20); return nativeResult; });
+  const args = { source: '/package', requestId: 'same' };
+  const [first, second] = await Promise.all([manager.call('install', args, { principal: 'alice' }), manager.call('install', args, { principal: 'alice' })]);
+  assert.deepEqual(first, second); assert.equal(calls, 1);
+  assert.deepEqual(await manager.call('install', args, { principal: 'alice' }), first);
+  await assert.rejects(manager.call('install', { ...args, source: '/different' }, { principal: 'alice' }), { code: 'IDEMPOTENCY_CONFLICT' });
+  await manager.call('install', args, { principal: 'bob' }); assert.equal(calls, 2);
+  assert.equal((await manager.call('status', { requestId: 'same' }, { principal: 'alice' })).status, 'completed');
+  await assert.rejects(manager.call('status', {}, { principal: 'alice' }), { code: 'REQUEST_ID_REQUIRED' });
+});
+
+test('a lost native response is reconciled from the durable worker receipt without mutation replay', async t => {
+  const stateDir = dir(t); let store = new LeaseStore(stateDir); let mutations = 0, reads = 0;
+  const worker = async (_profile, request) => {
+    if (request.action === 'status') { reads++; return { status: 'completed', result: nativeResult }; }
+    mutations++; throw new BrowserError('OUTCOME_UNKNOWN', 'transport lost', { outcomeUnknown: true });
+  };
+  const make = () => createExtensionManager({ profiles: [profile()], store, bridge: new Bridge(), runWorker: worker, profileOperation: (_ids, run) => Promise.resolve().then(run) });
+  let manager = make();
+  const args = { source: '/package', requestId: 'recoverable' };
+  await assert.rejects(manager.call('install', args, { principal: 'alice' }), { code: 'OUTCOME_UNKNOWN' });
+  await manager.close(); store.close(); store = new LeaseStore(stateDir); manager = make();
+  t.after(async () => { await manager.close(); store.close(); });
+  const recovered = await manager.call('install', args, { principal: 'alice' });
+  assert.equal(recovered.recovered, true); assert.equal(recovered.native.extensionId, extensionId);
+  assert.equal(mutations, 1); assert.equal(reads, 1);
+  assert.equal(store.commandFind('recoverable', 'alice').status, 'completed');
+});
+
+test('reconciliation cannot overwrite another principal or ordinary browser command', t => {
+  const store = new LeaseStore(dir(t)); t.after(() => store.close());
+  store.commandStart({ id: 'native', requestId: 'n', principal: 'alice', browserId: 'b', operation: 'extensions.native.install' });
+  assert.throws(() => store.commandReconcile('native', 'bob', {}), { code: 'COMMAND_NOT_FOUND' });
+  store.commandStart({ id: 'ordinary', requestId: 'o', principal: 'alice', browserId: 'b', operation: 'evaluate' });
+  assert.throws(() => store.commandReconcile('ordinary', 'alice', {}), { code: 'INVALID_RECONCILIATION' });
+  store.commandReconcile('native', 'alice', { complete: true });
+  store.commandReconcile('native', 'alice', { complete: false });
+  assert.deepEqual(store.commandGet('native', 'alice').result, { complete: true });
+});
+
+test('native restart coordinates all sibling profiles despite different executor definitions', async t => {
+  let calls = 0;
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1',
+    executor: { command: process.execPath, args: ['different-adapter'] } })];
+  const { manager, store } = managerFixture(t, async () => { calls++; return nativeResult; }, profiles, new Bridge(['b1', 'b2']));
+  store.acquire({ browserId: 'b2', tabId: 1, principal: 'bob' });
+  const args = { profileId: 'fixture', source: '/package', requestId: 'coordinated' };
+  await assert.rejects(manager.call('install', args, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
+  assert.equal(calls, 0);
+  const result = await manager.call('install', { ...args, force: true }, { principal: 'alice' });
+  assert.equal(result.verification.live, 'verified'); assert.equal(calls, 1);
+});
+
+test('live verification detects an enabled-state mismatch instead of declaring success', async t => {
+  const { manager, store } = managerFixture(t, async () => ({ ...nativeResult, enabled: false }),
+    [profile({ browserId: 'b' })], new Bridge(['b']));
+  await assert.rejects(manager.call('update', { extensionId, requestId: 'disabled-update' }), { code: 'EXTENSION_VERIFY_MISMATCH' });
+  assert.equal(store.commandFind('disabled-update', 'owner').status, 'failed');
+});
+
+const responder = "let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',c=>input+=c);process.stdin.on('end',()=>{const request=JSON.parse(input);setTimeout(()=>{process.stdout.write(JSON.stringify({ok:true,result:{action:request.action,requestId:request.requestId,literal:process.argv.at(-1)}}));},30);});";
+test('executor uses JSON stdin and literal argv; accepted mutations survive caller cancellation', async () => {
+  const controller = new AbortController(); const literal = '; $(touch never) \x60unsafe\x60 with spaces';
+  const p = profile({ executor: { command: process.execPath, args: ['-e', responder, literal] } });
+  const result = await runExtensionWorker(p, { action: 'install', requestId: 'once' }, {
+    mutation: true, signal: controller.signal, onSpawn() { controller.abort(); },
+  });
+  assert.deepEqual(result, { action: 'install', requestId: 'once', literal });
+  const before = new AbortController(); before.abort();
+  await assert.rejects(runExtensionWorker(p, {}, { signal: before.signal, mutation: true }), error => error.code === 'ABORTED' && error.details.dispatched === false);
+});
+
+test('missing executor is undispatched and a malformed response after native dispatch is uncertain', async () => {
+  await assert.rejects(runExtensionWorker(profile({ executor: { command: '/missing-bez-executor', args: [] } }), {}, { mutation: true }),
+    error => error.code === 'EXECUTOR_UNAVAILABLE' && error.details.dispatched === false);
+  await assert.rejects(runExtensionWorker(profile({ executor: { command: process.execPath, args: ['-e', "process.stdin.resume();process.stdin.on('end',()=>console.log('broken'))"] } }),
+    { requestId: 'malformed' }, { mutation: true }), error => error.code === 'OUTCOME_UNKNOWN' && error.details.actionMayHaveOccurred === true);
+});
+
+test('transport deadline leaves accepted native work running for later status recovery', async t => {
+  const marker = join(dir(t), 'completed');
+  const script = "const fs=require('node:fs');process.stdin.resume();process.stdin.on('end',()=>setTimeout(()=>{fs.writeFileSync(process.argv[1],'done');process.stdout.write(JSON.stringify({ok:true,result:{done:true}}));},100));";
+  const p = profile({ executor: { command: process.execPath, args: ['-e', script, marker] } });
+  await assert.rejects(runExtensionWorker(p, { requestId: 'deadline' }, { mutation: true, timeoutMs: 40 }), { code: 'OUTCOME_UNKNOWN' });
+  const deadline = Date.now() + 3000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(20);
+  assert.equal(readFileSync(marker, 'utf8'), 'done');
+});
+
+test('real service gates unbound native profiles sharing one Chrome data directory', async t => {
+  const log = join(dir(t), 'events.jsonl');
+  const worker = "const fs=require('node:fs');let s='';process.stdin.on('data',c=>s+=c);process.stdin.on('end',()=>{const r=JSON.parse(s),p=process.argv[1];fs.appendFileSync(p,JSON.stringify({phase:'start',id:r.profile.id})+'\\n');setTimeout(()=>{fs.appendFileSync(p,JSON.stringify({phase:'end',id:r.profile.id})+'\\n');process.stdout.write(JSON.stringify({ok:true,result:{extensionId:'" + extensionId + "',version:'1.0',enabled:true}}));},40);});";
+  const executor = { command: process.execPath, args: ['-e', worker, log] };
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge: new Bridge(),
+    extensionProfiles: [profile({ executor }), profile({ id: 'sibling', directory: 'Profile 1', executor })] });
+  t.after(() => service.close());
+  await Promise.all(['fixture', 'sibling'].map(profileId => service.callTool('browser_extensions',
+    { action: 'install', profileId, source: '/package', requestId: profileId }, { principal: 'alice' })));
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).map(e => e.phase), ['start', 'end', 'start', 'end']);
+  await assert.rejects(service.callTool('browser_extensions', { action: 'list', profileId: 'fixture' }), { code: 'BROWSER_NOT_BOUND' });
+});
+
+test('native uninstall reports success only after live absence is observed', async t => {
+  const bridge = new Bridge(['b']);
+  let listCalls = 0;
+  bridge.command = async ({ operation }) => { assert.equal(operation, 'extensions.list'); listCalls++; return []; };
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    assert.equal(request.action, 'uninstall'); return { ...nativeResult, action: 'uninstall', uninstalled: true };
+  }, [profile({ browserId: 'b' })], bridge);
+  const result = await manager.call('uninstall', { extensionId, requestId: 'remove' });
+  assert.equal(result.verification.live, 'verified');
+  assert.equal(result.verification.absent, true);
+  assert.equal(listCalls, 1);
+});
+
+async function within(promise, timeoutMs = 3000) {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([promise, delay(timeoutMs, undefined, { signal: timer.signal }).then(() => {
+      throw new Error('Expected operation did not settle within ' + timeoutMs + 'ms');
+    })]);
+  } finally { timer.abort(); }
+}
+async function waitUntil(check, timeoutMs = 3000) {
+  const until = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() >= until) throw new Error('Expected fixture state did not appear');
+    await delay(10);
+  }
+}
+
+test('a real native child outliving its deadline keeps every sibling profile gated until its late receipt', { timeout: 10000 }, async t => {
+  const work = mkdtempSync(join(tmpdir(), 'bez-native-deadline-')), started = join(work, 'started'), release = join(work, 'release'), terminal = join(work, 'terminal');
+  const script = String.raw`
+    const fs = require('node:fs');
+    let input = ''; process.stdin.on('data', c => input += c);
+    process.stdin.on('end', () => {
+      const request = JSON.parse(input), [started, release, terminal] = process.argv.slice(1);
+      const result = { extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', version: '1.0', enabled: true };
+      if (request.action === 'status') {
+        process.stdout.write(JSON.stringify({ ok: true, result: fs.existsSync(terminal)
+          ? { status: 'completed', result } : { status: 'working' } }));
+        return;
+      }
+      fs.writeFileSync(started, String(process.pid));
+      const interval = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        clearInterval(interval);
+        fs.writeFileSync(terminal, 'complete');
+        process.stdout.write(JSON.stringify({ ok: true, result }));
+      }, 10);
+      setTimeout(() => { if (!fs.existsSync(release)) fs.writeFileSync(release, 'cleanup'); }, 7000).unref();
+    });`;
+  const executor = { command: process.execPath, args: ['-e', script, started, release, terminal] };
+  const bridge = new Bridge(['b1', 'b2']);
+  let tabReads = 0, claimed = false;
+  const command = bridge.command.bind(bridge);
+  bridge.command = args => { if (args.operation === 'tabs.list') tabReads++; return command(args); };
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge,
+    extensionProfiles: [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })] });
+  t.after(async () => {
+    try { writeFileSync(release, 'cleanup'); await waitUntil(() => existsSync(terminal)); }
+    finally { await service.close(); rmSync(work, { recursive: true, force: true }); }
+  });
+  await assert.rejects(service.callTool('browser_extensions',
+    { action: 'install', profileId: 'fixture', source: '/package', requestId: 'deadline-gate', timeoutMs: 250 }, { principal: 'alice' }),
+  error => error.code === 'OUTCOME_UNKNOWN' && error.details.outcomeUnknown === true);
+  await waitUntil(() => existsSync(started));
+  assert.doesNotThrow(() => process.kill(Number(readFileSync(started, 'utf8')), 0), 'accepted worker must still be alive');
+  assert.equal(service.store.commandFind('deadline-gate', 'alice').status, 'unknown');
+  const claim = service.callTool('browser_tab_claim', { browserId: 'b2', tabId: 1 }, { principal: 'bob' })
+    .then(result => { claimed = true; return result; });
+  await delay(80);
+  assert.equal(claimed, false);
+  assert.equal(tabReads, 0, 'sibling tab claim must not reach the bridge while Chrome may restart');
+  writeFileSync(release, 'finish');
+  const lease = await within(claim);
+  assert.equal(lease.browserId, 'b2');
+  assert.equal(service.store.commandFind('deadline-gate', 'alice').status, 'completed');
+  assert.equal(service.store.commandFind('deadline-gate', 'alice').result.recovered, true);
+});
+
+test('SQLite restart restores an uncertain native gate and status bypasses it without replay or false unlock', { timeout: 10000 }, async t => {
+  const work = dir(t), journal = join(work, 'worker-status.json'), mutations = join(work, 'mutations');
+  const script = String.raw`
+    const fs = require('node:fs');
+    let input = ''; process.stdin.on('data', c => input += c);
+    process.stdin.on('end', () => {
+      const request = JSON.parse(input), [journal, mutations] = process.argv.slice(1);
+      if (request.action === 'status') {
+        process.stdout.write(JSON.stringify({ ok: true, result: JSON.parse(fs.readFileSync(journal, 'utf8')) }));
+        return;
+      }
+      fs.appendFileSync(mutations, request.requestId + '\n');
+      fs.writeFileSync(journal, JSON.stringify({ status: 'working' }));
+      process.stdout.write(JSON.stringify({ ok: false, error: { code: 'NATIVE_RECOVERY_REQUIRED',
+        message: 'The worker still owns recovery.', details: { outcomeUnknown: true } } }));
+    });`;
+  const executor = { command: process.execPath, args: ['-e', script, journal, mutations] };
+  const stateDir = dir(t);
+  const profiles = [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })];
+  const make = () => createBrowserService({ stateDir, deviceKey: 'a'.repeat(64), bridge: new Bridge(['b1', 'b2']), extensionProfiles: profiles });
+  let service = make();
+  t.after(() => service.close());
+  const args = { action: 'install', profileId: 'fixture', source: '/package', requestId: 'restart-gate' };
+  await assert.rejects(service.callTool('browser_extensions', args, { principal: 'alice' }),
+    error => error.code === 'NATIVE_RECOVERY_REQUIRED' && error.details.outcomeUnknown === true);
+  const original = service.store.commandFind(args.requestId, 'alice');
+  assert.equal(original.status, 'unknown');
+  const queued = service.callTool('browser_extensions', { ...args, requestId: 'queued' }, { principal: 'alice' })
+    .then(() => ({ unexpected: true }), error => error);
+  await within(service.close(), 1000);
+  assert.equal((await queued).code, 'SERVER_CLOSING');
+  assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1);
+  service = make();
+  let claimed = false;
+  const claim = service.callTool('browser_tab_claim', { browserId: 'b2', tabId: 1 }, { principal: 'bob' })
+    .then(result => { claimed = true; return result; });
+  await delay(50);
+  assert.equal(claimed, false, 'a restored native receipt must reserve the gate before the first tab command');
+  await assert.rejects(within(service.callTool('browser_extensions', args, { principal: 'alice' }), 1000),
+    error => error.code === 'OUTCOME_UNKNOWN' && error.details.commandId === original.commandId);
+  writeFileSync(journal, JSON.stringify({ status: 'failed', error: { code: 'NATIVE_RECOVERY_REQUIRED',
+    message: 'Recovery remains active.', details: { outcomeUnknown: true } } }));
+  const uncertain = await within(service.callTool('browser_extensions',
+    { action: 'status', profileId: 'fixture', requestId: args.requestId }, { principal: 'alice' }), 1000);
+  assert.equal(uncertain.status, 'unknown');
+  assert.equal(service.store.commandFind(args.requestId, 'alice').status, 'unknown');
+  await delay(50);
+  assert.equal(claimed, false, 'ok:false or failed with outcomeUnknown must not release a profile');
+  writeFileSync(journal, JSON.stringify({ status: 'completed', result: nativeResult }));
+  const recovered = await within(service.callTool('browser_extensions',
+    { action: 'status', profileId: 'fixture', requestId: args.requestId }, { principal: 'alice' }), 1000);
+  assert.equal(recovered.status, 'completed');
+  assert.equal(recovered.commandId, original.commandId);
+  assert.equal((await within(claim)).browserId, 'b2');
+  assert.deepEqual(await service.callTool('browser_extensions', args, { principal: 'alice' }), recovered.result);
+  assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1, 'recovery must never dispatch the mutation again');
+});

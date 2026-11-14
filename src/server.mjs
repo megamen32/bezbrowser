@@ -5,6 +5,7 @@ import { readFileSync, statSync, mkdirSync, openSync, closeSync, writeFileSync, 
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createBrowserService } from './browser.mjs';
+import { normalizeExtensionProfiles } from './extension-manager.mjs';
 import { TaskStore } from './tasks.mjs';
 import { createMcpRuntime } from './mcp.mjs';
 import { createMcpHttp } from './mcp-http.mjs';
@@ -36,6 +37,7 @@ export function normalizeConfig(input, { baseDir = process.cwd() } = {}) {
     stateDir: isAbsolute(input.stateDir) ? input.stateDir : resolve(baseDir, input.stateDir),
     mcpPath: input.mcpPath ?? '/mcp', bridgePath: input.bridgePath ?? '/bridge',
     requestTimeoutMs: input.requestTimeoutMs ?? 60000,
+    extensionProfiles: normalizeExtensionProfiles(input.extensionProfiles),
   };
 }
 
@@ -153,7 +155,7 @@ export async function startServer(input, { service: suppliedService, onError = e
     });
     unlock = acquireStateLock(config.stateDir);
     service = suppliedService ?? createBrowserService({ stateDir: config.stateDir, deviceKey: config.deviceKey,
-      requestTimeoutMs: config.requestTimeoutMs });
+      requestTimeoutMs: config.requestTimeoutMs, extensionProfiles: config.extensionProfiles });
     tasks = new TaskStore({ stateDir: config.stateDir });
     tasks.on('schedulerError', onError);
     const runtime = createMcpRuntime({ service, tasks, onError });

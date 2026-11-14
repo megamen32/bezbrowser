@@ -1,0 +1,124 @@
+# Extension management through the standalone MCP
+
+One bezbrowser extension connects directly to one standalone bezbrowser-server-mcp over outbound WSS. That MCP may run on another computer. Browser control, tab leases, MCP Tasks and extension management belong to this server. GPTAdmin Node can expose the MCP as a child without implementing browser behavior.
+
+The extension does not require a local bezbrowser server or a second extension. The optional native executor is a short-lived process on the browser's computer. It is used for installing or removing packages and for browser/profile lifecycle operations. It exposes no listening port.
+
+## Tools
+
+| Tool/action | Runs through | Purpose |
+| --- | --- | --- |
+| browser_profiles list | MCP configuration and live connections | Discover exact profile IDs, physical hosts and executor availability |
+| browser_profiles probe | Optional native executor | Verify host, user, browser executable and profile directory |
+| browser_extension_search | MCP server | Search Chrome Web Store names and return candidate IDs/URLs |
+| browser_extensions list/get | Extension over WSS | Inspect installed extensions |
+| browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
+| browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
+| browser_extensions install/update | Optional native executor | Prepare a package and import a browser-generated native registration |
+| browser_extensions reload | Optional native executor | Restart the browser while preserving extension registrations |
+| browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
+| browser_command_status | MCP ledger | Inspect a receipt by commandId |
+
+All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Stock Chrome requires a native confirmation dialog when one extension uninstalls another. Without a configured executor, uninstall returns that platform requirement; it does not claim silent removal.
+
+## Agent workflow
+
+1. Read browser_status and browser_profiles. Select the exact profileId or browserId.
+2. For a name, call browser_extension_search and choose the intended verified candidate. A unique exact name may resolve automatically; ambiguous names return candidates.
+3. For install/update/reload/uninstall, use a stable requestId. These actions can run as normal MCP calls or MCP Tasks.
+4. Read the resulting native receipt and live verification. On a timeout or reconnect, read status with the original requestId. An uncertain operation is not replayed automatically.
+
+Examples of tool arguments:
+
+~~~json
+{"action":"install","profileId":"mac-main","source":"https://chromewebstore.google.com/detail/json-formatter/bcjindcccaagfpapjjmafapmmgkkhgoa","requestId":"install-json-formatter-001"}
+~~~
+
+~~~json
+{"action":"update","profileId":"mac-main","extensionId":"bcjindcccaagfpapjjmafapmmgkkhgoa","requestId":"update-json-formatter-001"}
+~~~
+
+~~~json
+{"action":"reload","profileId":"mac-main","extensionId":"bcjindcccaagfpapjjmafapmmgkkhgoa","requestId":"reload-json-formatter-001"}
+~~~
+
+~~~json
+{"action":"status","profileId":"mac-main","requestId":"install-json-formatter-001"}
+~~~
+
+Source strings may be unpacked directories, local CRX/ZIP files, HTTPS package URLs, Web Store IDs or links, or names. Local paths always refer to the browser host. Signed CRX files are verified and retain their extension ID. See [source-resolver.md](source-resolver.md) for package validation and path-bound IDs.
+
+## Optional executor configuration
+
+Add extensionProfiles to the existing protected server configuration. Omitting this field keeps the direct WSS browser mode fully usable.
+
+~~~json
+{
+  "extensionProfiles": [
+    {
+      "id": "mac-main",
+      "browserId": "browser-uuid-from-browser_status",
+      "expectedHost": "Mac.local",
+      "expectedUid": 501,
+      "browser": "chrome",
+      "executable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "userDataDir": "/Users/me/Library/Application Support/Google/Chrome",
+      "directory": "Default",
+      "lifecycle": {"mode": "ordinary"},
+      "executor": {
+        "command": "/usr/bin/ssh",
+        "args": [
+          "-o", "BatchMode=yes",
+          "me@my-mac",
+          "/absolute/node /absolute/bezbrowser/current/scripts/extension-worker.mjs"
+        ]
+      }
+    }
+  ]
+}
+~~~
+
+The executor is a trusted command with literal argv from server configuration. It receives one JSON request over stdin and returns one JSON receipt. Tool callers cannot submit shell commands. For SSH, the final remote command must use proper shell quoting when its executable or script path contains spaces. Configure the normal SSH identity and host verification once.
+
+For an executor on the same computer, use its absolute Node executable as command and the absolute extension-worker.mjs path as the first argument. This does not require another daemon.
+
+On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
+
+Probe checks the actual hostname, UID, profile ownership and canonical paths. Mutation requests require the configured expectedHost and expectedUid to match. Each profile has its own binding. Profiles sharing one Chrome user-data directory share a restart boundary.
+
+The optional profile env object supplies browser environment such as DISPLAY. A supervised browser uses lifecycle.mode="supervised" with explicit stop and start objects, each containing command and args. The worker uses those existing supervisors instead of competing with their restart policy.
+
+## Lifecycle, concurrency and outcomes
+
+Native install/update/reload/uninstall can restart the whole Chrome process for the selected user-data directory. reload reports reloadScope:"browser"; it is not represented as an isolated extension-only reload.
+
+Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
+
+The native worker verifies a package and creates a browser-generated registration before shutting down the target. The importer preserves unrelated profile preferences, uses atomic writes and retains rollback material. Existing native Chrome policy and confirmation behavior are returned as platform outcomes.
+
+A request aborted before dispatch does not mutate the profile. Cancellation after native dispatch does not terminate a partially completed installation. The worker records durable phases and a terminal receipt, and the MCP can reconcile an uncertain transport result from that receipt. A waiting deadline does not release the profile barrier while the accepted native operation is still running. Late terminal receipts or status recovery release it; the MCP restores outstanding native barriers from SQLite when it starts. A process or machine crash can still leave an unknown outcome; status reports it without guessing or repeating the action.
+
+A successful native receipt and a live WSS check are reported separately. verification.live="verified" means the connected profile reported the expected ID, version and enabled state, or confirmed absence after uninstall. "pending" means the native operation finished but the browser has not yet confirmed through WSS. An unbound offline profile can be managed natively and reports "unbound". A result recovered from a durable receipt reports "not_rechecked" until a fresh browser read verifies the current state; the historical receipt does not assert that the extension is still installed now.
+
+## Installation type and updates
+
+The native package workflow installs unpacked code using Chrome-generated registration metadata. Downloading a package from Chrome Web Store does not make this a Store-managed installation. The verified ID is preserved, but Store automatic updates are not promised. Use browser_extensions update for these managed packages.
+
+Updating a pre-existing Store-managed extension through this route may change its install type. The native receipt reports previousInstallType, installType and installationModeChanged. Enable/disable state is preserved during update and reload.
+
+Chrome version, signed extension identity, host/user ownership and real browser startup results are checked rather than inferred from a Preferences file edit alone. Extension-specific compatibility and Chrome's own API decisions remain visible in errors and receipts.
+
+
+## Verified native platforms, 2026-11-14
+
+| Platform | Actual browser | Native lifecycle result |
+| --- | --- | --- |
+| Linux x64 | Google Chrome 152.0.7977.64 | Nine tests passed, including Chrome launcher normalization |
+| macOS Intel x64 | Google Chrome 157.0.8103.51 | Eight tests passed; Linux-only launcher case skipped |
+| macOS M1 arm64 | Google Chrome 157.0.8103.51 | Eight tests passed; Linux-only launcher case skipped |
+
+All three actual-browser runs exercised install, disabled-state update, stable extension ID and local storage, browser restart/reload, unattended removal and unsigned ZIP update at its existing physical path. Intel and M1 used the ordinary SSH JSON worker interface with automatic one-shot GUI dispatch.
+
+A separate M1 case killed the SSH-side caller after native dispatch. The GUI operation finished, status progressed from running to completed, the live browser reported the installed extension, and terminal recovery removed the transient launchd job, input and plist. Process fingerprints use a fixed locale and timezone so SSH and GUI sessions identify the same running worker.
+
+Private acceptance receipts and exact source hashes are retained on server100 at .tmp/native-worker-acceptance-20261114/acceptance.json. Direct two-host WSS and MCP Task acceptance are documented in [REMOTE_ACCEPTANCE.md](REMOTE_ACCEPTANCE.md).

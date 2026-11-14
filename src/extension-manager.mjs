@@ -1,0 +1,453 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { BrowserError, fail } from './leases.mjs';
+
+const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
+const digest = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(stable(value))).digest('hex');
+const validString = value => typeof value === 'string' && value.length > 0 && !value.includes('\0');
+const namespace = (principal, requestId) => digest(principal + '\0' + requestId);
+const MAX_OUTPUT = 8 * 1024 * 1024;
+const outcomeUnknown = error => Boolean(error?.details?.outcomeUnknown
+  || ['OUTCOME_UNKNOWN', 'OPERATION_OUTCOME_UNKNOWN', 'OPERATION_IN_PROGRESS'].includes(error?.code));
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const workerError = error => {
+  const wrapped = new BrowserError(error?.code || 'NATIVE_EXECUTOR_ERROR',
+    error?.message || 'Native operation failed.', { ...(error?.details ?? {}) });
+  if (outcomeUnknown(wrapped)) wrapped.details.outcomeUnknown = true;
+  return wrapped;
+};
+
+/** Executor definitions are owner configuration, never shell text supplied by a tool call. */
+export function normalizeExtensionProfiles(input = []) {
+  if (!Array.isArray(input)) throw new TypeError('extensionProfiles must be an array');
+  const ids = new Set(); const browserIds = new Set();
+  return input.map(item => {
+    if (!item || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.id || '') || ids.has(item.id))
+      throw new TypeError('Native profile IDs must be unique nonempty identifiers');
+    ids.add(item.id);
+    if (item.browserId !== undefined) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.browserId) || browserIds.has(item.browserId))
+        throw new TypeError('A browserId may bind to exactly one native profile');
+      browserIds.add(item.browserId);
+    }
+    if (!validString(item.expectedHost) || !Number.isSafeInteger(item.expectedUid) || item.expectedUid < 0)
+      throw new TypeError('Native profiles require a verified expectedHost and expectedUid');
+    if (!validString(item.userDataDir) || !isAbsolute(item.userDataDir))
+      throw new TypeError('Native profiles require an absolute userDataDir on the browser host');
+    if (!validString(item.directory) || item.directory === '.' || item.directory === '..' || /[\\/]/.test(item.directory))
+      throw new TypeError('Native profile directory must be one direct child name');
+    const executor = item.executor;
+    if (!executor || !validString(executor.command) || !isAbsolute(executor.command)
+      || !Array.isArray(executor.args) || executor.args.some(arg => typeof arg !== 'string' || arg.includes('\0')))
+      throw new TypeError('A native executor requires an absolute command and literal args');
+    if (executor.env !== undefined && (!executor.env || typeof executor.env !== 'object' || Array.isArray(executor.env)
+      || Object.entries(executor.env).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string' || value.includes('\0'))))
+      throw new TypeError('Executor env must contain string environment entries');
+    if (executor.timeoutMs !== undefined && (!Number.isSafeInteger(executor.timeoutMs) || executor.timeoutMs < 1000))
+      throw new TypeError('Executor timeoutMs must be an integer of at least 1000');
+    if (item.stateDir !== undefined && (!validString(item.stateDir) || !isAbsolute(item.stateDir)))
+      throw new TypeError('Native stateDir must be an absolute path on the browser host');
+    return structuredClone(item);
+  });
+}
+
+/** One JSON request over stdin. Aborting an HTTP client cannot kill an accepted profile mutation. */
+export function runExtensionWorker(profile, request, { signal, mutation = false, timeoutMs, onSpawn, onTerminal } = {}) {
+  if (signal?.aborted) return Promise.reject(new BrowserError('ABORTED', 'Cancelled before native dispatch.', { dispatched: false }));
+  const executor = profile.executor;
+  const deadline = timeoutMs ?? executor.timeoutMs ?? (mutation ? 15 * 60 * 1000 : 60000);
+  if (!Number.isSafeInteger(deadline) || deadline < 1) return Promise.reject(new BrowserError('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.', { dispatched: false }));
+  return new Promise((resolve, reject) => {
+    let child, timer, settled = false, dispatched = false, stdout = '', stderr = '', outputBytes = 0;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (error) reject(error); else resolve(result);
+    };
+    const terminal = receipt => {
+      // A receipt can arrive after the caller's deadline. It has a separate
+      // lifetime from the caller promise and must still reach its profile gate.
+      try { onTerminal?.(receipt); } catch {}
+    };
+    const unknown = message => new BrowserError('OUTCOME_UNKNOWN', message,
+      { outcomeUnknown: true, actionMayHaveOccurred: dispatched, nativeRequestId: request.requestId });
+    const abort = () => {
+      if (mutation && dispatched) return;
+      child?.kill('SIGTERM');
+      finish(new BrowserError('ABORTED', 'Cancelled before a profile mutation was dispatched.', { dispatched: false }));
+    };
+    try {
+      child = spawn(executor.command, executor.args, {
+        stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+        env: { ...process.env, ...(executor.env ?? {}) },
+      });
+    } catch (error) {
+      finish(new BrowserError('EXECUTOR_UNAVAILABLE', error.message, { dispatched: false })); return;
+    }
+    child.once('spawn', () => {
+      if (settled) return;
+      if (signal?.aborted) { abort(); return; }
+      dispatched = true;
+      child.stdin.end(JSON.stringify(request));
+      onSpawn?.(child);
+    });
+    child.once('error', error => finish(mutation && dispatched ? unknown('Native executor failed after dispatch.')
+      : new BrowserError('EXECUTOR_UNAVAILABLE', error.message, { dispatched: false })));
+    child.stdin.on('error', error => finish(mutation && dispatched
+      ? unknown('Native request delivery was interrupted. Read the operation status before retrying.')
+      : new BrowserError('EXECUTOR_UNAVAILABLE', error.message, { dispatched: false })));
+    child.stdout.on('data', chunk => {
+      outputBytes += chunk.length;
+      if (outputBytes <= MAX_OUTPUT) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString('utf8')).slice(-16384); });
+    child.once('close', (code, signalName) => {
+      if (outputBytes > MAX_OUTPUT) {
+        finish(mutation ? unknown('Native response exceeded the output budget; read its durable operation status.')
+          : new BrowserError('EXECUTOR_OUTPUT_LIMIT', 'Native response exceeded the output budget.')); return;
+      }
+      let body;
+      try { body = JSON.parse(stdout.trim()); }
+      catch {
+        const diagnostic = stderr.replace(/(Bearer\s+|(?:token|password|secret|deviceKey)\s*[=:]\s*)[^\s"']+/gi, '$1[redacted]').slice(-2000);
+        finish(mutation && dispatched ? unknown('Native executor exited without a complete receipt. Read operation status before retrying.')
+          : new BrowserError('EXECUTOR_RESPONSE_INVALID', 'Native executor did not return JSON.', { exitCode: code, signal: signalName, diagnostic })); return;
+      }
+      if (body?.ok === false && body.error) {
+        const details = { ...(body.error.details ?? {}) };
+        if (['OPERATION_OUTCOME_UNKNOWN', 'OPERATION_IN_PROGRESS', 'OUTCOME_UNKNOWN'].includes(body.error.code)) {
+          details.outcomeUnknown = true;
+          details.actionMayHaveOccurred ??= dispatched;
+        }
+        const error = workerError({ ...body.error, details });
+        if (!outcomeUnknown(error)) terminal({ error });
+        finish(error); return;
+      }
+      if (body?.ok !== true || !Object.hasOwn(body, 'result') || code !== 0) {
+        finish(mutation && dispatched ? unknown('Native executor returned an incomplete result.')
+          : new BrowserError('EXECUTOR_RESPONSE_INVALID', 'Expected a successful native receipt.', { exitCode: code })); return;
+      }
+      terminal({ result: body.result });
+      finish(undefined, body.result);
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) { abort(); return; }
+    timer = setTimeout(() => {
+      if (!mutation || !dispatched) child.kill('SIGTERM');
+      // An accepted mutation may finish after the transport deadline. Its worker
+      // journal is authoritative; do not kill it or dispatch it again.
+      finish(mutation && dispatched ? unknown('Native execution exceeded the waiting deadline. Inspect the same operation.')
+        : new BrowserError('EXECUTOR_TIMEOUT', 'Native execution did not finish before its deadline.', { dispatched: false }));
+    }, deadline);
+    timer.unref?.();
+  });
+}
+
+export function createExtensionManager({ profiles = [], store, bridge, profileOperation, runWorker = runExtensionWorker }) {
+  const configured = normalizeExtensionProfiles(profiles);
+  const byId = new Map(configured.map(profile => [profile.id, profile]));
+  const flights = new Map();
+  const holds = new Map();
+  const statusReads = new Map();
+  const recoveryAbort = new AbortController();
+  let closing = false;
+  const nativeProfile = profile => {
+    const { executor, stateDir, ...native } = profile;
+    return native;
+  };
+  const groupKey = profile => digest({ host: profile.expectedHost, uid: profile.expectedUid, userDataDir: profile.userDataDir });
+  function select(args) {
+    let profile;
+    if (args.profileId !== undefined) profile = byId.get(args.profileId);
+    else if (args.browserId !== undefined) profile = configured.find(item => item.browserId === args.browserId);
+    else if (configured.length === 1) profile = configured[0];
+    if (!profile) fail(configured.length ? 'NATIVE_PROFILE_REQUIRED' : 'NATIVE_EXECUTOR_UNAVAILABLE',
+      configured.length ? 'Choose the exact native profileId from browser_profiles.' : 'This MCP has no native executor configured. Direct browser and installed-extension commands remain available.',
+      { profileIds: configured.map(item => item.id), dispatched: false });
+    if (args.browserId !== undefined && profile.browserId !== args.browserId)
+      fail('PROFILE_IDENTITY_MISMATCH', 'profileId and browserId identify different profiles.', { dispatched: false });
+    return profile;
+  }
+  function affected(profile) {
+    const group = groupKey(profile);
+    return configured.filter(item => groupKey(item) === group && item.browserId).map(item => item.browserId);
+  }
+  function connected(browserId) {
+    if (!browserId) return undefined;
+    try { return bridge.resolve(browserId); } catch { return undefined; }
+  }
+  function descriptors() {
+    const mapped = new Set(configured.map(item => item.browserId).filter(Boolean));
+    return {
+      profiles: configured.map(profile => ({
+        profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}),
+        host: profile.expectedHost, uid: profile.expectedUid, browser: profile.browser ?? 'chrome',
+        userDataDir: profile.userDataDir, directory: profile.directory,
+        nativeExecutorConfigured: true, browserConnected: Boolean(connected(profile.browserId)),
+        restartScope: 'browser', lifecycle: profile.lifecycle?.mode ?? 'ordinary',
+      })),
+      browsersWithoutNativeExecutor: bridge.list().filter(browser => !mapped.has(browser.browserId)).map(browser => ({
+        browserId: browser.browserId, browserLabel: browser.browserLabel, nativeExecutorConfigured: false,
+      })),
+      localServerRequired: false,
+    };
+  }
+  const requestFor = (profile, action, requestId, extras = {}) => ({
+    version: 1, action, requestId, profile: nativeProfile(profile),
+    ...(profile.stateDir ? { stateDir: profile.stateDir } : {}), ...extras,
+  });
+  function priorError(prior) {
+    throw new BrowserError(prior.error?.code || 'OUTCOME_UNKNOWN', prior.error?.message || 'The operation has no confirmed result.',
+      { ...(prior.error?.details ?? {}), commandId: prior.commandId, status: prior.status });
+  }
+  const operationKey = (principal, requestId) => principal + '\0' + requestId;
+  function releaseHold(prior) {
+    const key = operationKey(prior.principal, prior.requestId);
+    const hold = holds.get(key);
+    if (!hold || hold.commandId !== prior.commandId) return;
+    holds.delete(key);
+    hold.resolve();
+  }
+  function terminalStatus(profile, prior, requestId) {
+    if (!prior || !['completed', 'failed'].includes(prior.status) || outcomeUnknown(prior.error)) return;
+    releaseHold(prior);
+    return { profileId: profile.id, commandId: prior.commandId, requestId, status: prior.status,
+      ...(prior.status === 'completed' ? { result: prior.result } : { error: prior.error }) };
+  }
+  function reconcileReceipt(profile, prior, receipt) {
+    if (closing) return;
+    const current = store.commandFind(prior.requestId, prior.principal);
+    const existing = terminalStatus(profile, current, prior.requestId);
+    if (existing) return existing;
+    if (!current || current.commandId !== prior.commandId) return;
+    if (receipt.error) {
+      store.commandReconcile(prior.commandId, prior.principal, undefined, workerError(receipt.error));
+    } else {
+      const reconciled = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}),
+        commandId: prior.commandId, requestId: prior.requestId, native: receipt.result,
+        verification: { nativeReceipt: true, live: 'not_rechecked' }, recovered: true };
+      store.commandReconcile(prior.commandId, prior.principal, reconciled);
+    }
+    return terminalStatus(profile, store.commandFind(prior.requestId, prior.principal), prior.requestId);
+  }
+  function retainHold(profile, prior) {
+    const key = operationKey(prior.principal, prior.requestId);
+    let hold = holds.get(key);
+    if (hold) return hold;
+    hold = { ...deferred(), commandId: prior.commandId };
+    holds.set(key, hold);
+    // Recovery never enters profileOperation: it must be able to release the
+    // very gate being held. A missing/uncertain receipt is never an unlock.
+    void (async () => {
+      let waitMs = 1000;
+      while (!closing && holds.get(key) === hold) {
+        await delay(waitMs, undefined, { signal: recoveryAbort.signal, ref: false });
+        if (closing || holds.get(key) !== hold) return;
+        try { await nativeStatus(profile, prior.requestId, prior.principal, { timeoutMs: 5000 }); } catch {}
+        waitMs = Math.min(waitMs * 2, 10000);
+      }
+    })().catch(() => {});
+    return hold;
+  }
+  async function nativeStatus(profile, requestId, principal, context = {}) {
+    if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+    const prior = store.commandFind(requestId, principal);
+    if (prior && (!prior.operation.startsWith('extensions.native.') || prior.browserId !== (profile.browserId ?? 'profile:' + profile.id)))
+      fail('IDEMPOTENCY_CONFLICT', 'This requestId belongs to a different operation.', { commandId: prior.commandId });
+    const existing = terminalStatus(profile, prior, requestId);
+    if (existing) return existing;
+    const key = operationKey(principal, requestId);
+    if (statusReads.has(key)) return statusReads.get(key);
+    const read = (async () => {
+      const signal = context.signal ? AbortSignal.any([context.signal, recoveryAbort.signal]) : recoveryAbort.signal;
+      const result = await runWorker(profile, requestFor(profile, 'status', namespace(principal, requestId)),
+        { signal, timeoutMs: context.timeoutMs });
+      if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+      // A late direct receipt may have reconciled the command during this read.
+      const latest = prior && store.commandFind(requestId, principal);
+      const completed = terminalStatus(profile, latest, requestId);
+      if (completed) return completed;
+      if (prior && result?.status === 'completed' && result.result !== undefined)
+        return reconcileReceipt(profile, prior, { result: result.result });
+      if (prior && result?.status === 'failed') {
+        const reconciled = reconcileReceipt(profile, prior, { error: workerError(result.error) });
+        if (reconciled) return reconciled;
+        return { profileId: profile.id, commandId: prior.commandId, requestId,
+          status: 'unknown', error: store.commandFind(requestId, principal)?.error };
+      }
+      return { profileId: profile.id, ...(prior ? { commandId: prior.commandId } : {}), requestId, ...result };
+    })();
+    statusReads.set(key, read);
+    try { return await read; }
+    finally { if (statusReads.get(key) === read) statusReads.delete(key); }
+  }
+  // Reserve gates synchronously, before the service can accept a tab command.
+  // The durable command principal is also the namespace for worker recovery.
+  for (const prior of store.commandOutstandingNative()) {
+    const profile = configured.find(item => prior.browserId === (item.browserId ?? 'profile:' + item.id));
+    if (!profile) continue;
+    const hold = retainHold(profile, prior);
+    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], () => hold.promise).catch(() => {});
+  }
+  async function verifyLive(profile, native, timeoutMs = 30000) {
+    if (!profile.browserId) return { nativeReceipt: true, live: 'unbound', reason: 'No browserId is bound to this native profile.' };
+    const extensionId = native.extensionId ?? native.extension?.id ?? native.extension?.extensionId;
+    if (!extensionId) return { nativeReceipt: true, live: 'not_requested' };
+    const deadline = Date.now() + timeoutMs;
+    let lastError;
+    do {
+      const connection = connected(profile.browserId);
+      if (connection) {
+        try {
+          if (native.action === 'uninstall' || native.uninstalled === true) {
+            const listed = await bridge.command({ browserId: profile.browserId, operation: 'extensions.list', args: {}, principal: 'native-verifier',
+              timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+            const extensions = Array.isArray(listed) ? listed : listed.extensions ?? listed.value;
+            if (!Array.isArray(extensions)) fail('EXTENSION_VERIFY_INVALID', 'The browser returned an invalid extension list.');
+            if (extensions.some(extension => extension.id === extensionId))
+              fail('EXTENSION_VERIFY_MISMATCH', 'The connected profile still reports the uninstalled extension.', { extensionId, actionMayHaveOccurred: true });
+            return { nativeReceipt: true, live: 'verified', extensionId, absent: true, browserId: profile.browserId };
+          }
+          const info = await bridge.command({ browserId: profile.browserId, operation: 'extensions.get', args: { extensionId }, principal: 'native-verifier',
+            timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+          const actual = info.extension ?? info;
+          const expectedVersion = native.version ?? native.extension?.version;
+          const expectedEnabled = native.enabled ?? native.extension?.enabled;
+          if (actual.id !== extensionId || (expectedVersion !== undefined && actual.version !== expectedVersion)
+            || (expectedEnabled !== undefined && actual.enabled !== expectedEnabled))
+            fail('EXTENSION_VERIFY_MISMATCH', 'The connected profile reports a different extension ID, version or enabled state.', { expectedId: extensionId, actualId: actual.id, expectedVersion, actualVersion: actual.version, expectedEnabled, actualEnabled: actual.enabled, actionMayHaveOccurred: true });
+          return { nativeReceipt: true, live: 'verified', extension: actual, browserId: profile.browserId };
+        } catch (error) {
+          if (error.code === 'EXTENSION_VERIFY_MISMATCH') throw error;
+          lastError = error;
+        }
+      }
+      if (Date.now() < deadline) await delay(200);
+    } while (Date.now() < deadline);
+    return { nativeReceipt: true, live: 'pending', browserId: profile.browserId,
+      reason: lastError?.code || 'BROWSER_NOT_CONNECTED' };
+  }
+  async function call(action, args, context = {}) {
+    if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+    const profile = select(args);
+    const principal = context.principal || 'owner';
+    const requestId = args.requestId ?? context.requestId ?? randomUUID();
+    if (typeof requestId !== 'string' || !requestId || requestId.length > 256) fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 256 characters.');
+    if (action === 'status') {
+      if (!args.requestId) fail('REQUEST_ID_REQUIRED', 'status requires the original requestId.');
+      return nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
+    }
+    if (action === 'probe') {
+      const result = await runWorker(profile, requestFor(profile, 'probe', namespace(principal, requestId)),
+        { signal: context.signal, timeoutMs: args.timeoutMs });
+      return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
+    }
+    if (!['install', 'update', 'reload', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
+    if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+    if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
+    if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
+    const payload = requestFor(profile, action, namespace(principal, requestId), {
+      ...(args.source !== undefined ? { source: args.source } : {}),
+      ...(args.extensionId ? { extensionId: args.extensionId } : {}),
+    });
+    const requestHash = digest({ payload, executor: profile.executor, force: args.force === true });
+    const flightKey = principal + '\0' + requestId;
+    const flight = flights.get(flightKey);
+    if (flight) {
+      if (flight.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId is already in use with different arguments.');
+      return flight.promise;
+    }
+    // Repeating the original request is a status read, not a mutation queue
+    // entry. Queuing it behind its own uncertain operation would deadlock.
+    if (holds.has(flightKey)) {
+      const prior = store.commandFind(requestId, principal);
+      if (prior?.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior?.commandId });
+      const status = await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
+      if (status.status === 'completed') return status.result;
+      if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
+      fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
+        { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
+    }
+    const execute = async () => {
+      if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+      if (context.signal?.aborted) fail('ABORTED', 'Cancelled before native dispatch.', { dispatched: false });
+      const prior = store.commandFind(requestId, principal);
+      if (prior) {
+        if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior.commandId });
+        if (prior.status === 'completed') return prior.result;
+        if (prior.status === 'unknown' || prior.status === 'sent') {
+          const status = await nativeStatus(profile, requestId, principal, context);
+          if (status.status === 'completed') return status.result;
+          if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
+          retainHold(profile, prior);
+          fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
+            { commandId: prior.commandId, nativeStatus: status.status, outcomeUnknown: true });
+        }
+        priorError(prior);
+      }
+      const browserIds = affected(profile);
+      const foreignLeases = browserIds.flatMap(browserId => store.list(browserId).filter(lease => !store.owned(browserId, lease.tabId, principal)));
+      if (foreignLeases.length && !args.force) fail('PROFILE_IN_USE', 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for the requested browser restart.',
+        { affectedBrowserIds: browserIds, leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false });
+      const commandId = randomUUID();
+      store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
+        operation: 'extensions.native.' + action, taskId: context.taskId, connectionEpoch: 'native' });
+      let lateReceipt;
+      const onTerminal = receipt => {
+        lateReceipt = receipt;
+        if (!closing && holds.has(flightKey)) reconcileReceipt(profile, store.commandFind(requestId, principal), receipt);
+      };
+      try {
+        const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
+        const verification = await verifyLive(profile, native);
+        const result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native, verification };
+        store.commandFinish(commandId, result);
+        return result;
+      } catch (error) {
+        const wrapped = workerError(error);
+        wrapped.details = { ...wrapped.details, commandId, requestId, profileId: profile.id };
+        store.commandFinish(commandId, undefined, wrapped);
+        if (outcomeUnknown(wrapped)) {
+          const prior = store.commandFind(requestId, principal);
+          retainHold(profile, prior);
+          if (lateReceipt) reconcileReceipt(profile, prior, lateReceipt);
+        }
+        throw wrapped;
+      }
+    };
+    const response = deferred();
+    const entry = { requestHash, promise: response.promise, reject: response.reject, started: false };
+    flights.set(flightKey, entry);
+    // Only the response is subject to the caller deadline. The gate stays held
+    // until native completion, including after transport loss.
+    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], async () => {
+      entry.started = true;
+      try { response.resolve(await execute()); }
+      catch (error) { response.reject(error); }
+      finally {
+        const hold = holds.get(flightKey);
+        if (hold) await hold.promise;
+      }
+    }).catch(response.reject);
+    try { return await response.promise; }
+    finally { if (flights.get(flightKey) === entry) flights.delete(flightKey); }
+  }
+  return { call, descriptors, affected, select,
+    async close() {
+      closing = true;
+      recoveryAbort.abort();
+      for (const entry of flights.values()) if (!entry.started)
+        entry.reject(new BrowserError('SERVER_CLOSING', 'The server is closing.', { dispatched: false }));
+      // Unknown holds deliberately remain locked. Waiting for them here would
+      // deadlock shutdown; releasing them could admit a queued browser command.
+      await Promise.allSettled([...flights.values()].map(entry => entry.promise));
+    } };
+}

@@ -84,7 +84,9 @@ export function validateTemplate(template) {
   if (!object(entry) || !Number.isInteger(entry.creation_flags) || entry.creation_flags < 0 || (entry.creation_flags & 32768) !== 0) throw new Error('Template must contain a native permanent extension, without INSTALLED_VIA_CDP');
   if (entry.location !== 4 || entry.path !== template.extension.path) throw new Error('Template must retain its exact native unpacked extension path and location');
   const disabled = Array.isArray(entry.disable_reasons) ? entry.disable_reasons.some(reason => reason !== 0) : Boolean(entry.disable_reasons);
-  if (disabled || (entry.state !== undefined && entry.state !== 1)) throw new Error('Template extension is disabled');
+  const enabled = !disabled && (entry.state === undefined || entry.state === 1);
+  if (template.extension.enabled !== undefined && typeof template.extension.enabled !== 'boolean') throw new Error('Template enabled state must be boolean');
+  if (enabled !== (template.extension.enabled !== false)) throw new Error('Template extension enabled/disabled state does not match the native record');
   if (seen.get(MODE.join('.'))?.value !== true) throw new Error('Template requires native ordinary-scope Developer Mode TRUE');
   if (seen.has(ACCOUNT_MODE.join('.')) && seen.get(ACCOUNT_MODE.join('.')).value !== true) throw new Error('Optional account-scope Developer Mode must be TRUE');
   const protectedPlatform = template.browser.platform === 'darwin' || template.browser.platform === 'win32';

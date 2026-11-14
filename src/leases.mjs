@@ -142,6 +142,21 @@ export class LeaseStore {
       .run(status, this.now(), result === undefined ? null : JSON.stringify(result), error ? JSON.stringify({ code: error.code || 'EXECUTOR_ERROR', message: error.message, details: error.details }) : null, id);
   }
 
+  /** Reconcile only native operations from the authenticated worker's durable receipt. */
+  commandReconcile(id, principal, result, error) {
+    return this.transaction(() => {
+      const prior = this.commandGet(id, principal);
+      if (!prior.operation.startsWith('extensions.native.'))
+        fail('INVALID_RECONCILIATION', 'Only a native worker receipt can reconcile this operation.');
+      if (!['sent', 'unknown'].includes(prior.status)) return prior;
+      const status = error ? (error.code === 'OUTCOME_UNKNOWN' || error.details?.outcomeUnknown ? 'unknown' : 'failed') : 'completed';
+      this.db.prepare('UPDATE commands SET status=?,updated_at=?,result_json=?,error_json=? WHERE id=? AND principal=?')
+        .run(status, this.now(), result === undefined ? null : JSON.stringify(result),
+          error ? JSON.stringify({ code: error.code || 'EXECUTOR_ERROR', message: error.message, details: error.details }) : null, id, principal);
+      return this.commandGet(id, principal);
+    });
+  }
+
   decodeCommand(row) {
     return row && { commandId: row.id, requestId: row.request_id, requestHash: row.request_hash, principal: row.principal,
       browserId: row.browser_id, tabId: row.tab_id, operation: row.operation, taskId: row.task_id,
@@ -159,6 +174,11 @@ export class LeaseStore {
 
   commandFind(requestId, principal) {
     return this.decodeCommand(this.db.prepare('SELECT * FROM commands WHERE request_id=? AND principal=?').get(requestId, principal));
+  }
+
+  commandOutstandingNative() {
+    return this.db.prepare("SELECT * FROM commands WHERE operation LIKE 'extensions.native.%' AND status IN ('sent','unknown') ORDER BY created_at,id").all()
+      .map(row => this.decodeCommand(row));
   }
 
   close() { this.db.close(); }

@@ -69,9 +69,11 @@ export function collectNativeStores(documents, extension, platform = process.pla
       ensure(Number.isInteger(entry.creation_flags) && !(entry.creation_flags & INSTALLED_VIA_CDP),
         'Native reload did not clear the temporary CDP installation flag.');
       ensure(entry.location === 4 && entry.path === extension.path, 'Native extension path or location changed.');
-      ensure(entry.disable_reasons === undefined || entry.disable_reasons === 0 ||
-        (Array.isArray(entry.disable_reasons) && entry.disable_reasons.length === 0),
-      'The native extension is disabled.');
+      const disabled = Array.isArray(entry.disable_reasons)
+        ? entry.disable_reasons.some(reason => reason !== 0) : Boolean(entry.disable_reasons);
+      const enabled = !disabled && (entry.state === undefined || entry.state === 1);
+      ensure(enabled === (extension.enabled !== false),
+        extension.enabled === false ? 'The native extension did not remain disabled.' : 'The native extension is disabled.');
       if (platform === 'darwin') {
         ensure(values[allowed[1]] && values[allowed[2]], 'Native extension authenticators are missing in ' + name + '.');
       }
@@ -325,13 +327,16 @@ export async function createNativeProfileTemplate(options) {
     const after = await evaluated(cdp, sessionId, 'chrome.developerPrivate.getProfileConfiguration()');
     ensure(after?.canLoadUnpacked === true && after.inDeveloperMode === true,
       'Native developer mode did not become active.');
+    const enabled = options.enabled !== false;
+    if (!enabled) await evaluated(cdp, sessionId,
+      'chrome.management.setEnabled(' + JSON.stringify(loaded.id) + ',false)');
     const extensions = (await cdp.call('Extensions.getExtensions')).extensions;
     const live = extensions?.find(extension => extension.id === loaded.id);
-    ensure(live?.enabled === true && live.path === extensionPath, 'Native extension did not remain enabled at its final path.');
+    ensure(live?.enabled === enabled && live.path === extensionPath, 'Native extension did not retain its requested enabled state at its final path.');
     options.signal?.throwIfAborted();
     const browserExit = await closeOwnedBrowser(owned);
     const documents = await readNativePreferences(userDataDir);
-    const extension = { id: loaded.id, path: extensionPath, manifestSha256: sha256(manifestBytes), version: manifest.version };
+    const extension = { id: loaded.id, path: extensionPath, manifestSha256: sha256(manifestBytes), version: manifest.version, enabled };
     ensure(await fileDigest(browser.executable) === browser.executableSha256, 'Browser executable changed during native template creation.');
     ensure((await fs.readFile(manifestPath)).equals(manifestBytes), 'Extension manifest changed during native template creation.');
     template = {
@@ -359,7 +364,7 @@ export async function createNativeProfileTemplate(options) {
 
 const USAGE = 'Usage: node scripts/create-native-profile-template.mjs\\n' +
   '  --browser-executable ABS --extension ABS --output ABS\\n' +
-  '  [--browser-family chrome|brave|edge|chromium] [--work-dir ABS]\\n\\n' +
+  '  [--browser-family chrome|brave|edge|chromium] [--work-dir ABS] [--disabled]\\n\\n' +
   'Creates a private native template using a new temporary profile of the same browser.\\n' +
   'The extension path must be its final installation path. The temporary browser closes\\n' +
   'before export. No existing browser profile is opened or changed. Node.js 22.13+ required.\\n';
@@ -371,12 +376,12 @@ if (process.argv[1] && await fs.realpath(process.argv[1]).catch(() => '') === fi
   try {
     const { values } = parseArgs({ options: {
       'browser-executable': { type: 'string' }, extension: { type: 'string' }, output: { type: 'string' },
-      'browser-family': { type: 'string' }, 'work-dir': { type: 'string' }, help: { type: 'boolean' },
+      'browser-family': { type: 'string' }, 'work-dir': { type: 'string' }, disabled: { type: 'boolean' }, help: { type: 'boolean' },
     } });
     if (values.help) console.log(USAGE.replaceAll('\\n', '\n'));
     else console.log(JSON.stringify(await createNativeProfileTemplate({
       browserExecutable: values['browser-executable'], extension: values.extension, output: values.output,
-      browserFamily: values['browser-family'], workDir: values['work-dir'], signal: abort.signal,
+      browserFamily: values['browser-family'], workDir: values['work-dir'], enabled: !values.disabled, signal: abort.signal,
     }), null, 2));
   } catch (error) { console.error('bezbrowser native template: ' + error.message); process.exitCode = 1; }
   finally { process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt); }

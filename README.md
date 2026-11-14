@@ -1,5 +1,7 @@
 # bezbrowser
 
+Управление расширениями доступно в том же MCP: `browser_extensions` устанавливает, обновляет, перезагружает, включает, отключает и удаляет расширения. Прямое WSS-подключение не требует локального bezbrowser-сервера; разовый native executor нужен для установки, обновления, перезапуска и удаления без диалога Chrome. См. [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+
 Собственный браузерный транспорт: установленное расширение Chrome подключается к самостоятельному `bezbrowser-server-mcp`. Агент получает MCP tools и работает с конкретной вкладкой по lease.
 
 ## Ответственность компонентов
@@ -20,7 +22,7 @@
 - Отдельная аренда каждой вкладки, продление, освобождение и явный `force:true` для передачи управления.
 - Параллельная работа разных вкладок. Команды одной вкладки выполняются последовательно; административные изменения профиля ждут текущие команды.
 - Навигация, accessibility snapshot, screenshot фоновой вкладки, JavaScript, click/type/key и raw CDP с optional child session.
-- Просмотр, включение, отключение и удаление расширений через `chrome.management`.
+- Просмотр, включение и отключение расширений через `chrome.management`; установка, обновление, перезагрузка и удаление без диалога через optional native executor.
 - MCP SDK 2, stateless Streamable HTTP, современный Tasks extension, legacy MCP compatibility и stdio adapter.
 - Durable Tasks и command receipts. После потери ответа действие получает неизвестный исход и не выполняется повторно автоматически.
 - Автозапуск user service на macOS/Linux, фиксированный extension ID, private Node bootstrap и проверяемое переключение releases.

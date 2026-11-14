@@ -1,0 +1,618 @@
+#!/usr/bin/env node
+// Optional one-shot executor. The extension and remote MCP do not depend on it.
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { browserCandidates, resolveProfile, restoreProfileOrder, gracefullyClose,
+  launchProfiles, canRecoverAfterLaunchFailure } from './install-extension.mjs';
+import { profileProcessState, inspectProfile, installTemplate } from './install-native-profile-template.mjs';
+import { createNativeProfileTemplate, parseBrowserVersion } from './create-native-profile-template.mjs';
+
+const execute = promisify(execFile);
+const hash = value => createHash('sha256').update(value).digest('hex');
+const now = () => new Date().toISOString();
+const idPattern = /^[a-p]{32}$/;
+const mutationActions = new Set(['install', 'update', 'reload', 'uninstall']);
+const actions = new Set(['probe', 'resolve', 'install', 'update', 'reload', 'uninstall', 'status']);
+const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
+const assert = (condition, code, message) => { if (!condition) throw fail(code, message); };
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const stable = value => JSON.stringify(sort(value));
+function sort(value) {
+  if (Array.isArray(value)) return value.map(sort);
+  if (!object(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, sort(value[key])]));
+}
+const unknownCodes = new Set(['OPERATION_OUTCOME_UNKNOWN', 'OPERATION_IN_PROGRESS', 'PROFILE_OPERATION_UNKNOWN']);
+const errorResult = error => ({ code: String(error.code || 'NATIVE_WORKER_FAILED'), message: error.message,
+  ...((error.details || unknownCodes.has(error.code)) ? { details: {
+    ...(unknownCodes.has(error.code) ? { outcomeUnknown: true, actionMayHaveOccurred: error.code !== 'PROFILE_OPERATION_UNKNOWN' } : {}),
+    ...error.details,
+  } } : {}) });
+
+async function readJson(filename, fallback) {
+  try {
+    const stat = await fs.lstat(filename);
+    assert(stat.isFile() && stat.uid === os.userInfo().uid, 'FILE_OWNER_MISMATCH', 'Expected an ordinary file owned by the browser OS user: ' + filename);
+    assert(stat.size <= 64 * 1024 * 1024, 'FILE_TOO_LARGE', 'Native state file is too large: ' + filename);
+    return JSON.parse(await fs.readFile(filename, 'utf8'));
+  } catch (error) { if (error.code === 'ENOENT' && fallback !== undefined) return fallback; throw error; }
+}
+
+async function privateDirectory(directory) {
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const stat = await fs.lstat(directory);
+  assert(stat.isDirectory() && stat.uid === os.userInfo().uid, 'STATE_OWNER_MISMATCH', 'State directory must be a real directory owned by the executor user.');
+  await fs.chmod(directory, 0o700);
+}
+
+async function writeJson(filename, value) {
+  const temporary = filename + '.stage-' + randomUUID();
+  const handle = await fs.open(temporary, 'wx', 0o600);
+  try { await handle.writeFile(JSON.stringify(value, null, 2) + '\n'); await handle.sync(); }
+  finally { await handle.close(); }
+  try {
+    await fs.rename(temporary, filename);
+    const directory = await fs.open(path.dirname(filename), 'r');
+    try { await directory.sync(); } catch (error) { if (!['EINVAL', 'ENOTSUP'].includes(error.code)) throw error; }
+    finally { await directory.close(); }
+  } finally { await fs.rm(temporary, { force: true }); }
+}
+
+async function processIdentity(pid = process.pid) {
+  try {
+    const { stdout } = await execute('ps', ['-ww', '-p', String(pid), '-o', 'uid=', '-o', 'lstart=', '-o', 'command='],
+      { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 5000, maxBuffer: 128 * 1024 });
+    if (!stdout.trim()) return null;
+    return { pid, fingerprint: hash(stdout) };
+  } catch (error) { if (error.code === 1) return null; throw error; }
+}
+
+async function processStillMatches(owner) {
+  if (!Number.isSafeInteger(owner?.pid) || typeof owner.fingerprint !== 'string') return false;
+  return (await processIdentity(owner.pid))?.fingerprint === owner.fingerprint;
+}
+
+function validateCommand(command, label) {
+  assert(object(command) && path.isAbsolute(command.command || ''), 'INVALID_LIFECYCLE', label + '.command must be an absolute executable path.');
+  assert(command.args === undefined || (Array.isArray(command.args) && command.args.every(value => typeof value === 'string' && !value.includes('\0'))), 'INVALID_LIFECYCLE', label + '.args must be an array of strings.');
+}
+
+export async function verifyProfileBinding(input, { requireIdentity = true } = {}) {
+  assert(object(input), 'PROFILE_REQUIRED', 'A configured physical browser profile is required.');
+  const hostname = os.hostname(), uid = os.userInfo().uid;
+  if (requireIdentity) assert(typeof input.expectedHost === 'string' && Number.isSafeInteger(input.expectedUid),
+    'PROFILE_IDENTITY_REQUIRED', 'Set expectedHost and expectedUid from a probe on the physical browser host.');
+  if (input.expectedHost !== undefined) assert(input.expectedHost === hostname, 'HOST_MISMATCH', 'Executor hostname differs from the configured browser host.');
+  if (input.expectedUid !== undefined) assert(input.expectedUid === uid, 'UID_MISMATCH', 'Executor OS user differs from the configured browser user.');
+  assert(typeof input.id === 'string' && input.id.length > 0 && input.id.length <= 200, 'PROFILE_ID_REQUIRED', 'A configured profile id is required.');
+  assert(path.isAbsolute(input.userDataDir || ''), 'USER_DATA_DIR_REQUIRED', 'An explicit absolute browser user-data directory is required.');
+  assert(typeof input.directory === 'string' && input.directory.length > 0, 'PROFILE_DIRECTORY_REQUIRED', 'An explicit profile directory is required.');
+  const userDataDir = await fs.realpath(input.userDataDir);
+  const profilePath = await fs.realpath(resolveProfile(userDataDir, input.directory));
+  assert(path.dirname(profilePath) === userDataDir, 'PROFILE_SYMLINK_OUTSIDE_ROOT', 'The physical profile must be a direct child of the configured user-data directory.');
+  for (const directory of [userDataDir, profilePath]) {
+    const stat = await fs.stat(directory);
+    assert(stat.isDirectory() && stat.uid === uid, 'PROFILE_OWNER_MISMATCH', 'The physical browser profile must belong to the executor OS user.');
+  }
+  const family = input.browser ?? 'chrome';
+  const choices = browserCandidates(family);
+  const executablePath = input.executable || choices.executables.find(existsSync);
+  assert(path.isAbsolute(executablePath || ''), 'BROWSER_NOT_FOUND', 'Configure an absolute executable for this installed browser.');
+  let executable = await fs.realpath(executablePath);
+  const requestedExecutable = executable;
+  assert((await fs.stat(executable)).isFile(), 'BROWSER_NOT_FOUND', 'The configured browser executable is not a regular file.');
+  await fs.access(executable, fs.constants.X_OK);
+  const launchArgs = input.launchArgs ?? [];
+  assert(Array.isArray(launchArgs) && launchArgs.every(value => typeof value === 'string' && !value.includes('\0')), 'INVALID_LAUNCH_ARGS', 'launchArgs must be an array of strings.');
+  assert(!launchArgs.some(value => /^--(?:user-data-dir|profile-directory)(?:=|$)/.test(value)), 'CONFLICTING_LAUNCH_ARGUMENT', 'Profile selection belongs to the configured profile binding.');
+  const env = input.env ?? {};
+  assert(object(env) && Object.entries(env).every(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string' && !value.includes('\0')),
+    'INVALID_ENV', 'Profile environment must contain string values with valid environment names.');
+  const lifecycle = input.lifecycle ?? { mode: 'ordinary' };
+  assert(object(lifecycle) && ['ordinary', 'supervised'].includes(lifecycle.mode), 'INVALID_LIFECYCLE', 'Lifecycle mode must be ordinary or supervised.');
+  if (lifecycle.mode === 'supervised') { validateCommand(lifecycle.stop, 'stop'); validateCommand(lifecycle.start, 'start'); }
+  const versionOutput = await execute(executable, ['--version'], { env: { ...process.env, ...env }, timeout: 15000, maxBuffer: 128 * 1024 });
+  const browserVersion = parseBrowserVersion(versionOutput.stdout || versionOutput.stderr);
+  if (process.platform === 'linux' && family === 'chrome' && /^google-chrome(?:-stable|-beta|-unstable)?$/.test(path.basename(executable))) {
+    const sibling = path.join(path.dirname(executable), 'chrome');
+    if (existsSync(sibling)) {
+      const actual = await fs.realpath(sibling);
+      assert((await fs.stat(actual)).isFile(), 'BROWSER_WRAPPER_MISMATCH', 'The Chrome launcher sibling is not a native executable.');
+      await fs.access(actual, fs.constants.X_OK);
+      const actualVersion = await execute(actual, ['--version'], { env: { ...process.env, ...env }, timeout: 15000, maxBuffer: 128 * 1024 });
+      const text = actualVersion.stdout || actualVersion.stderr;
+      assert(/Google Chrome/.test(text) && parseBrowserVersion(text) === browserVersion, 'BROWSER_WRAPPER_MISMATCH',
+        'The Chrome launcher and its native sibling do not report the same browser version.');
+      executable = actual;
+    }
+  }
+  const identity = { id: input.id, ...(input.browserId ? { browserId: input.browserId } : {}),
+    hostname, uid, browser: family, executable,
+    ...(executable !== requestedExecutable ? { requestedExecutable, executableResolution: 'chrome-launcher-wrapper' } : {}),
+    userDataDir, directory: path.basename(profilePath),
+    path: profilePath, platform: process.platform, architecture: process.arch, browserVersion };
+  return { identity, profilePath, userDataDir, executable, browser: { family, executable }, launchArgs, env, lifecycle,
+    key: hash(stable({ hostname, uid, userDataDir, profilePath })), groupKey: hash(stable({ hostname, uid, userDataDir })) };
+}
+
+function installedType(location) {
+  if (location === 4 || location === 8) return 'development';
+  if (location === 5 || location === 10) return 'component';
+  if (location === 7 || location === 9) return 'admin';
+  if ([2, 3, 6].includes(location)) return 'sideload';
+  return location === 1 ? 'normal' : 'unknown';
+}
+
+export async function readNativeExtensions(binding) {
+  const entries = new Map();
+  for (const name of ['Preferences', 'Secure Preferences']) {
+    const document = await readJson(path.join(binding.profilePath, name), {});
+    for (const [id, entry] of Object.entries(document.extensions?.settings ?? {})) {
+      if (!idPattern.test(id) || !object(entry)) continue;
+      if (entries.has(id) && stable(entries.get(id).record) !== stable(entry)) throw fail('CONFLICTING_NATIVE_RECORDS', 'The extension has conflicting native records in both preference stores.', { extensionId: id });
+      entries.set(id, { record: entry, store: name });
+    }
+  }
+  const result = [];
+  for (const [extensionId, { record, store }] of entries) {
+    const extensionPath = typeof record.path === 'string'
+      ? (path.isAbsolute(record.path) ? record.path : path.resolve(binding.profilePath,
+        record.path.startsWith('Extensions' + path.sep) ? '' : 'Extensions', record.path)) : undefined;
+    let manifest = record.manifest;
+    if (extensionPath) {
+      try { manifest = JSON.parse(await fs.readFile(path.join(extensionPath, 'manifest.json'), 'utf8')); }
+      catch (error) { if (!(error instanceof SyntaxError) && !['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error; }
+    }
+    const disabled = Array.isArray(record.disable_reasons) ? record.disable_reasons.some(value => value !== 0) : Boolean(record.disable_reasons);
+    const enabled = !disabled && (record.state === undefined || record.state === 1);
+    result.push({ extensionId, name: manifest?.name, version: manifest?.version, enabled, path: extensionPath,
+      installType: installedType(record.location), nativeLocation: record.location, creationFlags: record.creation_flags,
+      fromWebStore: record.from_webstore === true || record.from_webstore === 1,
+      persistent: Number.isInteger(record.creation_flags) && (record.creation_flags & 32768) === 0, preferenceStore: store });
+  }
+  return result;
+}
+
+function stateLocations(request, binding) {
+  const stateDir = request.stateDir || path.join(os.homedir(), '.local/share/bezbrowser/extension-manager');
+  assert(path.isAbsolute(stateDir), 'INVALID_STATE_DIRECTORY', 'stateDir must be absolute on the executor host.');
+  const profileRoot = path.join(stateDir, 'profiles', binding.key);
+  const operations = path.join(profileRoot, 'operations');
+  const operation = request.requestId ? path.join(operations, hash(request.requestId)) : null;
+  return { stateDir, profileRoot, operations, operation, journalPath: operation ? path.join(operation, 'receipt.json') : null,
+    registryPath: path.join(profileRoot, 'extensions.json'), lockPath: path.join(stateDir, 'locks', binding.groupKey + '.json') };
+}
+
+async function inspectJournal(journal) {
+  if (['completed', 'failed', 'unknown'].includes(journal.status)) return journal;
+  if (await processStillMatches(journal.owner) || await processStillMatches(journal.commandOwner)) return { ...journal, status: 'running' };
+  return { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
+    message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
+    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true, phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
+}
+
+async function status(request, binding) {
+  const locations = stateLocations(request, binding);
+  const journal = await readJson(locations.journalPath, null);
+  if (!journal) return { status: 'unknown', requestId: request.requestId, profile: binding.identity,
+    error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.' } };
+  const observed = await inspectJournal(journal);
+  return { status: observed.status, requestId: observed.requestId, profile: binding.identity, phase: observed.phase,
+    journalPath: locations.journalPath, startedAt: observed.startedAt, finishedAt: observed.finishedAt,
+    ...(observed.result ? { result: observed.result } : {}), ...(observed.error ? { error: observed.error } : {}) };
+}
+
+async function takeLock(locations, journal) {
+  await privateDirectory(path.dirname(locations.lockPath));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const handle = await fs.open(locations.lockPath, 'wx', 0o600);
+      try { await handle.writeFile(JSON.stringify({ owner: journal.owner, requestId: journal.requestId, journalPath: locations.journalPath })); await handle.sync(); }
+      finally { await handle.close(); }
+      return;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const lock = await readJson(locations.lockPath);
+      if (await processStillMatches(lock.owner)) throw fail('PROFILE_OPERATION_IN_PROGRESS', 'Another executor is operating on this user-data directory.', { requestId: lock.requestId, actionMayHaveOccurred: false });
+      const previous = await readJson(lock.journalPath, null);
+      if (!previous || !['completed', 'failed'].includes(previous.status)) throw fail('PROFILE_OPERATION_UNKNOWN',
+        'An earlier operation has no final outcome. Read its status before changing this user-data directory.', { requestId: lock.requestId, journalPath: lock.journalPath });
+      await fs.unlink(locations.lockPath);
+    }
+  }
+  throw fail('PROFILE_OPERATION_IN_PROGRESS', 'The profile operation lock changed while it was being acquired.');
+}
+
+async function releaseLock(locations, journal) {
+  const lock = await readJson(locations.lockPath, null);
+  if (lock?.requestId === journal.requestId && lock?.owner?.fingerprint === journal.owner.fingerprint) await fs.unlink(locations.lockPath);
+}
+
+async function withEnvironment(env, fn) {
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  try { Object.assign(process.env, env); return await fn(); }
+  finally { for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+}
+
+async function supervisedCommand(command, label, binding, journal, save) {
+  journal.command = { phase: label, status: 'submitting' }; await save();
+  const output = await fs.open(path.join(journal.operationDirectory, label + '.log'), 'a', 0o600);
+  let child;
+  try {
+    child = spawn(command.command, command.args ?? [], { env: { ...process.env, ...binding.env },
+      stdio: ['ignore', output.fd, output.fd] });
+    const result = new Promise((resolve, reject) => {
+      let timer;
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal }); });
+      timer = setTimeout(() => {
+        child.unref();
+        reject(fail('OPERATION_OUTCOME_UNKNOWN', 'The supervised ' + label + ' command exceeded its time limit; it was not repeated or force-killed.', { logPath: path.join(journal.operationDirectory, label + '.log') }));
+      }, 60_000);
+    });
+    result.catch(() => {});
+    journal.commandOwner = child.pid ? await processIdentity(child.pid) : null;
+    journal.command.status = 'running'; await save();
+    const outcome = await result;
+    journal.command.status = outcome.code === 0 ? 'completed' : 'failed'; delete journal.commandOwner; await save();
+    assert(outcome.code === 0, 'SUPERVISOR_COMMAND_FAILED', 'The configured supervisor ' + label + ' command failed. See the private operation log.');
+  } finally { await output.close(); }
+}
+
+async function currentProcesses(binding) { return profileProcessState(binding.profilePath, binding.browser); }
+
+async function verifyRunning(binding, journal, save) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const state = await currentProcesses(binding);
+    if (state.processes.length) { journal.runningPids = state.processes.map(value => value.pid); await save(); return; }
+    await delay(250);
+  }
+  throw fail('BROWSER_START_NOT_OBSERVED', 'A verified main browser process did not appear after startup.');
+}
+
+async function restoreProfiles(binding) {
+  const localState = await readJson(path.join(binding.userDataDir, 'Local State'), {});
+  return restoreProfileOrder(localState.profile?.last_active_profiles, binding.identity.directory, localState.profile?.last_used)
+    .filter(directory => existsSync(path.join(binding.userDataDir, directory, 'Preferences')));
+}
+
+async function startBrowser(binding, journal, save) {
+  journal.startAttempted = true; await save();
+  if (binding.lifecycle.mode === 'supervised') {
+    await supervisedCommand(binding.lifecycle.start, 'start', binding, journal, save);
+    journal.startAcknowledged = true; await save();
+    await verifyRunning(binding, journal, save);
+  } else {
+    journal.launched = await launchProfiles(binding.executable, binding.userDataDir, await restoreProfiles(binding), binding.launchArgs,
+      journal.operationDirectory, async (launched, plan) => { journal.launched = [...launched]; journal.launchPlan = plan; await save(); },
+      () => verifyRunning(binding, journal, save));
+  }
+}
+
+async function stopBrowser(binding, journal, save) {
+  const state = await currentProcesses(binding);
+  const permanent = state.blockers.filter(value => value.code !== 'LIVE_PROFILE');
+  if (permanent.length) throw fail(permanent[0].code, permanent.map(value => value.message).join(' '));
+  journal.browserWasRunning = state.processes.length > 0 || !state.closed;
+  journal.shutdownStarted = true; await save();
+  if (binding.lifecycle.mode === 'supervised') {
+    await supervisedCommand(binding.lifecycle.stop, 'stop', binding, journal, save);
+    journal.supervisorStopped = true; await save();
+  } else if (!state.closed) await gracefullyClose(state.processes, journal, save);
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const after = await currentProcesses(binding);
+    if (after.closed && !after.blockers.length) return;
+    await delay(200);
+  }
+  throw fail('PROFILE_STILL_RUNNING', 'The browser profile did not close after the configured normal shutdown.');
+}
+
+async function updateRegistry(locations, extensionId, prepared, request, entry) {
+  const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
+  registry.extensions[extensionId] = { extensionId, source: request.source ?? registry.extensions[extensionId]?.source,
+    path: prepared.directory, identity: prepared.identity, provenance: prepared.provenance, managed: prepared.managed,
+    version: entry.version, enabled: entry.enabled, installType: entry.installType, updatedAt: now() };
+  await writeJson(locations.registryPath, registry);
+}
+
+function publicPrepared(prepared) {
+  return { directory: prepared.directory, extensionId: prepared.extensionId, version: prepared.manifest.version,
+    name: prepared.manifest.name, managed: prepared.managed, identity: prepared.identity, provenance: prepared.provenance };
+}
+
+async function prepare(request, binding, destinationRoot, signal) {
+  const { prepareExtensionSource } = await import('../src/extension-sources.mjs');
+  return prepareExtensionSource({ source: request.source, expectedExtensionId: request.extensionId,
+    destinationRoot, browserVersion: binding.identity.browserVersion, signal });
+}
+
+async function performMutation(request, binding, locations, journal, save, signal) {
+  let previous, prepared, templatePath, pathPromotion, uninstallNative;
+  const installs = request.action === 'install' || request.action === 'update';
+  const entries = await readNativeExtensions(binding);
+  if (request.extensionId) previous = entries.find(value => value.extensionId === request.extensionId);
+  if (['update', 'reload'].includes(request.action)) assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
+  if (installs) {
+    const effective = { ...request };
+    const registry = await readJson(locations.registryPath, { extensions: {} });
+    const remembered = previous ? registry.extensions[previous.extensionId] : undefined;
+    const canPromotePath = request.action === 'update' && previous && remembered?.managed === true
+      && remembered.identity?.pathBound === true && remembered.path === previous.path;
+    if (effective.source === undefined && previous) {
+      effective.source = registry.extensions[previous.extensionId]?.source
+        ?? (previous.installType === 'development' ? previous.path : (previous.fromWebStore ? previous.extensionId : undefined));
+    }
+    assert(effective.source !== undefined, 'SOURCE_REQUIRED', 'Supply an unpacked directory, CRX/ZIP file, HTTPS package URL, or Chrome Web Store id/URL.');
+    journal.phase = 'preparing-source'; await save();
+    prepared = await prepare({ ...effective, ...(canPromotePath ? { extensionId: undefined } : {}) },
+      binding, path.join(locations.operation, 'packages'), signal);
+    if (canPromotePath && prepared.managed && prepared.identity?.pathBound && prepared.directory !== previous.path) {
+      const { extensionIdFromPath } = await import('../src/extension-sources.mjs');
+      const relative = path.relative(await fs.realpath(locations.stateDir), previous.path);
+      assert(relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+        && await fs.realpath(previous.path) === previous.path
+        && extensionIdFromPath(previous.path) === request.extensionId,
+      'EXTENSION_ID_MISMATCH', 'The installed managed path does not reproduce the expected extension id.');
+      pathPromotion = { source: prepared.directory, target: previous.path,
+        backup: path.join(locations.operation, 'previous-package'), status: 'prepared' };
+      journal.packagePromotion = pathPromotion;
+    } else {
+      previous = entries.find(value => value.extensionId === prepared.extensionId);
+      if (request.extensionId) assert(prepared.extensionId === request.extensionId, 'EXTENSION_ID_MISMATCH', 'The prepared package has a different extension id.');
+    }
+    journal.extensionId = pathPromotion ? request.extensionId : prepared.extensionId; journal.prepared = publicPrepared(prepared);
+    journal.previous = previous ?? null; journal.phase = 'creating-native-template'; await save();
+    templatePath = path.join(locations.operation, 'native-template.json');
+    const timeoutSignal = AbortSignal.timeout(120_000);
+    await createNativeProfileTemplate({ browserExecutable: binding.executable, browserFamily: binding.identity.browser,
+      extension: prepared.directory, output: templatePath, workDir: locations.operation,
+      enabled: previous?.enabled !== false, signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal });
+    const template = await readJson(templatePath);
+    assert(template.extension.id === prepared.extensionId, 'EXTENSION_ID_MISMATCH', 'The browser generated a different extension id before target shutdown.');
+    const inspection = await inspectProfile({ templatePath, profilePath: binding.profilePath });
+    const blockers = inspection.blockers.filter(value => value.code !== 'LIVE_PROFILE');
+    if (blockers.length) throw fail(blockers[0].code, blockers.map(value => value.message).join(' '));
+    journal.templatePath = templatePath;
+  } else {
+    journal.extensionId = request.extensionId; journal.previous = previous ?? null;
+    if (request.action === 'uninstall') {
+      ({ uninstallNativeProfileExtension: uninstallNative } = await import('./uninstall-native-profile-extension.mjs'));
+    }
+  }
+  signal?.throwIfAborted();
+  journal.phase = 'closing-browser'; await save();
+  await stopBrowser(binding, journal, save);
+  // The browser may flush a recent enable/disable change only at shutdown.
+  const closedEntry = (await readNativeExtensions(binding)).find(value => value.extensionId === journal.extensionId);
+  if (installs) {
+    if (request.action === 'update') assert(closedEntry, 'EXTENSION_NOT_INSTALLED', 'The extension was uninstalled while the browser was closing.');
+    const enabledChanged = (closedEntry?.enabled !== false) !== (previous?.enabled !== false);
+    previous = closedEntry;
+    journal.previous = previous ?? null;
+    if (pathPromotion) {
+      assert(closedEntry.path === pathPromotion.target, 'PROFILE_CHANGED', 'The installed package path changed during update preparation.');
+      journal.phase = 'promoting-package'; pathPromotion.status = 'moving-original'; await save();
+      await fs.rename(pathPromotion.target, pathPromotion.backup);
+      pathPromotion.status = 'original-backed-up'; await save();
+      await fs.rename(pathPromotion.source, pathPromotion.target);
+      pathPromotion.status = 'promoted'; await save();
+      prepared = { ...prepared, directory: pathPromotion.target, extensionId: request.extensionId,
+        identity: { ...prepared.identity, extensionId: request.extensionId } };
+    }
+    if (pathPromotion || enabledChanged) {
+      // A keyless ZIP derives its id from its final path. Generate genuine native
+      // authentication only after its closed-profile promotion, never by editing MACs.
+      templatePath = path.join(locations.operation, 'native-template-final.json');
+      journal.phase = 'creating-final-native-template'; await save();
+      await createNativeProfileTemplate({ browserExecutable: binding.executable, browserFamily: binding.identity.browser,
+        extension: prepared.directory, output: templatePath, workDir: locations.operation,
+        enabled: previous?.enabled !== false, signal: AbortSignal.timeout(120_000) });
+      const finalTemplate = await readJson(templatePath);
+      assert(finalTemplate.extension.id === journal.extensionId, 'EXTENSION_ID_MISMATCH', 'The final installed path did not retain the expected extension id.');
+      journal.templatePath = templatePath; journal.prepared = publicPrepared(prepared); await save();
+    }
+    journal.phase = 'installing'; journal.importReceiptPath = path.join(locations.operation, 'import-receipt.json'); await save();
+    journal.nativeImport = await installTemplate({ templatePath, profilePath: binding.profilePath, receiptPath: journal.importReceiptPath });
+    journal.registrationCommitted = true; await save();
+    const registered = (await readNativeExtensions(binding)).find(value => value.extensionId === prepared.extensionId);
+    assert(registered?.persistent && registered.path === prepared.directory && registered.enabled === (previous?.enabled !== false),
+      'NATIVE_REGISTRATION_NOT_OBSERVED', 'The installed native registration did not match the prepared package.');
+    await updateRegistry(locations, prepared.extensionId, prepared, { ...request, source: request.source ?? (await readJson(locations.registryPath, { extensions: {} })).extensions[prepared.extensionId]?.source ?? prepared.provenance.input }, registered);
+    journal.registrationVerified = true; await save();
+  } else if (request.action === 'uninstall') {
+    previous = closedEntry ?? previous;
+    journal.phase = 'uninstalling'; journal.importReceiptPath = path.join(locations.operation, 'uninstall-receipt.json'); await save();
+    journal.nativeUninstall = await uninstallNative({ profilePath: binding.profilePath, extensionId: request.extensionId,
+      receiptPath: journal.importReceiptPath, browser: binding.browser });
+    journal.registrationCommitted = true; await save();
+    assert(!(await readNativeExtensions(binding)).some(value => value.extensionId === request.extensionId),
+      'NATIVE_UNINSTALL_NOT_OBSERVED', 'The extension remains in native preferences after unregistration.');
+    const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
+    if (Object.hasOwn(registry.extensions, request.extensionId)) {
+      delete registry.extensions[request.extensionId]; await writeJson(locations.registryPath, registry);
+    }
+  } else assert(closedEntry, 'EXTENSION_NOT_INSTALLED', 'The extension disappeared while the browser was closing.');
+  journal.phase = 'starting-browser'; await save();
+  await startBrowser(binding, journal, save);
+  const entry = (await readNativeExtensions(binding)).find(value => value.extensionId === journal.extensionId);
+  if (request.action === 'uninstall') {
+    assert(!entry, 'NATIVE_UNINSTALL_NOT_OBSERVED', 'The extension returned to native preferences after browser startup.');
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: request.extensionId, version: previous?.version, enabled: false, installed: false, persistent: true,
+      previousInstallType: previous?.installType, uninstallScope: 'profile', status: journal.nativeUninstall.status,
+      quarantined: journal.nativeUninstall.quarantined, backupDir: journal.nativeUninstall.backupDir,
+      persistenceEvidence: { kind: 'native-absence-and-browser-start', browserPids: journal.runningPids, browserStarted: true,
+        liveExtensionCheck: 'MCP bridge must verify absence after reconnect when the bridge remains installed' },
+      journalPath: locations.journalPath, uninstallReceiptPath: journal.importReceiptPath,
+      ...(signal?.aborted ? { cancellationRequested: true } : {}) };
+  }
+  assert(entry, 'NATIVE_REGISTRATION_NOT_OBSERVED', 'The native extension registration disappeared after startup.');
+  if (installs) assert(entry.persistent && entry.enabled === (previous?.enabled !== false),
+    'NATIVE_REGISTRATION_NOT_OBSERVED', 'The native registration changed during startup.');
+  return { action: request.action, requestId: request.requestId, profile: binding.identity,
+    extensionId: entry.extensionId, version: entry.version, enabled: entry.enabled, path: entry.path,
+    installType: entry.installType, persistent: entry.persistent,
+    ...(previous ? { previousInstallType: previous.installType, installationModeChanged: previous.installType !== entry.installType } : {}),
+    ...(request.action === 'reload' ? { reloadScope: 'browser' } : { package: publicPrepared(prepared) }),
+    persistenceEvidence: { kind: 'native-registration-and-browser-start', creationFlags: entry.creationFlags,
+      preferenceStore: entry.preferenceStore, browserPids: journal.runningPids, browserStarted: true,
+      liveExtensionCheck: 'MCP bridge must verify the extension after reconnect' },
+    journalPath: locations.journalPath, ...(journal.importReceiptPath ? { importReceiptPath: journal.importReceiptPath } : {}),
+    ...(signal?.aborted ? { cancellationRequested: true } : {}) };
+}
+
+async function mutate(request, binding, signal) {
+  const locations = stateLocations(request, binding);
+  await privateDirectory(locations.operations);
+  const requestHash = hash(stable({ action: request.action, source: request.source, extensionId: request.extensionId,
+    binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle }));
+  let fresh = false;
+  try { await fs.mkdir(locations.operation, { mode: 0o700 }); fresh = true; }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  if (!fresh) {
+    const old = await readJson(locations.journalPath, null);
+    if (!old) throw fail('OPERATION_OUTCOME_UNKNOWN', 'An existing operation directory has no final receipt; it was not repeated.', { journalPath: locations.journalPath });
+    assert(old.requestHash === requestHash, 'IDEMPOTENCY_CONFLICT', 'This requestId is already bound to different arguments or a different profile configuration.');
+    const observed = await inspectJournal(old);
+    if (observed.status === 'completed') return { ...observed.result, idempotentReplay: true };
+    if (observed.status === 'failed') throw fail(observed.error.code, observed.error.message, { ...observed.error.details, requestId: request.requestId, idempotentReplay: true });
+    throw fail(observed.status === 'running' ? 'OPERATION_IN_PROGRESS' : 'OPERATION_OUTCOME_UNKNOWN',
+      observed.status === 'running' ? 'The original executor is still working on this request.' : 'The earlier executor has no final outcome; the operation was not repeated.',
+      { requestId: request.requestId, journalPath: locations.journalPath, phase: observed.phase });
+  }
+  const journal = { format: 'bezbrowser.extension-worker.v1', requestId: request.requestId, requestHash,
+    action: request.action, status: 'running', phase: 'preparing', startedAt: now(), owner: await processIdentity(),
+    profile: binding.identity, operationDirectory: locations.operation, journalPath: locations.journalPath, signalledPids: [] };
+  const save = () => writeJson(locations.journalPath, journal);
+  await save();
+  let locked = false;
+  try {
+    await takeLock(locations, journal); locked = true;
+    const result = await withEnvironment(binding.env, () => performMutation(request, binding, locations, journal, save, signal));
+    journal.status = 'completed'; journal.phase = 'completed'; journal.finishedAt = now(); journal.result = result; await save();
+    return result;
+  } catch (error) {
+    let uncertain = error.code === 'OPERATION_OUTCOME_UNKNOWN' || error.launchMayHaveStarted === true;
+    if (journal.packagePromotion && journal.packagePromotion.status !== 'prepared' && !journal.registrationCommitted) {
+      try {
+        const promotion = journal.packagePromotion;
+        const importReceipt = journal.importReceiptPath ? await readJson(journal.importReceiptPath, {}).catch(() => ({})) : {};
+        if (importReceipt.rollbackFailed) throw fail('PACKAGE_ROLLBACK_UNCERTAIN', 'Native registration rollback was incomplete; package directories were retained for recovery.');
+        const state = await currentProcesses(binding);
+        assert(state.closed && !state.blockers.length, 'PACKAGE_ROLLBACK_UNCERTAIN', 'The browser reopened before package recovery; package directories were retained.');
+        if (existsSync(promotion.backup)) {
+          if (existsSync(promotion.target)) {
+            const failedPackage = path.join(locations.operation, 'failed-package');
+            await fs.rename(promotion.target, failedPackage); promotion.failedPackage = failedPackage;
+          }
+          await fs.rename(promotion.backup, promotion.target);
+          promotion.status = 'restored'; await save();
+        }
+      } catch (recoveryError) {
+        uncertain = true; journal.packageRecovery = { error: errorResult(recoveryError) };
+      }
+    }
+    if (!uncertain && journal.shutdownStarted && !journal.startAttempted && (journal.browserWasRunning || journal.supervisorStopped)) {
+      const importReceipt = journal.importReceiptPath ? await readJson(journal.importReceiptPath, {}).catch(() => ({})) : {};
+      if (!importReceipt.rollbackFailed && canRecoverAfterLaunchFailure(error, journal.launched)) {
+        try {
+          const state = await currentProcesses(binding);
+          if (state.closed && !state.blockers.length) {
+            journal.phase = 'recovering-browser'; await save();
+            await withEnvironment(binding.env, () => startBrowser(binding, journal, save));
+            journal.recovery = { browserStarted: true };
+          } else journal.recovery = { skipped: 'Browser already running; no duplicate launch.' };
+        } catch (recoveryError) {
+          journal.recovery = { error: errorResult(recoveryError) };
+          if (recoveryError.code === 'OPERATION_OUTCOME_UNKNOWN' || recoveryError.launchMayHaveStarted === true) uncertain = true;
+        }
+      }
+    }
+    journal.status = uncertain ? 'unknown' : 'failed'; journal.finishedAt = now();
+    journal.error = errorResult(error); journal.error.details = { ...journal.error.details, journalPath: locations.journalPath,
+      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
+    await save();
+    throw fail(journal.error.code, journal.error.message, journal.error.details);
+  } finally { if (locked && ['completed', 'failed'].includes(journal.status)) await releaseLock(locations, journal); }
+}
+
+export async function runExtensionWorker(request, { signal } = {}) {
+  try {
+    assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
+    if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
+    if (['update', 'reload', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
+    if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
+      'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
+    const binding = await verifyProfileBinding(request.profile, { requireIdentity: request.action !== 'probe' });
+    if (process.platform === 'darwin' && mutationActions.has(request.action) && process.env.BEZBROWSER_WORKER_GUI_CHILD !== '1') {
+      const { runWorkerInMacGui, cleanupMacGuiRequest } = await import('./extension-worker-macos-gui.mjs');
+      const existing = await readJson(stateLocations(request, binding).journalPath, null);
+      if (!existing) return await runWorkerInMacGui(request, { bindingKey: binding.key,
+        workerPath: fileURLToPath(import.meta.url), signal });
+      // Durable native receipts are authoritative across SSH/GUI process loss.
+      // A duplicate never needs another browser launch or another GUI job.
+      let response;
+      try { response = { ok: true, result: await mutate(request, binding, signal) }; }
+      catch (error) { response = { ok: false, error: errorResult(error) }; }
+      if (!response.error?.details?.outcomeUnknown) {
+        await cleanupMacGuiRequest(request, { bindingKey: binding.key, response }).catch(() => {});
+      }
+      return response;
+    }
+    let result;
+    if (request.action === 'probe') {
+      const state = await currentProcesses(binding);
+      result = { profile: binding.identity, expectedHost: binding.identity.hostname, expectedUid: binding.identity.uid,
+        closed: state.closed, processes: state.processes, blockers: state.blockers,
+        extensions: await readNativeExtensions(binding), actions: [...actions], lifecycle: binding.lifecycle.mode };
+    } else if (request.action === 'status') {
+      result = await status(request, binding);
+      if (process.platform === 'darwin' && ['completed', 'failed'].includes(result.status)) {
+        const { cleanupMacGuiRequest } = await import('./extension-worker-macos-gui.mjs');
+        const response = result.status === 'completed' ? { ok: true, result: result.result } : { ok: false, error: result.error };
+        await cleanupMacGuiRequest(request, { bindingKey: binding.key, response }).catch(() => {});
+      }
+    }
+    else if (request.action === 'resolve') {
+      const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
+      const parsed = parseExtensionSource(request.source);
+      if (parsed.kind === 'query') result = await searchExtensionSources({ query: parsed.value, signal });
+      else {
+        const locations = stateLocations(request, binding);
+        const destination = path.join(locations.profileRoot, 'resolved', randomUUID());
+        await privateDirectory(destination);
+        result = publicPrepared(await prepare(request, binding, destination, signal));
+      }
+      result.profile = binding.identity;
+    } else result = await mutate(request, binding, signal);
+    return { ok: true, result };
+  } catch (error) { return { ok: false, error: errorResult(error) }; }
+}
+
+if (process.argv[1] && await fs.realpath(process.argv[1]).catch(() => '') === fileURLToPath(import.meta.url)) {
+  const abort = new AbortController();
+  const interrupt = () => abort.abort(fail('CANCELLED', 'Native operation cancellation was requested.'));
+  // A lost SSH/MCP caller must not turn a coherent native write into a half-write.
+  process.on('SIGHUP', () => {});
+  process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
+  let response;
+  try {
+    let input = '';
+    for await (const chunk of process.stdin) {
+      input += chunk;
+      assert(Buffer.byteLength(input) <= 1024 * 1024, 'REQUEST_TOO_LARGE', 'The worker request exceeds one MiB.');
+    }
+    response = await runExtensionWorker(JSON.parse(input), { signal: abort.signal });
+  } catch (error) { response = { ok: false, error: errorResult(error) }; }
+  process.stdout.write(JSON.stringify(response) + '\n');
+}
+

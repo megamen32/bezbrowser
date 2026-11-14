@@ -135,7 +135,7 @@ async function processFingerprint(pid) {
   return createHash('sha256').update(stdout).digest('hex');
 }
 
-async function gracefullyClose(processes, receipt, save) {
+export async function gracefullyClose(processes, receipt, save) {
   const pids = [...new Set(processes.map(value => value.pid))];
   if (!pids.length) throw fail('LIVE_PROFILE_WITHOUT_OWNER', 'Profile is busy but no verified main browser process was found.');
   const owners = await Promise.all(pids.map(async pid => ({ pid, fingerprint: await processFingerprint(pid) })));
@@ -236,7 +236,7 @@ export function canRecoverAfterLaunchFailure(error, launched = []) {
     ['submitting', 'acknowledged', 'uncertain'].includes(item.launchStatus));
 }
 
-async function launchProfiles(browser, root, profileNames, extraArgs, runDir, progress, verifyOwner) {
+export async function launchProfiles(browser, root, profileNames, extraArgs, runDir, progress, verifyOwner) {
   // Capture the browser's own restore selection immediately before its first
   // process starts. Selecting one profile here prevents native multi-profile
   // session restoration; reopening profiles afterward creates extra tabs.

@@ -1,6 +1,6 @@
 {
   "name": "bezbrowser-server-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Standalone browser MCP server with an outbound Chrome extension bridge, durable tasks, and tab leases",
@@ -10,7 +10,8 @@
   },
   "bin": {
     "bezbrowser-server-mcp": "src/cli.mjs",
-    "bezbrowser-install-extension": "scripts/install-extension.mjs"
+    "bezbrowser-install-extension": "scripts/install-extension.mjs",
+    "bezbrowser-extension-worker": "scripts/extension-worker.mjs"
   },
   "scripts": {
     "start": "node src/cli.mjs serve",
