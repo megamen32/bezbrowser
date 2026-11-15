@@ -89,6 +89,8 @@ The existing local defaults on 44, 88, Intel, M1 and Mini were updated through G
 
 This verifies 18 instruction-set copies, three on each instance, serving the same 54 logical access profiles. There are no additional users. The original 24 native instruction files remain the separate harness instruction layer.
 
+Server Administration AGENTS.md was also aligned with this delivered policy in commit a7729a81fa1463a17d39606b40a1000aa0b8e0cb. Its obsolete statement that MCP lacked install/update/reload was removed. The preceding repository instructions were preserved; no host-specific default binding was copied into the repository policy.
+
 ### Chrome supervisor binding
 
 The focused server100 recovery found that chrome-chatgpt is owned by the existing user unit chatgpt-chrome.service, with Restart=always. Chrome moves into an application cgroup, but the service continues to track its MainPID. Its native binding therefore now uses that supervisor's exact systemctl --user stop/start commands.
@@ -99,11 +101,17 @@ Only this lifecycle object changed in the runtime configuration and current depl
 
 Configured profiles and successful native probes do not imply that a browser is running. During this acceptance, the status calls observed eight connected browsers across the fleet at different times. Mini's Chrome profiles were closed, with no matching processes. The earlier twelve-connection deployment snapshot remains a historical observation.
 
-The running server100 chrome-chatgpt profile remains the sole open runtime issue. Extension reload, a reversible loopback trial and NetworkService recovery did not restore its connection. Native reload stopped before profile writes when Chrome failed to exit. After the stuck process was terminated, the existing supervisor restarted Chrome and restored the original page, browserId, device key and public WSS configuration. That failed operation was not replayed.
+The server100 chrome-chatgpt runtime issue was closed on 15 November. The earlier failed native reload stopped before profile writes, and its terminal receipt was not replayed. The original public WSS, browser identity and profile configuration were retained throughout recovery.
 
-A clean temporary profile using the same Chrome, UID, display and ordinary network service reached loopback HTTP in 9 ms and public HTTPS in 29 ms. The proposed NetworkServiceInProcess override was therefore not applied. The temporary profile and processes were removed.
+Unlocking the original keyring alone did not release the already pending Chrome initialization. A separate counterfactual receipt records that result. A duplicate keyring daemon created by an initial recovery CLI invocation was then removed, and the existing native D-Bus activation restored consistent control, SSH and PKCS11 socket ownership. Login remained unlocked with 24 items; the empty session collection and all four persistent backend files were preserved. No new persistent service or password backend was introduced.
 
-The production Cookies database is intact and has no observed lock, but CookieManager/network initialization remains pending before the database is opened. Local State records a previous successful OSCrypt portal initialization, while the login keyring is currently locked. The existing SSS handoff is pending; no password reached the unlock consumer. The next step is to unlock that existing keyring and verify a real WSS connection and extension-management response. Full runtime closure for this one browser is not claimed. Details and the exact resume sequence are in the task record; private evidence is .tmp/transport-recovery-100-20261115.json.
+One normal supervised Chrome stop/start completed in about 3 seconds, without forced termination. It preserved the exact physical profile, executable, UID, command-line flags and sole previous page URL. Session files and a consistent 69-row Cookies backup were saved privately beforehand.
+
+The same browserId automatically connected to its original public WSS at 06:47:48 MSK, before any options page was opened. No explicit reconnect was called. The actual GPTAdmin -> Node100 -> bezbrowser extension list returned 103 entries, including enabled bezbrowser 0.1.0. The URL-scoped CookieManager probe completed in 3 ms. It covered the bridge HTTPS origin, not the entire cookie store or an authenticated website session.
+
+Final verification completed at 06:52:35 MSK. The original device key, WSS settings, page URL and legacy extension states were preserved. Own targets and CDP connections were closed. Tasks, native commands, sent commands, leases and pending commands were idle; no native profile barrier remained. The evidence supports recovery after keyring runtime repair and Chrome restart, without isolating one component as the sole cause.
+
+Final private receipt: .tmp/transport-recovery-100-20261115-final-verification.json, SHA-256 4c01514d79caf2f98b60aa63308c04025749288327ab5afd651104fb81f8b0d6. The earlier failed and counterfactual receipts remain unchanged.
 
 ## Deployment recovery and receipts
 
@@ -121,6 +129,10 @@ Private evidence on server100 includes:
 - .tmp/extension-management-deploy/runs/20261114-134530-7107c6e6331f/fleet-verification.json
 - .tmp/extension-management-cloud-route-verification-20261114.json
 - .tmp/extension-management-cloud-route-verification-20261115.json
+- .tmp/keyring-unlock-100-20261115/control-repair-receipt.json
+- .tmp/transport-recovery-100-20261115-after-keyring.json
+- .tmp/transport-recovery-100-20261115-supervised-restart.json
+- .tmp/transport-recovery-100-20261115-final-verification.json
 
 Exact configuration and launcher backups remain on each host. Prior releases are retained, including Intel Default's installed extension directory. Airlock VPS was excluded.
 

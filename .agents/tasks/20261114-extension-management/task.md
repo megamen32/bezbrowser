@@ -15,6 +15,7 @@ One standalone bezbrowser MCP and one browser extension. The extension connects 
 - Reviewed source 7107c6e6331f813fc29206c19f08bdaaa0bb019f is installed on six maintained hosts. MCP is 0.2.0 with 23 tools; the existing extension remains 0.1.0.
 - All 21 configured profiles retain their installed extension paths, private bootstrap configuration and persistent registration.
 - The browser policy is delivered to 24 native instruction files and 18 GPTAdmin instruction-set copies across six instances. The existing 54 logical access profiles and their bindings are unchanged.
+- Server Administration AGENTS.md now matches that delivered browser policy; its stale statement that install/update/reload were unavailable was removed and published in a7729a81fa1463a17d39606b40a1000aa0b8e0cb.
 
 Airlock VPS was excluded.
 
@@ -61,11 +62,21 @@ The candidate native probe and a fresh ordinary GPTAdmin probe passed with lifec
 
 ## Final browser transport check
 
-The running server100 chrome-chatgpt profile is undergoing a focused recovery of its stalled browser network context. Extension reload, a reversible loopback trial and a NetworkService restart did not restore connectivity; the original public WSS configuration was restored exactly. Native reload stopped with BROWSER_EXIT_INCOMPLETE before profile writes. After the browser had closed its renderers and DevTools but remained stuck during shutdown, its exact process was terminated. The existing supervisor restarted it, restoring the sole page URL and the same browserId, device key and WSS settings.
+The original recovery attempts did not restore the running server100 chrome-chatgpt profile: extension reload, a reversible loopback trial and a NetworkService restart all failed. The public WSS configuration was restored exactly. The failed native reload stopped with BROWSER_EXIT_INCOMPLETE before profile writes and remains a terminal receipt. The already existing supervisor recovered that earlier stuck browser process; no installation request was replayed.
 
-The original failed operation remains a terminal receipt and was not repeated. The remaining failure is specific to this production profile: a temporary clean profile of the same Chrome, UID and display reached loopback HTTP in 9 ms and public HTTPS in 29 ms with the ordinary network service and the existing password backend. No NetworkServiceInProcess override was applied. All temporary browser processes and profile data were removed.
+The production Cookies database passed quick_check and contained 69 encrypted rows, with no observed database lock. A temporary clean profile using the same Chrome, UID, display and ordinary network service reached loopback HTTP in 9 ms and public HTTPS in 29 ms. The NetworkServiceInProcess override was not applied, and the temporary profile and processes were removed.
 
-The production Cookies database passes quick_check and has 69 encrypted rows, with no observed database lock. NetworkService has not opened this database while CookieManager and network requests wait. Local State records an earlier successful OSCrypt portal initialization. The existing login keyring is locked. The previously named SSS secret is currently pending, so no password was delivered and the unlock consumer never ran. Unlocking the existing keyring is the next bounded recovery step; a causal fix is not claimed before that step and its readback. Mini Chrome is closed, so its disconnected state is expected.
+After the owner completed the SSS handoff, a fixed consumer unlocked the existing login keyring through its identity-pinned D-Bus owner. The secret travelled only through the existing SSS stdin pipe. Readback confirmed Locked=false on the same original process. That action alone did not recover the already running Chrome: CookieManager still timed out and WSS remained offline. The separate counterfactual receipt is preserved.
+
+An initial CLI invocation had started a second GNOME keyring daemon and rebound the control, SSH and PKCS11 socket paths. That invocation is not a valid recovery recipe. At 03:41:11 UTC on 15 November, the bounded repair removed the duplicate, restored the native runtime through its existing D-Bus activation and unlocked the existing login collection. All three socket peers matched the single restored daemon, login retained 24 items, the session collection was empty and all four persistent backend files matched their private backup byte for byte. No persistent service or password backend was added or replaced.
+
+With the keyring unlocked, one normal stop/start of chatgpt-chrome.service completed in about 3 seconds without forced termination. The physical profile, UID, executable, original command-line flags and sole previous page URL were preserved. Session files and a consistent 69-row SQLite Cookies backup were saved privately before this restart.
+
+The original browserId connected automatically to its original public WSS at 03:47:48 UTC, before the verification opened an options page. No explicit reconnect was invoked. Ordinary GPTAdmin -> Node100 -> bezbrowser returned 103 extensions, including enabled bezbrowser 0.1.0. The URL-scoped CookieManager probe for the bridge HTTPS origin completed in 3 ms; its zero matching cookies is not a count of the whole cookie store. This check did not assert website authentication state.
+
+The final verification completed at 03:52:35 UTC. Browser identity, device key, WSS configuration, prior page URL and the original enabled states of Vibe and Playwright were preserved. Own options targets and CDP connections were closed. Nonterminal Tasks, outstanding native commands, sent commands, leases and pending commands were all zero, with no native profile barrier. Mini Chrome was closed during the earlier fleet observation, so that disconnected state was expected.
+
+The observed recovery followed keyring runtime repair plus a supervised Chrome restart. These results do not isolate a single underlying component as the sole cause.
 
 ## Evidence
 
@@ -75,18 +86,17 @@ See docs/FLEET-20261114-EXTENSIONS.md for the deployment and operational record.
 - bezbrowser/.tmp/extension-management-cloud-route-verification-20261114.json, original failed check
 - bezbrowser/.tmp/extension-management-cloud-route-verification-20261115.json, successful six-host check
 - bezbrowser/.tmp/transport-recovery-100-20261115.json
+- bezbrowser/.tmp/transport-recovery-100-20261115-after-keyring.json, failed causal check after unlock alone
+- bezbrowser/.tmp/keyring-unlock-100-20261115/control-repair-receipt.json
+- bezbrowser/.tmp/transport-recovery-100-20261115-supervised-restart.json
+- bezbrowser/.tmp/transport-recovery-100-20261115-final-verification.json, verified runtime closure
 - bezbrowser/.tmp/supervisor-repair-100-20261115/
 - gptadmin/.tmp/bezbrowser-admission-20261115/apply-attempt2.json
 - gptadmin/.tmp/bezbrowser-admission-20261115/restore-parent-postapproval-final.json
 - ServersAdministartion/.tmp/bezbrowser-node-instructions-20261115/final-verification.json
 
-## Remaining closure and resume
+## Completion
 
-Implementation, publication, rollout, ordinary six-node routing, instruction delivery and the supervisor binding repair are verified. Full runtime closure remains open only for chrome-chatgpt on server100.
+The accepted work is complete: implementation, publication, six-host rollout, ordinary GPTAdmin routing, instruction delivery, supervisor binding and the remaining Chrome100 runtime recovery are verified. Completed fleet acceptance and source tests were reused; the final live check covered only the repaired browser.
 
-1. Use the existing SSS handoff for the previously provided secret name. The last metadata response was pending. Do not infer that a password reached the consumer.
-2. Once ready, run the canonical sss-run CLI as roomhacker, passing the secret only to stdin of the existing gnome-keyring-daemon --unlock --control-directory=/run/user/1000/keyring. Preserve the existing user bus, control socket, password backend and keyring.
-3. Verify Locked=false and the existing Secret Service process, then make one causal CookieManager/network check. Confirm browserId 726c3938-5af6-4b18-9b46-c610b6b72545 connects through its original public WSS and returns a real browser_extensions list through GPTAdmin.
-4. Record that result and update this narrow runtime status. The completed fleet acceptance, source tests and instruction rollout do not need to be repeated.
-
-If unlock succeeds but the profile still fails, preserve that outcome and diagnose the existing OSCrypt portal request. An unavailable credential is not evidence that the encryption backend or cookie data should be replaced.
+The final runtime receipt SHA-256 is 4c01514d79caf2f98b60aa63308c04025749288327ab5afd651104fb81f8b0d6. Original failed, counterfactual and successful fleet receipts remain unchanged. Private recovery evidence stays outside the published source; no credential or cookie value is recorded here.
