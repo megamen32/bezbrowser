@@ -10,7 +10,7 @@ Source SHA-256: `71294c979d75bf515c85aeec50d92ed9b661d7551103e9bd4a3cf5b152114c3
 
 ## Deployed scope
 
-| Host | MCP version | Configured profiles | Connected during acceptance |
+| Host | MCP version | Configured profiles | Connected during deployment on 2026-11-14 |
 | --- | --- | --- | --- |
 | server100 | 0.2.0 | 2 | 2 |
 | server44 | 0.2.0 | 1 | 1 |
@@ -54,15 +54,56 @@ Fresh public initialize and gptadmin://startup-instructions returned identical e
 
 Named QA sets were verified through API content and their existing bindings; expired QA credentials were not reactivated. Already open clients may retain an old instruction snapshot until normal reload or a fresh initialize.
 
-## Generic GPTAdmin route
+## Generic GPTAdmin route: restored on 2026-11-15
 
-The real cloud -> GPTAdmin Node -> bezbrowser check passed on server100: profile list and both executor probes. The other five Node routes returned HTTP 503, enrolled writer bearer admission unavailable, before bezbrowser dispatch. Their 19 cloud-route probes remain blocked. All 21 local MCP probes and instruction delivery above are complete.
+The initial check on 2026-11-14 passed server100 but five remote Node routes returned HTTP 503 before child dispatch. The original failed receipt is preserved. The underlying GPTAdmin issues were repaired on 2026-11-15, then the normal cloud -> Node -> bezbrowser route was exercised again.
 
-The independent diagnosis found a writer configuration limit: the sanitized authorization bundle is 291,748 bytes, while server100 uses the default 262,144-byte budget. All five readers already use 1,048,576 bytes. Writer identity, generation and saved digest match the readers. The prepared repair adds GPTADMIN_AUTH_SNAPSHOT_MAX_BYTES=1048576 to the primary writer environment and restarts the same build 1144, revision 5f4a6368c2d948b26ecbfb80dd2cc59facac8ad4, after native drain. It includes exact configuration/revision comparisons, durable receipts and rollback.
+| Actual consumer check | Result |
+| --- | --- |
+| browser_profiles list | 6 of 6 hosts passed |
+| browser_profiles probe | 21 of 21 configured profiles passed |
+| browser_status | 6 of 6 hosts passed |
+| browser_extensions list through a live extension on server44 | Passed |
 
-The repair has not run. GPTAdmin AGENTS.md and docs/GPTADMIN_SELF_MAINTENANCE.md require a project release lease for maintenance of the executing Node. The current GPTAdmin child allowlist explicitly rejects HerderFleet/project_release_lease. The historical LHC 1.11.0 git-ref fallback applies to a silent Herder outage, not this explicit denial, and is not used. No ACL, credential, authorization store or writer runtime was changed.
+All profile IDs, physical host identities, UIDs, user-data directories, executables and extension paths match the installed inventory. The configured managed88 executable resolves to the same previously recorded real executable. All 21 probes found bezbrowser enabled with its persistent registration. Large responses were read through their existing task receipts.
 
-Completion requires an authorized maintenance route, then the five remaining ordinary cloud profile lists and 19 executor probes. A local MCP success is not reported as cloud-route success. The blocked task and original failed receipt remain available for resumption.
+### Writer snapshot budget
+
+The writer used a 262,144-byte authorization snapshot budget for a bundle already measured at 291,748 bytes. All readers allowed 1,048,576 bytes. By the time work resumed, GPTAdmin had been updated to build 1147, revision cd746317757a7bd0351615174388e056c5d189ba, so a new maintenance plan pinned that exact current binary.
+
+The owner approved the previously requested one-off maintenance workflow exception. The operation recorded this authorization explicitly and did not invent a project release lease or change the Herder allowlist. The first attempt stopped before changing configuration because another accepted command was still running. That command reached its terminal state naturally. A second separate systemd unit reached native idle with all counters zero, appended only GPTADMIN_AUTH_SNAPSHOT_MAX_BYTES=1048576, restarted the same binary, checked health and released drain.
+
+The successful receipt completed at 04:33:42 MSK on 15 November. Independent verification confirmed the single-line change, original configuration bytes and mode, unchanged binary, requested runtime budget and absence of leftover maintenance units or timers.
+
+### Intel and Mini registration
+
+Intel and Mini still lacked their canonical approved parent records in the writer registry. Their existing enrolled identities were ready, but catalog heartbeats failed before they could receive the new authorization snapshot. Legacy aliases referred to different native identities and were preserved.
+
+The missing parents were restored through the ordinary heartbeat and pending-device approval APIs using the exact existing native IDs, public keys and fingerprints. Both readers then accepted the writer's generation 2079 and matching digest. Existing membership IDs, endpoints and credential bindings were preserved; no new credentials or profile ACL changes were made. Public discovery and the real browser MCP calls above confirmed recovery.
+
+### Instructions on every Node
+
+A fresh central initialize and startup-instructions resource retained the published policy. Inspection then found that Node control snapshots replicate named instruction sets, while default remains local on each reader. Updating only the central default had therefore left the five local defaults without the browser policy.
+
+The existing local defaults on 44, 88, Intel, M1 and Mini were updated through GET/PUT with exact If-Match. Their full original prefixes were preserved. Named sets were allowed to replicate normally, with no local writes. Exact readback, unchanged profile/ACL bindings, a fresh initialize and a matching startup resource passed on all six instances.
+
+This verifies 18 instruction-set copies, three on each instance, serving the same 54 logical access profiles. There are no additional users. The original 24 native instruction files remain the separate harness instruction layer.
+
+### Chrome supervisor binding
+
+The focused server100 recovery found that chrome-chatgpt is owned by the existing user unit chatgpt-chrome.service, with Restart=always. Chrome moves into an application cgroup, but the service continues to track its MainPID. Its native binding therefore now uses that supervisor's exact systemctl --user stop/start commands.
+
+Only this lifecycle object changed in the runtime configuration and current deployment plan. The immutable original inventory and successful rollout payload were preserved. A candidate native probe and a fresh ordinary GPTAdmin probe both reported lifecycle=supervised. The MCP alone was restarted after the task, native command, lease and pending-command checks were idle; both browser processes and all credentials remained unchanged. Private evidence is in .tmp/supervisor-repair-100-20261115/.
+
+### Browser connection observations
+
+Configured profiles and successful native probes do not imply that a browser is running. During this acceptance, the status calls observed eight connected browsers across the fleet at different times. Mini's Chrome profiles were closed, with no matching processes. The earlier twelve-connection deployment snapshot remains a historical observation.
+
+The running server100 chrome-chatgpt profile remains the sole open runtime issue. Extension reload, a reversible loopback trial and NetworkService recovery did not restore its connection. Native reload stopped before profile writes when Chrome failed to exit. After the stuck process was terminated, the existing supervisor restarted Chrome and restored the original page, browserId, device key and public WSS configuration. That failed operation was not replayed.
+
+A clean temporary profile using the same Chrome, UID, display and ordinary network service reached loopback HTTP in 9 ms and public HTTPS in 29 ms. The proposed NetworkServiceInProcess override was therefore not applied. The temporary profile and processes were removed.
+
+The production Cookies database is intact and has no observed lock, but CookieManager/network initialization remains pending before the database is opened. Local State records a previous successful OSCrypt portal initialization, while the login keyring is currently locked. The existing SSS handoff is pending; no password reached the unlock consumer. The next step is to unlock that existing keyring and verify a real WSS connection and extension-management response. Full runtime closure for this one browser is not claimed. Details and the exact resume sequence are in the task record; private evidence is .tmp/transport-recovery-100-20261115.json.
 
 ## Deployment recovery and receipts
 
@@ -79,5 +120,8 @@ Private evidence on server100 includes:
 - .tmp/remote-wss-a3ebafcdff/
 - .tmp/extension-management-deploy/runs/20261114-134530-7107c6e6331f/fleet-verification.json
 - .tmp/extension-management-cloud-route-verification-20261114.json
+- .tmp/extension-management-cloud-route-verification-20261115.json
 
 Exact configuration and launcher backups remain on each host. Prior releases are retained, including Intel Default's installed extension directory. Airlock VPS was excluded.
+
+Additional private evidence on server100 is held under gptadmin/.tmp/bezbrowser-admission-20261115/ and ServersAdministartion/.tmp/bezbrowser-node-instructions-20261115/. The successful maintenance, pending-parent restoration, independent post-approval proof and six-instance instruction verification are separate receipts.
