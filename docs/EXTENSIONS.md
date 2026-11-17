@@ -106,6 +106,8 @@ The native package workflow installs unpacked code using Chrome-generated regist
 
 Updating a pre-existing Store-managed extension through this route may change its install type. The native receipt reports previousInstallType, installType and installationModeChanged. Enable/disable state is preserved during update and reload.
 
+The bundled extension is version 0.2.0. Its service worker compares the protected `bootstrapRevision` with the revision stored in Chrome local storage on startup. A changed revision moves the connection to the endpoint packaged with the new release while retaining the profile's stable browser ID. This makes endpoint changes part of the normal native update path instead of a manual edit of every profile.
+
 Chrome version, signed extension identity, host/user ownership and real browser startup results are checked rather than inferred from a Preferences file edit alone. Extension-specific compatibility and Chrome's own API decisions remain visible in errors and receipts.
 
 

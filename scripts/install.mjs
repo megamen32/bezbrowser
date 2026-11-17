@@ -109,7 +109,7 @@ async function install(args) {
   const serverUrl = bridgeUrl(args['server-url'] || savedUrl || `ws://${urlHost}:${config.port}/bridge`);
   const browserLabel = args['browser-label'] || os.hostname();
   if (browserLabel.length > 200 || /[\0\r\n]/u.test(browserLabel)) throw new Error('browser-label must be a single line of at most 200 characters.');
-  const bootstrap = { serverUrl, deviceKey: config.deviceKey, browserLabel };
+  const bootstrap = { serverUrl, deviceKey: config.deviceKey, browserLabel, bootstrapRevision: sourceSha256 };
   const variant = digest(JSON.stringify({ bootstrap, nodePath, configPath })).slice(0, 8);
   const releaseId = `${pkg.version}-${sourceSha256.slice(0, 12)}-${variant}`;
   if (!/^[0-9a-z._+-]+$/iu.test(releaseId)) throw new Error('Package version is unsuitable for a release directory.');

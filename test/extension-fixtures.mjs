@@ -17,7 +17,7 @@ export function mockChrome({ stored = {}, sendCommand, detach } = {}) {
   const extensions = new Map([['example-extension', { id: 'example-extension', enabled: true, name: 'Example' }]]);
   const record = (api, args) => { calls.push({ api, args }); };
   const chrome = {
-    runtime: { id: 'bezbrowser-test', getManifest: () => ({ version: '0.1.0' }),
+    runtime: { id: 'bezbrowser-test', getManifest: () => ({ version: '0.2.0' }),
       getURL: path => `chrome-extension://bezbrowser-test/${path}` },
     storage: { local: {
       async get(keys) {
