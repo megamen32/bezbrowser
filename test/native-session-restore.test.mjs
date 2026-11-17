@@ -33,7 +33,7 @@ test('an inactive selected profile gets exactly one additional explicit startup 
   assert.equal(plan.launches[1].kind, 'additional-profile');
   assert.equal(plan.launches[1].profile, 'Profile 7');
   assert.equal(plan.launches.flatMap(item => item.args).filter(arg => arg.startsWith('--profile-directory')).length, 1);
-  assert.deepEqual(plan.launches[1].args, ['--user-data-dir=' + userDataDir, '--profile-directory=Profile 7', '--restore-last-session']);
+  assert.deepEqual(plan.launches[1].args, ['--user-data-dir=' + userDataDir, '--profile-directory=Profile 7', '--new-window', '--restore-last-session']);
 });
 
 test('one native profile or last-used fallback starts explicitly and leaves no self-closing marker', () => {

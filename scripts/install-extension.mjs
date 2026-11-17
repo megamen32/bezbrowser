@@ -118,7 +118,10 @@ export function buildSessionLaunchPlan({ userDataDir, profileNames, extraArgs = 
           ? ['--user-data-dir=' + root, '--restore-last-session', ...extraArgs, restoreMarker.url]
           : ['--user-data-dir=' + root, '--profile-directory=' + expectedNativeProfiles[0], '--restore-last-session', ...extraArgs] },
       ...additionalProfiles.map(name => ({ kind: 'additional-profile', profile: name,
-        args: ['--user-data-dir=' + root, '--profile-directory=' + name, '--restore-last-session', ...extraArgs] })),
+        // Chrome may reuse the first process for a shared user-data directory.
+        // Explicitly request a new window so the selected profile becomes
+        // active and its extension service worker can connect independently.
+        args: ['--user-data-dir=' + root, '--profile-directory=' + name, '--new-window', '--restore-last-session', ...extraArgs] })),
     ],
   };
 }
