@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "bezbrowser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connect this Chrome profile to your own bezbrowser MCP server.",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyr2JIZXTsCWbeS5lOM+mkDXo4PANgbcyLYcy8DEDiiCrE84Ln5mgH8eSYy/cZDiRsz376vYQPWiLgcQOX0PQciTFe3GAplfRTktTP3fZhtLuKIc8UszWSjGreMDTtZhbHthvMq1A8/e8wk0VDEbpfEfeQTDSbCeBgHUAn327t0ZhAv2jAXuVx6Stmu0+4iD65VOISExD41D+CBjZ1aRzmGxRUCXQnXus2eT+q3t8i5jcua+7fclUqf2r+IzxtfOBR95n1WB8Z8vk3RrrFb5EeC77XKFjMclZmgCLhgPtdi1VwtNhOocUZg75/SxkG4tWmGw7Z79YlOpzhrAw1W5nQIDAQAB",

@@ -52,7 +52,7 @@ export function loadConfig(filename) {
 function acquireStateLock(stateDir) {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const filename = join(stateDir, 'daemon.lock');
-  const identity = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
+  const identity = JSON.stringify({ pid: process.pid, nonce: randomUUID(), owner: process.argv.slice(1).join(' ') });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(filename, 'wx', 0o600);
@@ -66,6 +66,15 @@ function acquireStateLock(stateDir) {
       let alive = true;
       try { process.kill(previous.pid, 0); }
       catch (check) { if (check.code === 'ESRCH') alive = false; }
+      if (alive && process.platform === 'linux') {
+        try {
+          const command = readFileSync(`/proc/${previous.pid}/cmdline`, 'utf8').replaceAll('\0', ' ');
+          const knownOwner = typeof previous.owner === 'string' && previous.owner.trim();
+          const matchesOwner = knownOwner && command.includes(knownOwner);
+          const looksLikeBezbrowser = command.includes('bezbrowser') || command.includes('src/cli.mjs');
+          if (!matchesOwner && !looksLikeBezbrowser) alive = false;
+        } catch { /* Keep the conservative live-process result when /proc is unavailable. */ }
+      }
       if (alive) throw new Error(`State directory is already owned by process ${previous.pid}`);
       unlinkSync(filename);
     }

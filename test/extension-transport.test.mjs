@@ -117,13 +117,30 @@ test('optional bootstrap initializes config once and public status never returns
   const timers = fakeTimers();
   const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...timers,
     fetch: async () => { loads++; return { ok: true, json: async () =>
-      ({ serverUrl: 'wss://boot.test', deviceKey: DEVICE_KEY, browserLabel: 'Boot profile' }) }; } });
+      ({ serverUrl: 'wss://boot.test', deviceKey: DEVICE_KEY, browserLabel: 'Boot profile', bootstrapRevision: 'rev-1' }) }; } });
   t.after(() => transport.dispose());
   await transport.start(); await transport.reconfigure();
   assert.equal(loads, 1);
   assert.equal(mock.storage.serverUrl, 'wss://boot.test/bridge');
+  assert.equal(mock.storage.bootstrapRevision, 'rev-1');
   assert.equal(transport.getStatus().browserLabel, 'Boot profile');
   assert.equal(JSON.stringify(transport.getStatus()).includes(DEVICE_KEY), false);
+});
+
+test('a new packaged bootstrap revision moves the endpoint without changing browser identity', async t => {
+  FakeSocket.instances = [];
+  const mock = mockChrome({ stored: { serverUrl: 'wss://old.test/bridge', deviceKey: DEVICE_KEY,
+    browserLabel: 'old', browserId: 'stable-browser', bootstrapInitialized: true, bootstrapRevision: 'rev-1' } });
+  const timers = fakeTimers();
+  const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...timers,
+    fetch: async () => ({ ok: true, json: async () => ({ serverUrl: 'wss://new.test', deviceKey: DEVICE_KEY,
+      browserLabel: 'new', bootstrapRevision: 'rev-2' }) }) });
+  t.after(() => transport.dispose());
+  await transport.start();
+  assert.equal(FakeSocket.instances.at(-1).url, 'wss://new.test/bridge');
+  assert.equal(mock.storage.browserId, 'stable-browser');
+  assert.equal(mock.storage.bootstrapRevision, 'rev-2');
+  assert.equal(transport.getStatus().browserLabel, 'new');
 });
 
 test('invalid replacement configuration does not reconnect using stale credentials', async t => {

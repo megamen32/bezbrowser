@@ -69,7 +69,9 @@ PREFIX/logs/                         журналы user service
 PREFIX/current                       указатель, создаётся при activation
 ```
 
-`server.json` содержит случайные `deviceKey` и `bearerToken`, bind host/port и абсолютный `stateDir`. При повторной установке существующие ключи сохраняются. Generated `extension/bootstrap.json` содержит `serverUrl`, `deviceKey`, `browserLabel`. Он остаётся только в защищённом локальном release и не должен попадать в Git или общий архив.
+`server.json` содержит случайные `deviceKey` и `bearerToken`, bind host/port и абсолютный `stateDir`. При повторной установке существующие ключи сохраняются. Generated `extension/bootstrap.json` содержит `serverUrl`, `deviceKey`, `browserLabel` и `bootstrapRevision`, равный digest исходного release. Он остаётся только в защищённом локальном release и не должен попадать в Git или общий архив.
+
+Расширение версии 0.2.0 перечитывает этот bootstrap при запуске service worker. Если revision изменилась, оно применяет новый endpoint и ключ, сохраняя прежний `browserId`. Поэтому после подготовки нового release нужно повторить штатную native update для выбранного профиля. Ручные настройки из options page сохраняются до следующего packaged revision.
 
 `browserId` создаёт само расширение в `chrome.storage.local`. Reload расширения сохраняет его; удаление расширения или очистка его storage создаёт новый identity. Сам public key в manifest постоянный и обеспечивает стабильный extension ID.
 

@@ -77,29 +77,34 @@ export function createTransport({
     closeContext(context, 'PROTOCOL_ERROR', message);
   }
 
-  async function loadConfiguration() {
+  async function loadConfiguration({ refreshBootstrap = false } = {}) {
     const stored = await chrome.storage.local.get([
-      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized',
+      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision',
     ]);
     const writes = {};
     if (!stored.browserId || typeof stored.browserId !== 'string') {
       writes.browserId = crypto.randomUUID();
     }
     browserId = writes.browserId ?? stored.browserId;
-    if (!stored.bootstrapInitialized) {
-      writes.bootstrapInitialized = true;
-      if (fetch) {
-        try {
-          const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
-          if (response.ok) {
-            const bootstrap = normalizeConfig(await response.json());
+    if (refreshBootstrap && fetch) {
+      try {
+        const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
+        if (response.ok) {
+          const document = await response.json();
+          const bootstrap = normalizeConfig(document);
+          const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
+            ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
+          const changed = !stored.bootstrapInitialized || stored.bootstrapRevision !== revision;
+          if (changed) {
             for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
-              if (!stored[key] && bootstrap[key]) writes[key] = bootstrap[key];
+              if (bootstrap[key]) writes[key] = bootstrap[key];
             }
+            writes.bootstrapRevision = revision;
           }
-        } catch {
-          // bootstrap.json is optional. Credentials and file contents are never logged.
+          writes.bootstrapInitialized = true;
         }
+      } catch {
+        // bootstrap.json is optional. Credentials and file contents are never logged.
       }
     }
     if (Object.keys(writes).length) await chrome.storage.local.set(writes);
@@ -223,9 +228,9 @@ export function createTransport({
     };
   }
 
-  async function applyConfiguration() {
+  async function applyConfiguration(options = {}) {
     let next;
-    try { next = await loadConfiguration(); }
+    try { next = await loadConfiguration(options); }
     catch (error) {
       if (current) closeContext(current);
       config = { serverUrl: '', deviceKey: '', browserLabel: '' };
@@ -249,15 +254,15 @@ export function createTransport({
     return getStatus();
   }
 
-  function reconfigure() {
-    configurationWork = configurationWork.catch(() => {}).then(applyConfiguration);
+  function reconfigure(options = {}) {
+    configurationWork = configurationWork.catch(() => {}).then(() => applyConfiguration(options));
     return configurationWork;
   }
   async function start() {
     desired = true;
     try { await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }); } catch { /* older Chrome */ }
     await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
-    return reconfigure();
+    return reconfigure({ refreshBootstrap: true });
   }
   function reconnect() {
     clearReconnect();
