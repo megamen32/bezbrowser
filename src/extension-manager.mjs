@@ -335,8 +335,40 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return { nativeReceipt: true, live: 'pending', browserId: profile.browserId,
       reason: lastError?.code || 'BROWSER_NOT_CONNECTED' };
   }
+  async function fleetUpdate(args, context) {
+    const principal = context.principal || 'owner';
+    const requestId = args.requestId ?? context.requestId ?? randomUUID();
+    if (typeof requestId !== 'string' || !requestId || requestId.length > 200)
+      fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 200 characters.');
+    if (!args.extensionId) fail('EXTENSION_REQUIRED', 'fleet_update requires an extensionId.');
+    if (args.profileIds !== undefined && !Array.isArray(args.profileIds))
+      fail('NATIVE_PROFILE_REQUIRED', 'profileIds must be an array of configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
+    const selected = args.profileIds === undefined ? configured : configured.filter(profile => args.profileIds.includes(profile.id));
+    if (args.profileIds !== undefined && selected.length !== args.profileIds.length)
+      fail('NATIVE_PROFILE_REQUIRED', 'profileIds must contain only configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
+    const profiles = [];
+    for (const profile of selected) {
+      const childRequestId = `${requestId}:${profile.id}`;
+      try {
+        const result = await call('update', { ...args, profileId: profile.id, requestId: childRequestId }, { ...context, principal });
+        profiles.push({ profileId: profile.id, status: 'completed', result });
+      } catch (error) {
+        profiles.push({ profileId: profile.id, status: 'failed', error: {
+          code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message,
+          ...(error.details ? { details: error.details } : {}),
+        } });
+      }
+    }
+    return {
+      action: 'fleet_update', requestId, profiles,
+      complete: profiles.every(profile => profile.status === 'completed'),
+      connected: profiles.filter(profile => profile.result?.verification?.live === 'verified').map(profile => profile.profileId),
+      pending: profiles.filter(profile => profile.result?.verification?.live === 'pending').map(profile => profile.profileId),
+    };
+  }
   async function call(action, args, context = {}) {
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
+    if (action === 'fleet_update') return fleetUpdate(args, context);
     const profile = select(args);
     const principal = context.principal || 'owner';
     const requestId = args.requestId ?? context.requestId ?? randomUUID();

@@ -72,6 +72,23 @@ test('native install is idempotent per principal, including concurrent requests 
   await assert.rejects(manager.call('status', {}, { principal: 'alice' }), { code: 'REQUEST_ID_REQUIRED' });
 });
 
+test('fleet_update fans out one durable update per configured profile and is idempotent', async t => {
+  const calls = [];
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1' })];
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    calls.push(request.requestId);
+    return nativeResult;
+  }, profiles, new Bridge(['b1', 'b2']));
+  const args = { action: 'fleet_update', extensionId, source: '/package', requestId: 'fleet' };
+  const first = await manager.call('fleet_update', args, { principal: 'alice' });
+  assert.equal(first.complete, true);
+  assert.deepEqual(first.connected.sort(), ['fixture', 'sibling']);
+  assert.equal(calls.length, 2);
+  const second = await manager.call('fleet_update', args, { principal: 'alice' });
+  assert.deepEqual(second, first);
+  assert.equal(calls.length, 2);
+});
+
 test('a lost native response is reconciled from the durable worker receipt without mutation replay', async t => {
   const stateDir = dir(t); let store = new LeaseStore(stateDir); let mutations = 0, reads = 0;
   const worker = async (_profile, request) => {
