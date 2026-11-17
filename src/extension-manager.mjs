@@ -346,24 +346,60 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const selected = args.profileIds === undefined ? configured : configured.filter(profile => args.profileIds.includes(profile.id));
     if (args.profileIds !== undefined && selected.length !== args.profileIds.length)
       fail('NATIVE_PROFILE_REQUIRED', 'profileIds must contain only configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
+    if (!selected.length) fail('NATIVE_PROFILE_REQUIRED', 'fleet_update requires at least one configured native profile.', { profileIds: configured.map(profile => profile.id) });
+    const retryable = error => error?.details?.dispatched === false && !outcomeUnknown(error);
+    const childRequestId = (profile, attempt) => {
+      const suffix = attempt ? `${profile.id}:retry-${attempt}` : profile.id;
+      const value = `${requestId}:${suffix}`;
+      if (value.length > 256) fail('INVALID_REQUEST_ID', 'The fleet requestId and profile ID produce a child requestId longer than 256 characters.');
+      return value;
+    };
     const profiles = [];
     for (const profile of selected) {
-      const childRequestId = `${requestId}:${profile.id}`;
-      try {
-        const result = await call('update', { ...args, profileId: profile.id, requestId: childRequestId }, { ...context, principal });
-        profiles.push({ profileId: profile.id, status: 'completed', result });
-      } catch (error) {
-        profiles.push({ profileId: profile.id, status: 'failed', error: {
-          code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message,
-          ...(error.details ? { details: error.details } : {}),
-        } });
+      let attempt = 0;
+      let lastError;
+      while (attempt < 8) {
+        const request = childRequestId(profile, attempt);
+        const prior = store.commandFind(request, principal);
+        if (prior?.status === 'completed') {
+          profiles.push({ profileId: profile.id, status: 'completed', attempts: attempt + 1, result: prior.result });
+          lastError = undefined;
+          break;
+        }
+        if (prior?.status === 'unknown' || prior?.status === 'sent') {
+          profiles.push({ profileId: profile.id, status: 'unknown', attempts: attempt + 1, requestId: request,
+            error: prior.error ?? { code: 'OUTCOME_UNKNOWN', message: 'The native operation has no terminal receipt.', details: { outcomeUnknown: true } } });
+          lastError = undefined;
+          break;
+        }
+        try {
+          const result = await call('update', { ...args, profileId: profile.id, requestId: request }, { ...context, principal });
+          profiles.push({ profileId: profile.id, status: 'completed', attempts: attempt + 1, result });
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (!retryable(error)) break;
+          attempt++;
+          continue;
+        }
+      }
+      if (lastError) {
+        profiles.push({ profileId: profile.id, status: outcomeUnknown(lastError) ? 'unknown' : 'failed', attempts: Math.min(attempt + 1, 8),
+          requestId: childRequestId(profile, Math.min(attempt, 7)), error: {
+            code: lastError.code || 'NATIVE_EXECUTOR_ERROR', message: lastError.message,
+            ...(lastError.details ? { details: lastError.details } : {}),
+          }, retryable: retryable(lastError) });
       }
     }
     return {
       action: 'fleet_update', requestId, profiles,
-      complete: profiles.every(profile => profile.status === 'completed'),
+      complete: profiles.length === selected.length && profiles.every(profile => profile.status === 'completed'),
       connected: profiles.filter(profile => profile.result?.verification?.live === 'verified').map(profile => profile.profileId),
       pending: profiles.filter(profile => profile.result?.verification?.live === 'pending').map(profile => profile.profileId),
+      failed: profiles.filter(profile => profile.status === 'failed').map(profile => profile.profileId),
+      unknown: profiles.filter(profile => profile.status === 'unknown').map(profile => profile.profileId),
+      retryable: profiles.filter(profile => profile.retryable).map(profile => profile.profileId),
     };
   }
   async function call(action, args, context = {}) {

@@ -15,7 +15,7 @@ The extension does not require a local bezbrowser server or a second extension. 
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
 | browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
 | browser_extensions install/update | Optional native executor | Prepare a package and import a browser-generated native registration |
-| browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs |
+| browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
 | browser_extensions reload | Optional native executor | Restart the browser while preserving extension registrations |
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
 | browser_command_status | MCP ledger | Inspect a receipt by commandId |
@@ -33,6 +33,11 @@ For a controlled rollout across the configured fleet, pass `action:"fleet_update
 the extension ID and the unpacked source directory. The server fans this request out
 sequentially and returns one receipt per profile. Reusing the same fleet request ID
 reconciles the existing child receipts instead of starting another native mutation.
+Known failures that report `dispatched:false` are retried under a deterministic child
+request ID. A timeout or any other unknown outcome is returned as `unknown` and is
+never replayed automatically. The response separates `connected`, `pending`,
+`failed`, `unknown` and `retryable` profile IDs so a caller can inspect the exact
+remaining work without repeating successful profiles.
 Use `profileIds` when only a selected subset should be updated.
 
 Examples of tool arguments:

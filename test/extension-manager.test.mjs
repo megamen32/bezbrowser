@@ -89,6 +89,26 @@ test('fleet_update fans out one durable update per configured profile and is ide
   assert.equal(calls.length, 2);
 });
 
+test('fleet_update retries only a pre-dispatch failure and reports unknown outcomes without replay', async t => {
+  let calls = 0;
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'unknown', browserId: 'b2', directory: 'Profile 1' })];
+  const { manager } = managerFixture(t, async (profile, request) => {
+    calls++;
+    if (profile.id === 'fixture' && calls === 1)
+      throw new BrowserError('EXECUTOR_UNAVAILABLE', 'temporary executor loss', { dispatched: false });
+    if (profile.id === 'unknown')
+      throw new BrowserError('OUTCOME_UNKNOWN', 'caller disconnected', { outcomeUnknown: true, actionMayHaveOccurred: true });
+    return nativeResult;
+  }, profiles, new Bridge(['b1', 'b2']));
+  const result = await manager.call('fleet_update', { extensionId, source: '/package', requestId: 'fleet' }, { principal: 'alice' });
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.unknown, ['unknown']);
+  assert.deepEqual(result.retryable, []);
+  assert.equal(result.profiles.find(item => item.profileId === 'fixture').attempts, 2);
+  assert.equal(calls, 3);
+});
+
 test('a lost native response is reconciled from the durable worker receipt without mutation replay', async t => {
   const stateDir = dir(t); let store = new LeaseStore(stateDir); let mutations = 0, reads = 0;
   const worker = async (_profile, request) => {
