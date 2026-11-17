@@ -9,7 +9,7 @@ chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onExtensionLoaded?.addListener(start);
 chrome.runtime.onEnabled?.addListener(start);
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === RECONNECT_ALARM) transport.ensureConnected();
+  if (alarm.name === RECONNECT_ALARM) void transport.reconfigure({ refreshBootstrap: true });
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && ['serverUrl', 'deviceKey', 'browserLabel'].some(key => key in changes)) {
