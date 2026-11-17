@@ -94,13 +94,13 @@ export function createTransport({
           const bootstrap = normalizeConfig(document);
           const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
             ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
-          const changed = !stored.bootstrapInitialized || stored.bootstrapRevision !== revision;
-          if (changed) {
-            for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
-              if (bootstrap[key]) writes[key] = bootstrap[key];
-            }
-            writes.bootstrapRevision = revision;
+          // The packaged bootstrap is authoritative. Reapply its values on
+          // every refresh so a browser that kept a service worker alive cannot
+          // remain on a stale endpoint after a native update or restart.
+          for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
+            if (bootstrap[key]) writes[key] = bootstrap[key];
           }
+          writes.bootstrapRevision = revision;
           writes.bootstrapInitialized = true;
         }
       } catch {

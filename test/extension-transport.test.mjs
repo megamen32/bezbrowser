@@ -143,6 +143,22 @@ test('a new packaged bootstrap revision moves the endpoint without changing brow
   assert.equal(transport.getStatus().browserLabel, 'new');
 });
 
+test('bootstrap refresh repairs a stale endpoint even when its revision was already recorded', async t => {
+  FakeSocket.instances = [];
+  const mock = mockChrome({ stored: { serverUrl: 'wss://stale.test/bridge', deviceKey: DEVICE_KEY,
+    browserLabel: 'stale', browserId: 'stable-browser', bootstrapInitialized: true, bootstrapRevision: 'same-rev' } });
+  const timers = fakeTimers();
+  const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...timers,
+    fetch: async () => ({ ok: true, json: async () => ({ serverUrl: 'ws://127.0.0.1:17865/bridge',
+      deviceKey: DEVICE_KEY, browserLabel: 'repaired', bootstrapRevision: 'same-rev' }) }) });
+  t.after(() => transport.dispose());
+  await transport.start();
+  assert.equal(FakeSocket.instances.at(-1).url, 'ws://127.0.0.1:17865/bridge');
+  assert.equal(mock.storage.browserId, 'stable-browser');
+  assert.equal(mock.storage.serverUrl, 'ws://127.0.0.1:17865/bridge');
+  assert.equal(transport.getStatus().browserLabel, 'repaired');
+});
+
 test('invalid replacement configuration does not reconnect using stale credentials', async t => {
   const s = await setup(t);
   await s.chrome.storage.local.set({ serverUrl: 'not a URL' });
