@@ -14,3 +14,10 @@
 - Расположение — Mac M1, Chrome user-data-dir `/Users/user/Library/Application Support/Google/Chrome`, каталог `Profile 2`, профиль `chrome-profile-2`.
 - Воспроизведение — через `shell:macbook-m1-node` вызвать `browser_extensions` с `action:"connect"`, точным `profileId:"chrome-profile-2"`, extension ID `gobhoocjlpfamhhjpnckaclmedbidoha` и новым requestId. Native receipt показывает `launchVia:"LaunchServices"`, PID 38657 и `liveExtensionCheck` как ожидаемую последующую проверку, но browser status остаётся только с browserId Profile 1.
 - Контекст — попытка `fleet_update` с `autoConnect:true` отдельно завершилась ошибкой `NATIVE_WORKER_FAILED` на фазе `creating-native-template`, потому что общий Chrome singleton уже жив. Нативная запись Profile 2 не повреждена и не отключена. Требуется отдельная UI/Chrome проверка service worker Profile 2, не перезапуск активного пользовательского Profile 1.
+
+## 2026-11-18 — M1 Profile 2 stale packaged bootstrap
+
+- Симптом — зарегистрированный Profile 2 использовал старый `bootstrapRevision` и отдельный старый каталог расширения, тогда как текущий daemon уже был раскатан с новой ревизией.
+- Расположение — `/Users/user/.local/share/bezbrowser/profiles/chrome-profile-2/extension/bootstrap.json` на Mac M1.
+- Воспроизведение — read-only сравнение Profile 2, Profile 1 и `current/extension/bootstrap.json` показывает старую ревизию Profile 2 при совпадающем device key. До новой версии worker отдельной операции для atomic bootstrap sync не было.
+- Контекст — в текущем исходнике добавлен durable `bootstrap` action, а fleet reconnect вызывает его перед `connect`. Установка новой версии daemon на M1 завершилась, но GPTAdmin node после активации снова потерял local-executor ownership и требует восстановления маршрута перед live-проверкой.
