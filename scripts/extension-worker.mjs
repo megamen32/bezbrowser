@@ -272,6 +272,51 @@ async function supervisedCommand(command, label, binding, journal, save) {
 
 async function currentProcesses(binding) { return profileProcessState(binding.profilePath, binding.browser); }
 
+const MAC_PROFILE_SELECTION_SCRIPT = `on run argv
+  set targetName to item 1 of argv
+  set targetURL to item 2 of argv
+  tell application "Google Chrome" to activate
+  tell application "System Events"
+    tell process "Google Chrome"
+      try
+        click menu bar item "Профили" of menu bar 1
+        delay 0.2
+        click menu item targetName of menu "Профили" of menu bar item "Профили" of menu bar 1
+      on error
+        key code 53
+        click menu bar item "Profiles" of menu bar 1
+        delay 0.2
+        click menu item targetName of menu "Profiles" of menu bar item "Profiles" of menu bar 1
+      end try
+    end tell
+  end tell
+  delay 0.4
+  tell application "Google Chrome"
+    set selectedWindow to make new window
+    set URL of active tab of selectedWindow to targetURL
+  end tell
+  return "ok"
+end run`;
+
+async function selectMacProfile(profileName, url) {
+  try {
+    const result = await execute('/usr/bin/osascript', ['-e', MAC_PROFILE_SELECTION_SCRIPT, '--', profileName, url], {
+      timeout: 20_000, maxBuffer: 128 * 1024,
+    });
+    assert(result.stdout.trim() === 'ok', 'MAC_PROFILE_SELECTION_FAILED', 'Chrome did not confirm the selected profile.');
+  } catch (error) {
+    if (error.code === 'MAC_PROFILE_SELECTION_FAILED') throw error;
+    throw fail('MAC_PROFILE_SELECTION_FAILED', error.stderr?.trim() || error.message || 'Chrome profile selection failed.');
+  }
+}
+
+async function profileDisplayName(binding) {
+  const localState = await readJson(path.join(binding.userDataDir, 'Local State'), {});
+  const info = localState.profile?.info_cache?.[binding.identity.directory];
+  const name = typeof info?.name === 'string' ? info.name.trim() : '';
+  return name || binding.identity.directory;
+}
+
 async function verifyRunning(binding, journal, save) {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -302,6 +347,23 @@ async function startBrowser(binding, journal, save) {
 }
 
 async function connectProfile(binding, journal, save) {
+  const before = await currentProcesses(binding);
+  if (process.platform === 'darwin' && before.processes.length) {
+    const profileName = await profileDisplayName(binding);
+    journal.launchAttempted = true;
+    journal.launchMayHaveStarted = true;
+    journal.launchVia = 'macOS-profile-menu';
+    journal.profileSelection = { method: 'macOS-profile-menu', directory: binding.identity.directory, profileName };
+    await save();
+    await selectMacProfile(profileName, 'about:blank');
+    await delay(300);
+    const state = await currentProcesses(binding);
+    assert(state.processes.length, 'BROWSER_START_NOT_OBSERVED', 'The selected Chrome profile window did not leave a browser process running.');
+    journal.runningPids = state.processes.map(value => value.pid);
+    journal.launchCompleted = true;
+    await save();
+    return;
+  }
   const args = [
     '--user-data-dir=' + binding.userDataDir,
     '--profile-directory=' + binding.identity.directory,

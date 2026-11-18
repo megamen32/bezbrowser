@@ -50,6 +50,12 @@ opening offline profiles. The response keeps the original update result and adds
 `reconnect` result, so a pending or failed reconnect remains visible instead of being
 reported as a live success.
 
+On macOS, `connect` selects the exact profile through Chrome's `Profiles` menu when a
+shared Chrome process is already running. Passing `--profile-directory` to an existing
+process does not prove which profile received the new window. The native receipt records
+`profileSelection.method="macOS-profile-menu"`; missing Accessibility permission or an
+ambiguous profile menu fails the operation before it can claim a connection.
+
 When a fleet reconnect is attempted with a packaged source, the server first performs
 an atomic `bootstrap` sync for the registered extension path. This refreshes the
 endpoint, device key and bootstrap revision without changing Chrome preferences or
