@@ -7,3 +7,10 @@
 - Воспроизведение — через target `shell:server-44` вызвать `mcp_call` с ref `bezbrowser`, name `browser_extensions`, action `fleet_update`. Прямой импорт установленного `src/browser.mjs` показывает новый enum.
 - Контекст — браузер `managed44` остаётся подключённым, leases отсутствуют. Обновление runtime и child restart не обновили cached schema. До устранения каталог блокирует fleet-level вызов через этот control-plane маршрут.
 - Исправление и проверка — после перезапуска user-unit bezbrowser и обновления daemon schema, live `fleet_update` для `managed44` завершился `complete:true` с `verification.live=verified`.
+
+## 2026-11-18 — M1 Profile 2 native connect не подтверждает WSS
+
+- Симптом — `browser_profiles action:probe` видит в Profile 2 persistent enabled bezbrowser с тем же ID и путём, а `browser_status` подтверждает только Profile 1. Native `connect` завершает запуск окна и сохраняет квитанцию, но live-подключение Profile 2 не появляется.
+- Расположение — Mac M1, Chrome user-data-dir `/Users/user/Library/Application Support/Google/Chrome`, каталог `Profile 2`, профиль `chrome-profile-2`.
+- Воспроизведение — через `shell:macbook-m1-node` вызвать `browser_extensions` с `action:"connect"`, точным `profileId:"chrome-profile-2"`, extension ID `gobhoocjlpfamhhjpnckaclmedbidoha` и новым requestId. Native receipt показывает `launchVia:"LaunchServices"`, PID 38657 и `liveExtensionCheck` как ожидаемую последующую проверку, но browser status остаётся только с browserId Profile 1.
+- Контекст — попытка `fleet_update` с `autoConnect:true` отдельно завершилась ошибкой `NATIVE_WORKER_FAILED` на фазе `creating-native-template`, потому что общий Chrome singleton уже жив. Нативная запись Profile 2 не повреждена и не отключена. Требуется отдельная UI/Chrome проверка service worker Profile 2, не перезапуск активного пользовательского Profile 1.
