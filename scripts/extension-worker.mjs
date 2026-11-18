@@ -283,7 +283,6 @@ const MAC_PROFILE_SELECTION_SCRIPT = `on run argv
         delay 0.2
         click menu item targetName of menu "Профили" of menu bar item "Профили" of menu bar 1
       on error
-        key code 53
         click menu bar item "Profiles" of menu bar 1
         delay 0.2
         click menu item targetName of menu "Profiles" of menu bar item "Profiles" of menu bar 1
