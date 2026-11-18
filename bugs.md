@@ -29,3 +29,10 @@
 - Воспроизведение — после успешного `connect` с requestId `m1-connect-profile2-live-8b22643-retry2` в течение 12 секунд live verification вернула `BROWSER_NOT_CONNECTED`; read-only `browser_profiles probe` продолжил видеть общий PID 38657 для Profile 1 и Profile 2.
 - Контекст — Profile 1 bootstrap атомарно синхронизирован до ревизии `cd891d6a5c368c9326b3d36154e731bbb9b2b48428761973a0880acfc091e0c`. Для подтверждения конкретного профиля требуется штатный UI profile selection или другой реальный Chrome-механизм выбора профиля, без перезапуска активного пользовательского окна.
 - Исправление и проверка — native `connect` теперь выбирает профиль через меню Chrome `Профили` в интерактивном macOS GUI worker. Request `m1-connect-profile2-menu-e79c1280` завершился с `verification.live=verified`, browserId `7a1ae1ef-e61d-4b10-bdff-f55f1cfffcaf`, extensionVersion `0.2.0`; durable journal содержит `profileSelection.method=macOS-profile-menu`, directory `Profile 2`, profileName `рабочий2`.
+
+## 2026-11-18 — fleet control-plane stale while local browser remains live
+
+- Симптом — локальный bezbrowser daemon на server-88 отвечает `browser_status` с подключённым browserId `9906e04b-8cf4-4378-b5d8-4bed398fb098` и `extensionVersion=0.2.0`, но GPTAdmin child route периодически возвращает `502 node peer delivery failed` или помечает node offline.
+- Расположение — GPTAdmin membership/control plane и heartbeat ноды, не локальный `/var/lib/bezbrowser/roomhacker/current`.
+- Воспроизведение — `gptadmin discover detail=full` показывает server-88 offline, а `journalctl -u gptadmin-node@roomhacker-server-88.service` фиксирует `membership heartbeat failed ... status 409 ... join and membership writes require the membership writer`. Прямой read-only MCP через `127.0.0.1:17865` остаётся live.
+- Контекст — это ограничивает проверку через центральный маршрут и не доказывает отсутствие браузера. Аналогично Mac M1 сейчас недоступен для финального live-readback, потому что reverse SSH `127.0.0.1:2222` и GPTAdmin node stale. Последняя подтверждённая M1 live-проверка после exact macOS profile-menu selection остаётся в записи выше.
