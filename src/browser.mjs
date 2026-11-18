@@ -54,6 +54,8 @@ const definitions = [
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','status','fleet_update'] },
     extensionId: { type: 'string' },
     profileIds: { type: 'array', items: { type: 'string' }, description: 'Optional exact subset for fleet_update. Omit to update every configured native profile.' },
+    autoConnect: { type: 'boolean', default: true, description: 'For fleet_update, open profiles whose update finished without a live browser connection and re-check the extension.' },
+    verificationTimeoutMs: { type: 'integer', minimum: 1, description: 'How long live extension verification may wait. fleet_update defaults to a short update check before auto-connect.' },
     source: { oneOf: [{ type: 'string', minLength: 1 }, schema({ query: { type: 'string', minLength: 1 } }, ['query'])],
       description: 'Unpacked directory or CRX/ZIP file on the browser host, HTTPS package URL, Chrome Web Store URL/ID, or a query that must resolve to one verified match.' },
     force: { type: 'boolean', default: false, description: 'Explicitly allow a browser restart despite other agents owning leases in its profiles.' },

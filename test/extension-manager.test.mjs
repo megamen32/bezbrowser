@@ -89,6 +89,37 @@ test('fleet_update fans out one durable update per configured profile and is ide
   assert.equal(calls.length, 2);
 });
 
+test('fleet_update automatically connects a profile whose native update has no live browser', async t => {
+  const calls = [];
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'offline', browserId: 'b2', directory: 'Profile 1' })];
+  const bridge = new Bridge(['b1']);
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    calls.push({ profileId: _profile.id, action: request.action, requestId: request.requestId });
+    if (request.action === 'connect') bridge.connections.set('b2', { browserId: 'b2', epoch: 'connected' });
+    return { ...nativeResult, action: request.action };
+  }, profiles, bridge);
+  const result = await manager.call('fleet_update', { extensionId, source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.connected.sort(), ['fixture', 'offline']);
+  const reconnect = result.profiles.find(item => item.profileId === 'offline').result.reconnect;
+  assert.equal(reconnect.status, 'completed');
+  assert.match(reconnect.requestId, /^fleet-auto-connect:offline:connect$/);
+  assert.deepEqual(calls.map(item => item.action), ['update', 'update', 'connect']);
+});
+
+test('fleet_update can collect native receipts without opening offline profiles', async t => {
+  const calls = [];
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'offline', browserId: 'b2', directory: 'Profile 1' })];
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    calls.push(request.action); return { ...nativeResult, action: request.action };
+  }, profiles, new Bridge(['b1']));
+  const result = await manager.call('fleet_update', { extensionId, source: '/package', autoConnect: false, requestId: 'fleet-no-connect' }, { principal: 'alice' });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.connected, ['fixture']);
+  assert.equal(result.pending.length, 1);
+  assert.deepEqual(calls, ['update', 'update']);
+});
+
 test('fleet_update retries only a pre-dispatch failure and reports unknown outcomes without replay', async t => {
   let calls = 0;
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'unknown', browserId: 'b2', directory: 'Profile 1' })];

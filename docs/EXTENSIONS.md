@@ -41,6 +41,14 @@ never replayed automatically. The response separates `connected`, `pending`,
 remaining work without repeating successful profiles.
 Use `profileIds` when only a selected subset should be updated.
 
+`fleet_update` is semi-automatic by default. When a native update completes but its
+profile is still offline, the server issues a separate durable `connect` operation for
+that exact profile, opens its existing browser window and waits for the extension's
+outbound WSS connection. Set `autoConnect:false` to collect native receipts without
+opening offline profiles. The response keeps the original update result and adds a
+`reconnect` result, so a pending or failed reconnect remains visible instead of being
+reported as a live success.
+
 Examples of tool arguments:
 
 ~~~json

@@ -348,12 +348,34 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       fail('NATIVE_PROFILE_REQUIRED', 'profileIds must contain only configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
     if (!selected.length) fail('NATIVE_PROFILE_REQUIRED', 'fleet_update requires at least one configured native profile.', { profileIds: configured.map(profile => profile.id) });
     const retryable = error => error?.details?.dispatched === false && !outcomeUnknown(error);
+    const autoConnect = args.autoConnect !== false;
     const childRequestId = (profile, attempt) => {
       const suffix = attempt ? `${profile.id}:retry-${attempt}` : profile.id;
       const value = `${requestId}:${suffix}`;
       if (value.length > 256) fail('INVALID_REQUEST_ID', 'The fleet requestId and profile ID produce a child requestId longer than 256 characters.');
       return value;
     };
+    const reconnectRequestId = (profile, attempt) => {
+      const value = `${childRequestId(profile, attempt)}:connect`;
+      if (value.length > 256) fail('INVALID_REQUEST_ID', 'The fleet requestId and profile ID produce a reconnect requestId longer than 256 characters.');
+      return value;
+    };
+    async function reconnectPending(profile, result, attempt) {
+      if (!autoConnect || !profile.browserId || result?.verification?.live !== 'pending') return result;
+      const requestId = reconnectRequestId(profile, attempt);
+      try {
+        const reconnect = await call('connect', {
+          ...args, profileId: profile.id, requestId,
+          verificationTimeoutMs: args.verificationTimeoutMs ?? 30000,
+        }, { ...context, principal });
+        return { ...result, reconnect: { status: 'completed', requestId, result: reconnect }, verification: reconnect.verification };
+      } catch (error) {
+        return { ...result, reconnect: { status: 'failed', requestId, error: {
+          code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message,
+          ...(error.details ? { details: error.details } : {}),
+        } } };
+      }
+    }
     const profiles = [];
     for (const profile of selected) {
       let attempt = 0;
@@ -373,7 +395,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           break;
         }
         try {
-          const result = await call('update', { ...args, profileId: profile.id, requestId: request }, { ...context, principal });
+          const update = await call('update', {
+            ...args, profileId: profile.id, requestId: request,
+            verificationTimeoutMs: args.verificationTimeoutMs ?? 5000,
+          }, { ...context, principal });
+          const result = await reconnectPending(profile, update, attempt);
           profiles.push({ profileId: profile.id, status: 'completed', attempts: attempt + 1, result });
           lastError = undefined;
           break;
@@ -475,7 +501,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       };
       try {
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
-        const verification = await verifyLive(profile, native);
+        const verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000);
         const result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native, verification };
         store.commandFinish(commandId, result);
         return result;
