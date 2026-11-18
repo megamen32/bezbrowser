@@ -61,10 +61,12 @@ export function guiWorkerPlist({ label, nodePath, workerPath, inputPath, outputP
     '<key>ProgramArguments</key><array><string>' + xml(nodePath) + '</string><string>' + xml(workerPath) + '</string></array>' +
     '<key>EnvironmentVariables</key><dict><key>BEZBROWSER_WORKER_GUI_CHILD</key><string>1</string></dict>' +
     '<key>RunAtLoad</key><true/><key>AbandonProcessGroup</key><true/>' +
+    // Profile selection uses the logged-in user's System Events session.
+    '<key>ProcessType</key><string>Interactive</string>' +
     '<key>StandardInPath</key><string>' + xml(inputPath) + '</string>' +
     '<key>StandardOutPath</key><string>' + xml(outputPath) + '</string>' +
     '<key>StandardErrorPath</key><string>' + xml(errorPath) + '</string>' +
-    '<key>ProcessType</key><string>Background</string></dict></plist>\n';
+    '</dict></plist>\n';
 }
 
 function pathsFor(request, bindingKey) {
