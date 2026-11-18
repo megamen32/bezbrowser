@@ -85,7 +85,7 @@ function validateCommand(command, label) {
   assert(command.args === undefined || (Array.isArray(command.args) && command.args.every(value => typeof value === 'string' && !value.includes('\0'))), 'INVALID_LIFECYCLE', label + '.args must be an array of strings.');
 }
 
-export async function verifyProfileBinding(input, { requireIdentity = true } = {}) {
+export async function verifyProfileBinding(input, { requireIdentity = true, verifyExecutable = true } = {}) {
   assert(object(input), 'PROFILE_REQUIRED', 'A configured physical browser profile is required.');
   const hostname = os.hostname(), uid = os.userInfo().uid;
   if (requireIdentity) assert(typeof input.expectedHost === 'string' && Number.isSafeInteger(input.expectedUid),
@@ -119,8 +119,11 @@ export async function verifyProfileBinding(input, { requireIdentity = true } = {
   const lifecycle = input.lifecycle ?? { mode: 'ordinary' };
   assert(object(lifecycle) && ['ordinary', 'supervised'].includes(lifecycle.mode), 'INVALID_LIFECYCLE', 'Lifecycle mode must be ordinary or supervised.');
   if (lifecycle.mode === 'supervised') { validateCommand(lifecycle.stop, 'stop'); validateCommand(lifecycle.start, 'start'); }
-  const versionOutput = await execute(executable, ['--version'], { env: { ...process.env, ...env }, timeout: 15000, maxBuffer: 128 * 1024 });
-  const browserVersion = parseBrowserVersion(versionOutput.stdout || versionOutput.stderr);
+  let browserVersion;
+  if (verifyExecutable) {
+    const versionOutput = await execute(executable, ['--version'], { env: { ...process.env, ...env }, timeout: 15000, maxBuffer: 128 * 1024 });
+    browserVersion = parseBrowserVersion(versionOutput.stdout || versionOutput.stderr);
+  }
   if (process.platform === 'linux' && family === 'chrome' && /^google-chrome(?:-stable|-beta|-unstable)?$/.test(path.basename(executable))) {
     const sibling = path.join(path.dirname(executable), 'chrome');
     if (existsSync(sibling)) {
@@ -628,7 +631,9 @@ export async function runExtensionWorker(request, { signal } = {}) {
     if (['update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
     if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
       'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
-    const binding = await verifyProfileBinding(request.profile, { requireIdentity: request.action !== 'probe' });
+    const binding = await verifyProfileBinding(request.profile, {
+      requireIdentity: request.action !== 'probe', verifyExecutable: request.action !== 'bootstrap',
+    });
     if (process.platform === 'darwin' && mutationActions.has(request.action) && process.env.BEZBROWSER_WORKER_GUI_CHILD !== '1') {
       const { runWorkerInMacGui, cleanupMacGuiRequest } = await import('./extension-worker-macos-gui.mjs');
       const existing = await readJson(stateLocations(request, binding).journalPath, null);
