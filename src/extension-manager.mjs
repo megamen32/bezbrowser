@@ -268,8 +268,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (statusReads.has(key)) return statusReads.get(key);
     const read = (async () => {
       const signal = context.signal ? AbortSignal.any([context.signal, recoveryAbort.signal]) : recoveryAbort.signal;
-      const result = await runWorker(profile, requestFor(profile, 'status', namespace(principal, requestId)),
-        { signal, timeoutMs: context.timeoutMs });
+      const statusRequest = requestFor(profile, 'status', namespace(principal, requestId),
+        context.recoverStale ? { recoverStale: true } : {});
+      const result = await runWorker(profile, statusRequest, { signal, timeoutMs: context.timeoutMs });
       if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
       // A late direct receipt may have reconciled the command during this read.
       const latest = prior && store.commandFind(requestId, principal);
@@ -453,7 +454,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (typeof requestId !== 'string' || !requestId || requestId.length > 256) fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 256 characters.');
     if (action === 'status') {
       if (!args.requestId) fail('REQUEST_ID_REQUIRED', 'status requires the original requestId.');
-      return nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
+      return nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs, recoverStale: args.recoverStale === true });
     }
     if (action === 'probe') {
       const result = await runWorker(profile, requestFor(profile, 'probe', namespace(principal, requestId)),

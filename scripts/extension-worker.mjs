@@ -31,6 +31,7 @@ function sort(value) {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, sort(value[key])]));
 }
 const unknownCodes = new Set(['OPERATION_OUTCOME_UNKNOWN', 'OPERATION_IN_PROGRESS', 'PROFILE_OPERATION_UNKNOWN']);
+const staleRecoveryPhases = new Set(['preparing', 'preparing-source', 'creating-native-template']);
 const errorResult = error => ({ code: String(error.code || 'NATIVE_WORKER_FAILED'), message: error.message,
   ...((error.details || unknownCodes.has(error.code)) ? { details: {
     ...(unknownCodes.has(error.code) ? { outcomeUnknown: true, actionMayHaveOccurred: error.code !== 'PROFILE_OPERATION_UNKNOWN' } : {}),
@@ -208,9 +209,35 @@ async function status(request, binding) {
   if (!journal) return { status: 'unknown', requestId: request.requestId, profile: binding.identity,
     error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.' } };
   const observed = await inspectJournal(journal);
+  if (request.recoverStale === true && observed.status === 'unknown') {
+    const recovered = await recoverStaleOperation(locations, journal);
+    if (recovered) return { status: 'failed', recoveredStale: true, requestId: recovered.requestId,
+      profile: binding.identity, phase: recovered.phase, journalPath: recovered.journalPath,
+      startedAt: recovered.startedAt, finishedAt: recovered.finishedAt, error: recovered.error };
+  }
   return { status: observed.status, requestId: observed.requestId, profile: binding.identity, phase: observed.phase,
     journalPath: locations.journalPath, startedAt: observed.startedAt, finishedAt: observed.finishedAt,
     ...(observed.result ? { result: observed.result } : {}), ...(observed.error ? { error: observed.error } : {}) };
+}
+
+async function recoverStaleOperation(locations, journal) {
+  if (!staleRecoveryPhases.has(journal.phase) || journal.shutdownStarted || journal.registrationCommitted || journal.launchAttempted)
+    return undefined;
+  if (await processStillMatches(journal.owner)) return undefined;
+  const current = await readJson(locations.journalPath, null);
+  if (!current || current.requestId !== journal.requestId || current.status !== 'running') return undefined;
+  if (!staleRecoveryPhases.has(current.phase) || current.shutdownStarted || current.registrationCommitted || current.launchAttempted)
+    return undefined;
+  const error = { code: 'PROFILE_OPERATION_RECOVERED', message: 'Recovered a stale native operation before target mutation. The operation was not replayed.',
+    details: { recoveredStale: true, actionMayHaveOccurred: false, previousPhase: current.phase, journalPath: locations.journalPath } };
+  const recovered = { ...current, status: 'failed', phase: 'recovered-stale', finishedAt: now(), error };
+  await writeJson(locations.journalPath, recovered);
+  const lock = await readJson(locations.lockPath, null);
+  if (lock?.requestId === current.requestId && lock.journalPath === locations.journalPath && !await processStillMatches(lock.owner)) {
+    const latest = await readJson(locations.lockPath, null);
+    if (latest?.requestId === current.requestId && latest.journalPath === locations.journalPath) await fs.unlink(locations.lockPath);
+  }
+  return recovered;
 }
 
 async function takeLock(locations, journal) {

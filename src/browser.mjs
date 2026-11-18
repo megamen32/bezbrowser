@@ -60,6 +60,7 @@ const definitions = [
       description: 'Unpacked directory or CRX/ZIP file on the browser host, HTTPS package URL, Chrome Web Store URL/ID, or a query that must resolve to one verified match.' },
     force: { type: 'boolean', default: false, description: 'Explicitly allow a browser restart despite other agents owning leases in its profiles.' },
     requestId: { type: 'string', maxLength: 256, description: 'Stable native operation key; required when action is status.' },
+    recoverStale: { type: 'boolean', default: false, description: 'For status, recover an owner-dead pre-mutation native receipt after checking its durable phase and lock.' },
     timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
   }, ['action'])),
   tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
