@@ -133,6 +133,12 @@ A request aborted before dispatch does not mutate the profile. Cancellation afte
 
 A successful native receipt and a live WSS check are reported separately. verification.live="verified" means the connected profile reported the expected ID, version and enabled state, or confirmed absence after uninstall. "pending" means the native operation finished but the browser has not yet confirmed through WSS. An unbound offline profile can be managed natively and reports "unbound". A result recovered from a durable receipt reports "not_rechecked" until a fresh browser read verifies the current state; the historical receipt does not assert that the extension is still installed now.
 
+If a host process died before native mutation dispatch, read `status` with
+`recoverStale:true`. The worker only recovers an owner-dead receipt in a
+pre-mutation phase and removes its lock after a final durable failure receipt.
+Operations that reached browser shutdown, launch, registration or bootstrap
+write remain unknown and require their original receipt for reconciliation.
+
 Use `action:"connect"` with an exact native `profileId` and `extensionId` to open a
 profile window without closing a shared Chrome user-data directory. The worker
 records a durable receipt before launching the window, preserves the browser
