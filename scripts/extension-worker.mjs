@@ -18,8 +18,8 @@ const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 const idPattern = /^[a-p]{32}$/;
-const mutationActions = new Set(['install', 'update', 'reload', 'uninstall']);
-const actions = new Set(['probe', 'resolve', 'install', 'update', 'reload', 'uninstall', 'status']);
+const mutationActions = new Set(['install', 'update', 'reload', 'connect', 'uninstall']);
+const actions = new Set(['probe', 'resolve', 'install', 'update', 'reload', 'connect', 'uninstall', 'status']);
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
 const assert = (condition, code, message) => { if (!condition) throw fail(code, message); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -297,6 +297,37 @@ async function startBrowser(binding, journal, save) {
   }
 }
 
+async function connectProfile(binding, journal, save) {
+  const args = [
+    '--user-data-dir=' + binding.userDataDir,
+    '--profile-directory=' + binding.identity.directory,
+    '--new-window',
+    ...binding.launchArgs,
+    'about:blank',
+  ];
+  journal.launchAttempted = true;
+  journal.launchMayHaveStarted = true;
+  journal.launchArgs = args;
+  await save();
+  if (process.platform === 'darwin' && binding.executable.includes('.app/Contents/MacOS/')) {
+    const app = binding.executable.slice(0, binding.executable.indexOf('.app/Contents/MacOS/') + 4);
+    await execute('/usr/bin/open', ['-na', app, '--args', ...args], { timeout: 15_000 });
+    journal.launchVia = 'LaunchServices';
+  } else {
+    const child = spawn(binding.executable, args, { detached: true, stdio: 'ignore', env: process.env });
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    child.unref();
+    journal.launchVia = 'direct';
+    journal.launchPid = child.pid;
+  }
+  await delay(300);
+  const state = await currentProcesses(binding);
+  assert(state.processes.length, 'BROWSER_START_NOT_OBSERVED', 'The browser process was not present after opening the selected profile.');
+  journal.runningPids = state.processes.map(value => value.pid);
+  journal.launchCompleted = true;
+  await save();
+}
+
 async function stopBrowser(binding, journal, save) {
   const state = await currentProcesses(binding);
   const permanent = state.blockers.filter(value => value.code !== 'LIVE_PROFILE');
@@ -340,7 +371,23 @@ async function performMutation(request, binding, locations, journal, save, signa
   const installs = request.action === 'install' || request.action === 'update';
   const entries = await readNativeExtensions(binding);
   if (request.extensionId) previous = entries.find(value => value.extensionId === request.extensionId);
-  if (['update', 'reload'].includes(request.action)) assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
+  if (['update', 'reload', 'connect'].includes(request.action)) assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
+  if (request.action === 'connect') {
+    journal.extensionId = request.extensionId;
+    journal.previous = previous;
+    journal.phase = 'opening-profile';
+    await save();
+    await connectProfile(binding, journal, save);
+    const entry = (await readNativeExtensions(binding)).find(value => value.extensionId === request.extensionId);
+    assert(entry?.persistent && entry.enabled === (previous.enabled !== false), 'NATIVE_REGISTRATION_NOT_OBSERVED', 'The extension registration changed while opening the selected profile.');
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: entry.extensionId, version: entry.version, enabled: entry.enabled, path: entry.path,
+      installType: entry.installType, persistent: entry.persistent,
+      persistenceEvidence: { kind: 'native-registration-and-profile-window', creationFlags: entry.creationFlags,
+        preferenceStore: entry.preferenceStore, browserPids: journal.runningPids, browserStarted: true,
+        liveExtensionCheck: 'MCP bridge must verify the extension after the selected profile connects' },
+      journalPath: locations.journalPath };
+  }
   if (installs) {
     const effective = { ...request };
     const registry = await readJson(locations.registryPath, { extensions: {} });
@@ -549,7 +596,7 @@ export async function runExtensionWorker(request, { signal } = {}) {
   try {
     assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
     if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-    if (['update', 'reload', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
+    if (['update', 'reload', 'connect', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
     if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
       'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
     const binding = await verifyProfileBinding(request.profile, { requireIdentity: request.action !== 'probe' });

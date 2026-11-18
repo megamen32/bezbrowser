@@ -15,6 +15,7 @@ The extension does not require a local bezbrowser server or a second extension. 
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
 | browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
 | browser_extensions install/update | Optional native executor | Prepare a package and import a browser-generated native registration |
+| browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
 | browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
 | browser_extensions reload | Optional native executor | Restart the browser while preserving extension registrations |
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
@@ -111,6 +112,12 @@ The native worker verifies a package and creates a browser-generated registratio
 A request aborted before dispatch does not mutate the profile. Cancellation after native dispatch does not terminate a partially completed installation. The worker records durable phases and a terminal receipt, and the MCP can reconcile an uncertain transport result from that receipt. A waiting deadline does not release the profile barrier while the accepted native operation is still running. Late terminal receipts or status recovery release it; the MCP restores outstanding native barriers from SQLite when it starts. A process or machine crash can still leave an unknown outcome; status reports it without guessing or repeating the action.
 
 A successful native receipt and a live WSS check are reported separately. verification.live="verified" means the connected profile reported the expected ID, version and enabled state, or confirmed absence after uninstall. "pending" means the native operation finished but the browser has not yet confirmed through WSS. An unbound offline profile can be managed natively and reports "unbound". A result recovered from a durable receipt reports "not_rechecked" until a fresh browser read verifies the current state; the historical receipt does not assert that the extension is still installed now.
+
+Use `action:"connect"` with an exact native `profileId` and `extensionId` to open a
+profile window without closing a shared Chrome user-data directory. The worker
+records a durable receipt before launching the window, preserves the browser
+identity, and the MCP waits for the selected browserId to report the same extension.
+It does not transfer leases or silently choose a different profile.
 
 ## Installation type and updates
 

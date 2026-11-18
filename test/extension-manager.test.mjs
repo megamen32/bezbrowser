@@ -109,6 +109,17 @@ test('fleet_update retries only a pre-dispatch failure and reports unknown outco
   assert.equal(calls, 3);
 });
 
+test('connect opens an exact native profile and verifies its existing extension', async t => {
+  const profiles = [profile({ browserId: 'b1' })];
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    assert.equal(request.action, 'connect');
+    return { action: 'connect', extensionId, version: '1.0', enabled: true };
+  }, profiles, new Bridge(['b1']));
+  const result = await manager.call('connect', { extensionId, requestId: 'connect-profile' }, { principal: 'alice' });
+  assert.equal(result.native.action, 'connect');
+  assert.equal(result.verification.live, 'verified');
+});
+
 test('a lost native response is reconciled from the durable worker receipt without mutation replay', async t => {
   const stateDir = dir(t); let store = new LeaseStore(stateDir); let mutations = 0, reads = 0;
   const worker = async (_profile, request) => {

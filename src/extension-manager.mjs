@@ -418,7 +418,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { signal: context.signal, timeoutMs: args.timeoutMs });
       return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
     }
-    if (!['install', 'update', 'reload', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
+    if (!['install', 'update', 'reload', 'connect', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
