@@ -363,14 +363,30 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     async function reconnectPending(profile, result, attempt) {
       if (!autoConnect || !profile.browserId || result?.verification?.live !== 'pending') return result;
       const requestId = reconnectRequestId(profile, attempt);
+      let bootstrap;
+      if (args.source !== undefined) {
+        const bootstrapRequestId = `${requestId}:bootstrap`;
+        try {
+          const synced = await call('bootstrap', {
+            ...args, profileId: profile.id, requestId: bootstrapRequestId,
+            verificationTimeoutMs: 1,
+          }, { ...context, principal });
+          bootstrap = { status: 'completed', requestId: bootstrapRequestId, result: synced };
+        } catch (error) {
+          bootstrap = { status: 'failed', requestId: bootstrapRequestId, error: {
+            code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message,
+            ...(error.details ? { details: error.details } : {}),
+          } };
+        }
+      }
       try {
         const reconnect = await call('connect', {
           ...args, profileId: profile.id, requestId,
           verificationTimeoutMs: args.verificationTimeoutMs ?? 30000,
         }, { ...context, principal });
-        return { ...result, reconnect: { status: 'completed', requestId, result: reconnect }, verification: reconnect.verification };
+        return { ...result, reconnect: { status: 'completed', requestId, result: reconnect, ...(bootstrap ? { bootstrap } : {}) }, verification: reconnect.verification };
       } catch (error) {
-        return { ...result, reconnect: { status: 'failed', requestId, error: {
+        return { ...result, reconnect: { status: 'failed', requestId, ...(bootstrap ? { bootstrap } : {}), error: {
           code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message,
           ...(error.details ? { details: error.details } : {}),
         } } };
@@ -444,7 +460,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { signal: context.signal, timeoutMs: args.timeoutMs });
       return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
     }
-    if (!['install', 'update', 'reload', 'connect', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
+    if (!['install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });

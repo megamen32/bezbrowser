@@ -51,7 +51,7 @@ const definitions = [
   }, ['method'])),
   tool('browser_extensions', 'Manage extensions in one exact profile. list/get/enable/disable use the extension directly. install/update/reload and unattended uninstall use an optional executor on the browser host and restart that browser. Without that executor uninstall returns the native Chrome confirmation requirement. status reads the original native requestId. Chrome platform errors are returned without a product action denylist.', schema({
     ...browserProperty, profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
-    action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','status','fleet_update'] },
+    action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
     extensionId: { type: 'string' },
     profileIds: { type: 'array', items: { type: 'string' }, description: 'Optional exact subset for fleet_update. Omit to update every configured native profile.' },
     autoConnect: { type: 'boolean', default: true, description: 'For fleet_update, open profiles whose update finished without a live browser connection and re-check the extension.' },
@@ -186,7 +186,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     if (name === 'browser_extension_search') return searchExtensionSources({ query: args.query, limit: args.limit, signal: context.signal });
     if (name === 'browser_extensions') {
-      if (['install', 'update', 'reload', 'connect', 'status', 'fleet_update'].includes(args.action)) return extensions.call(args.action, args, context);
+      if (['install', 'update', 'reload', 'connect', 'bootstrap', 'status', 'fleet_update'].includes(args.action)) return extensions.call(args.action, args, context);
       if (args.action === 'uninstall' && (args.profileId !== undefined
         || (args.browserId !== undefined && extensions.descriptors().profiles.some(profile => profile.browserId === args.browserId))))
         return extensions.call('uninstall', args, context);

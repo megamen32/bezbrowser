@@ -104,7 +104,7 @@ test('fleet_update automatically connects a profile whose native update has no l
   const reconnect = result.profiles.find(item => item.profileId === 'offline').result.reconnect;
   assert.equal(reconnect.status, 'completed');
   assert.match(reconnect.requestId, /^fleet-auto-connect:offline:connect$/);
-  assert.deepEqual(calls.map(item => item.action), ['update', 'update', 'connect']);
+  assert.deepEqual(calls.map(item => item.action), ['update', 'update', 'bootstrap', 'connect']);
 });
 
 test('fleet_update can collect native receipts without opening offline profiles', async t => {
@@ -148,6 +148,17 @@ test('connect opens an exact native profile and verifies its existing extension'
   }, profiles, new Bridge(['b1']));
   const result = await manager.call('connect', { extensionId, requestId: 'connect-profile' }, { principal: 'alice' });
   assert.equal(result.native.action, 'connect');
+  assert.equal(result.verification.live, 'verified');
+});
+
+test('bootstrap sync is a durable native action with live extension verification', async t => {
+  const profiles = [profile({ browserId: 'b1' })];
+  const { manager } = managerFixture(t, async (_profile, request) => {
+    assert.equal(request.action, 'bootstrap');
+    return { action: 'bootstrap', extensionId, version: '1.0', enabled: true, bootstrapRevision: 'rev-2' };
+  }, profiles, new Bridge(['b1']));
+  const result = await manager.call('bootstrap', { extensionId, source: '/package', requestId: 'bootstrap-profile' }, { principal: 'alice' });
+  assert.equal(result.native.action, 'bootstrap');
   assert.equal(result.verification.live, 'verified');
 });
 

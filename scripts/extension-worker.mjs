@@ -18,11 +18,12 @@ const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 const idPattern = /^[a-p]{32}$/;
-const mutationActions = new Set(['install', 'update', 'reload', 'connect', 'uninstall']);
-const actions = new Set(['probe', 'resolve', 'install', 'update', 'reload', 'connect', 'uninstall', 'status']);
+const mutationActions = new Set(['install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall']);
+const actions = new Set(['probe', 'resolve', 'install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall', 'status']);
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
 const assert = (condition, code, message) => { if (!condition) throw fail(code, message); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validString = value => typeof value === 'string' && value.length > 0 && !value.includes('\0');
 const stable = value => JSON.stringify(sort(value));
 function sort(value) {
   if (Array.isArray(value)) return value.map(sort);
@@ -355,6 +356,30 @@ async function updateRegistry(locations, extensionId, prepared, request, entry) 
   await writeJson(locations.registryPath, registry);
 }
 
+async function syncBootstrap(request, binding, previous, locations, journal, save) {
+  assert(typeof request.source === 'string' && path.isAbsolute(request.source), 'SOURCE_REQUIRED',
+    'bootstrap requires an absolute packaged extension directory.');
+  const source = await fs.realpath(request.source);
+  const sourceStat = await fs.stat(source);
+  assert(sourceStat.isDirectory() && sourceStat.uid === os.userInfo().uid, 'SOURCE_OWNER_MISMATCH',
+    'The packaged extension directory must belong to the browser OS user.');
+  const sourceBootstrap = path.join(source, 'bootstrap.json');
+  const bootstrap = await readJson(sourceBootstrap);
+  assert(object(bootstrap) && validString(bootstrap.serverUrl) && validString(bootstrap.deviceKey)
+    && validString(bootstrap.browserLabel) && validString(bootstrap.bootstrapRevision), 'INVALID_BOOTSTRAP',
+    'The packaged extension has no complete bootstrap configuration.');
+  assert(/^[0-9a-f]{64}$/i.test(bootstrap.deviceKey), 'INVALID_BOOTSTRAP', 'The packaged bootstrap device key is invalid.');
+  const target = path.join(previous.path, 'bootstrap.json');
+  journal.extensionId = request.extensionId; journal.previous = previous; journal.phase = 'syncing-bootstrap';
+  await save();
+  await writeJson(target, bootstrap);
+  return { action: request.action, requestId: request.requestId, profile: binding.identity,
+    extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
+    bootstrapRevision: bootstrap.bootstrapRevision, serverUrl: bootstrap.serverUrl,
+    persistenceEvidence: { kind: 'packaged-bootstrap-atomic-write', browserPids: (await currentProcesses(binding)).processes.map(value => value.pid),
+      browserStarted: true, target }, journalPath: locations.journalPath };
+}
+
 function publicPrepared(prepared) {
   return { directory: prepared.directory, extensionId: prepared.extensionId, version: prepared.manifest.version,
     name: prepared.manifest.name, managed: prepared.managed, identity: prepared.identity, provenance: prepared.provenance };
@@ -372,6 +397,10 @@ async function performMutation(request, binding, locations, journal, save, signa
   const entries = await readNativeExtensions(binding);
   if (request.extensionId) previous = entries.find(value => value.extensionId === request.extensionId);
   if (['update', 'reload', 'connect'].includes(request.action)) assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
+  if (request.action === 'bootstrap') {
+    assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
+    return syncBootstrap(request, binding, previous, locations, journal, save);
+  }
   if (request.action === 'connect') {
     journal.extensionId = request.extensionId;
     journal.previous = previous;
@@ -596,7 +625,7 @@ export async function runExtensionWorker(request, { signal } = {}) {
   try {
     assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
     if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-    if (['update', 'reload', 'connect', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
+    if (['update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
     if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
       'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
     const binding = await verifyProfileBinding(request.profile, { requireIdentity: request.action !== 'probe' });

@@ -16,6 +16,7 @@ The extension does not require a local bezbrowser server or a second extension. 
 | browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
 | browser_extensions install/update | Optional native executor | Prepare a package and import a browser-generated native registration |
 | browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
+| browser_extensions bootstrap | Optional native executor | Atomically refresh the packaged bootstrap in an already registered extension without restarting Chrome |
 | browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
 | browser_extensions reload | Optional native executor | Restart the browser while preserving extension registrations |
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
@@ -48,6 +49,11 @@ outbound WSS connection. Set `autoConnect:false` to collect native receipts with
 opening offline profiles. The response keeps the original update result and adds a
 `reconnect` result, so a pending or failed reconnect remains visible instead of being
 reported as a live success.
+
+When a fleet reconnect is attempted with a packaged source, the server first performs
+an atomic `bootstrap` sync for the registered extension path. This refreshes the
+endpoint, device key and bootstrap revision without changing Chrome preferences or
+restarting the shared browser. The sync has its own durable request ID and receipt.
 
 Examples of tool arguments:
 
