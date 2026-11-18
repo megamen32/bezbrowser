@@ -21,3 +21,10 @@
 - Расположение — `/Users/user/.local/share/bezbrowser/profiles/chrome-profile-2/extension/bootstrap.json` на Mac M1.
 - Воспроизведение — read-only сравнение Profile 2, Profile 1 и `current/extension/bootstrap.json` показывает старую ревизию Profile 2 при совпадающем device key. До новой версии worker отдельной операции для atomic bootstrap sync не было.
 - Контекст — в текущем исходнике добавлен durable `bootstrap` action, а fleet reconnect вызывает его перед `connect`. После восстановления маршрута отдельный bootstrap receipt для Profile 2 завершился с ревизией `cd891d6a5c368c9326b3d36154e731bbb9b2b48428761973a0880acfc091e0c8`. Последующий `connect` честно вернул `verification.live=pending`, потому что браузерный профиль всё ещё не сообщил WSS-подключение.
+
+## 2026-11-18 — M1 shared Chrome process does not select the requested profile
+
+- Симптом — native `connect` для `chrome-profile-2` сохраняет корректную квитанцию и открывает дополнительное окно, но `browser_status` остаётся с пустым списком. Chrome работает одним процессом для общего `userDataDir`, поэтому переданные macOS аргументы `--profile-directory=Profile 2` не доказывают, что открыто именно это окно профиля.
+- Расположение — Mac M1, общий Chrome user-data-dir `/Users/user/Library/Application Support/Google/Chrome`, native worker `scripts/extension-worker.mjs`, функция `connectProfile`.
+- Воспроизведение — после успешного `connect` с requestId `m1-connect-profile2-live-8b22643-retry2` в течение 12 секунд live verification вернула `BROWSER_NOT_CONNECTED`; read-only `browser_profiles probe` продолжил видеть общий PID 38657 для Profile 1 и Profile 2.
+- Контекст — Profile 1 bootstrap атомарно синхронизирован до ревизии `cd891d6a5c368c9326b3d36154e731bbb9b2b48428761973a0880acfc091e0c`. Для подтверждения конкретного профиля требуется штатный UI profile selection или другой реальный Chrome-механизм выбора профиля, без перезапуска активного пользовательского окна.
