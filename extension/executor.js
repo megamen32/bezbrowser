@@ -1,4 +1,5 @@
 import { ExecutorError } from './common.js';
+import { cursorExpression } from './cursor.js';
 import { createSessionTab } from './session-groups.js';
 
 const TAB_OPERATIONS = new Set([
@@ -286,8 +287,24 @@ export function createExecutor({ chrome, now = Date.now,
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {
     if (!cleanup) await attach(command, connection);
     guard(command, connection, true, { cleanup });
+    const target = { tabId: command.args.tabId, ...(sessionId ? { sessionId } : {}) };
+    const expression = !cleanup && cursorExpression(method, params);
+    if (expression) {
+      try {
+        const feedback = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(target,
+          'Runtime.evaluate', { expression, returnByValue: true, silent: true, disableBreaks: true, timeout: 150 }));
+        // A foreground click may navigate immediately. Allow one visible beat
+        // for its marker; hidden tabs and ordinary keyboard input never wait.
+        if (feedback?.result?.value === true && method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+          await new Promise(resolve => setTimeout(resolve, 80));
+        }
+      } catch {
+        // Some targets do not support a page overlay. CDP input still works.
+      }
+      guard(command, connection, true);
+    }
     const result = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
-      { tabId: command.args.tabId, ...(sessionId ? { sessionId } : {}) }, method, params), { cleanup });
+      target, method, params), { cleanup });
     guard(command, connection, true, { cleanup });
     return result;
   }
