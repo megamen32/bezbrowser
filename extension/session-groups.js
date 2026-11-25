@@ -100,6 +100,9 @@ async function saveRecord(chrome, id, record, extra = {}) {
 }
 
 async function restore(chrome, id, record, currentId = id) {
+  // Chrome can temporarily reject tab edits during a drag. A failed release
+  // remains due for the existing wake-up alarm, even for a long original TTL.
+  if (record.expiresAt > 0) await saveRecord(chrome, id, { ...record, expiresAt: 0 });
   const tab = await readTab(chrome, currentId);
   if (tab && !tab.pinned && tab.windowId === record.windowId &&
       ((record.groupId >= 0 && tab.groupId === record.groupId) ||
@@ -219,13 +222,18 @@ function cleanEpochs(chrome, matches) {
   if (!chrome.storage.session) return Promise.resolve();
   return queue(chrome, async () => {
     const all = await chrome.storage.session.get(null);
+    let firstError;
     for (const [key, record] of Object.entries(all)) {
       if (!key.startsWith(LEASE_TAB_PREFIX) || !matches(record.epoch)) continue;
       const id = Number(key.slice(LEASE_TAB_PREFIX.length));
       // A prior restoration can change the surviving original group ID.
       const current = await recordFor(chrome, id);
-      if (current) await restore(chrome, id, current);
+      if (current) {
+        try { await restore(chrome, id, current); }
+        catch (error) { firstError ??= error; }
+      }
     }
+    if (firstError) throw firstError;
   });
 }
 export const cleanupOtherEpochs = (chrome, epoch) => cleanEpochs(chrome, saved => saved !== epoch);
