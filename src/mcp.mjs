@@ -54,6 +54,13 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
       const tool = definitions().find(candidate => candidate.name === name);
       if (!tool) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown tool: ${name}`);
       validateArguments(tool, args);
+      const meta = request.params._meta;
+      const headers = requestInfo?.headers;
+      const sessionHint = [
+        meta?.['com.bezrabotnyi/sessionId'],
+        headers?.get('x-bezbrowser-session-id'), headers?.get('x-gptadmin-native-session-id'),
+        headers?.get('mcp-session-id'), headers?.get('x-bezbrowser-client-id'),
+      ].find(id => typeof id === 'string' && id.length > 0 && id.length <= 256);
       const eligible = taskEligible(tool);
       const legacyTaskRequested = era === 'legacy' && request.params.task !== undefined;
       if (legacyTaskRequested && !eligible) {
@@ -64,7 +71,7 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
         const task = tasks.create({ owner: principal, request: { name, arguments: args },
           ...(legacyTaskRequested && request.params.task?.ttl !== undefined ? { ttlMs: request.params.task.ttl } : {}) });
         void tasks.run(task.taskId, principal, async execution => {
-          const result = await service.callTool(name, args, { ...execution, principal });
+          const result = await service.callTool(name, args, { ...execution, principal, sessionHint });
           return toolResult(result);
         });
         return createdTask(task, era);
@@ -74,7 +81,7 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
       const requestId = typeof explicitId === 'string' && explicitId.length > 0 && explicitId.length <= 256 ? explicitId : randomUUID();
       try {
         return toolResult(await service.callTool(name, args, {
-          signal: context.mcpReq.signal, principal, requestId,
+          signal: context.mcpReq.signal, principal, requestId, sessionHint,
         }));
       } catch (error) {
         return toolErrorResult(error);

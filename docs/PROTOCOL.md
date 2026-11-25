@@ -44,3 +44,17 @@ Operations:
 - `extensions.uninstall`: args={extensionId}; chrome.management.uninstall. Chrome may require its own confirmation, no extra custom prompt.
 
 The extension options UI stores `serverUrl`, `deviceKey`, `browserLabel` in storage.local. Optional packaged bootstrap config may initialize these on first install; no private material is committed. A persistent native host can additionally supply config; it is not part of the working RPC data path.
+
+## Agent tab groups
+
+A `tabs.create` command can carry an optional top-level `sessionGroup: {id, label?}`.
+Only the extension interprets it. Older releases can still pass `args` directly to Chrome.
+A group is local to a Chrome window. Acquiring a lease on an existing tab leaves its group alone.
+`browser_tabs` create and `new_page` return a reusable `sessionId` alongside the tab and lease.
+
+The stdio client supplies a session identity automatically. For HTTP, pass a stable
+`X-Bezbrowser-Session-Id` header or `_meta["com.bezrabotnyi/sessionId"]`.
+The native GPTAdmin session header, MCP session header, or existing per-client ID can also identify the caller's session when forwarded.
+A shared stateless gateway can pass the first creation's returned `sessionId` on later creates.
+Separate conversations behind one shared credential otherwise have no common identity and start fresh groups.
+The optional `owner` field names the group. The opaque group key is scoped to the authenticated caller.

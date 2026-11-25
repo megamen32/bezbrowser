@@ -9,7 +9,7 @@ function rpcError(id, code, message) {
 
 /** A stdio connection forwards to the same daemon and durable owner as HTTP.
  * It does not construct another browser service or open a second task ledger. */
-export async function runStdio({ url, token, clientId = randomUUID(),
+export async function runStdio({ url, token, clientId = randomUUID(), sessionId = process.env.CODEX_THREAD_ID || randomUUID(),
   input = process.stdin, output = process.stdout, signal, fetchImpl = fetch }) {
   const endpoint = new URL(url);
   const pending = new Map();
@@ -63,7 +63,7 @@ export async function runStdio({ url, token, clientId = randomUUID(),
     const modern = typeof version === 'string' && version >= '2026-07-28';
     const headers = {
       'content-type': 'application/json', accept: 'application/json, text/event-stream',
-      authorization: `Bearer ${token}`, 'x-bezbrowser-client-id': clientId,
+      authorization: `Bearer ${token}`, 'x-bezbrowser-client-id': clientId, 'x-bezbrowser-session-id': sessionId,
       ...(version || legacyVersion ? { 'mcp-protocol-version': version ?? legacyVersion } : {}),
     };
     if (modern || message.method === 'server/discover') {
