@@ -226,3 +226,41 @@ test('an old create receipt survives an upgrade and fences a historical tab id',
   await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'BROWSER_RECONNECTED' });
   assert.equal(f.frames.filter(frame => frame.operation === 'tabs.create').length, 1);
 });
+
+test('claim, renewal, transfer and release track live session tabs on the existing lease channel', async t => {
+  const f = await fixture(t, async () => ({ tabId: 2 }));
+  const ctx = { principal: 'shared', sessionHint: 'one' };
+  const claim = (args, context = ctx) => f.service.callTool('browser_tab_claim', args, context);
+  const list = (sessionId, context = ctx) => f.service.callTool('browser_tabs', { action: 'list', sessionId }, context);
+  const release = lease => f.service.callTool('browser_tab_release', { tabId: lease.tabId, leaseId: lease.leaseId }, ctx);
+  const a = await claim({ tabId: 1 });
+  const renew = await claim({ tabId: 1, leaseId: a.leaseId });
+  assert.equal(a.sessionId, renew.sessionId);
+  const b = await f.service.callTool('new_page', { sessionId: a.sessionId }, ctx);
+  assert.deepEqual((await list(a.sessionId)).tabs.map(tab => tab.tabId), [1, 2]);
+  assert.equal((await list(a.sessionId, { principal: 'another' })).tabs.length, 0);
+  const moved = await claim({ tabId: 1, force: true }, { ...ctx, sessionHint: 'two' });
+  assert.notEqual(moved.sessionId, a.sessionId);
+  assert.deepEqual((await list(a.sessionId)).tabs.map(tab => tab.tabId), [2]);
+  assert.deepEqual((await list(moved.sessionId)).tabs.map(tab => tab.tabId), [1]);
+  const grants = f.frames.filter(frame => frame.type === 'lease' && frame.sessionGroup);
+  assert.equal(grants[0].sessionGroup.id, grants[1].sessionGroup.id);
+  assert.equal(grants[0].sessionGroup.id, grants[2].sessionGroup.id);
+  assert.notEqual(grants[0].sessionGroup.id, grants[3].sessionGroup.id);
+  await release(moved);
+  assert.equal((await list(moved.sessionId)).tabs.length, 0);
+  assert.ok(f.frames.some(frame => frame.type === 'lease' && frame.lease.expiresAt === 0));
+  await release(b.lease);
+  assert.equal((await list(a.sessionId)).tabs.length, 0);
+});
+
+test('a duplicate create after release cannot resurrect a lease or regroup its tab', async t => {
+  let created = 0;
+  const f = await fixture(t, async () => ({ tabId: ++created }));
+  const input = { action: 'create', requestId: 'original-create' };
+  const { lease } = await f.service.callTool('browser_tabs', input);
+  await f.service.callTool('browser_tab_release', { tabId: lease.tabId, leaseId: lease.leaseId });
+  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'LEASE_LOST' });
+  assert.equal(created, 1);
+  assert.deepEqual(f.service.store.list('test-browser'), []);
+});

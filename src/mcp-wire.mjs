@@ -6,7 +6,7 @@ import { TaskV1Schema, CreateTaskResultV1Schema } from '@modelcontextprotocol/ex
 
 export const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
 export const PROTOCOL_VERSION = '2026-07-28';
-export const SERVER_INFO = { name: 'bezbrowser-server-mcp', version: '0.3.0' };
+export const SERVER_INFO = { name: 'bezbrowser-server-mcp', version: '0.3.1' };
 
 export function taskCapability(context) {
   const entry = context?.mcpReq?.envelope?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS_EXTENSION];

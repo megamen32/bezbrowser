@@ -22,7 +22,7 @@ Cancel: `{type:'cancel', id, epoch}`. Cancellation is cooperative.
 Event: `{type:'event', epoch, event, data}`. Debugger events use event=`cdp`, data includes tabId, method, params. Detach and tab closure are explicit events.
 Never replay a command automatically after connection loss. An in-flight disconnect has unknown outcome. Replies use only their original socket and epoch.
 
-Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease}` updates it before sending commands. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
+Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease,sessionGroup?}` updates it before sending commands. The initial claim includes its session group. Renewals may omit it and keep the original group. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
 
 Operations:
 - `status`: runtime/version diagnostics, no page data.
@@ -49,8 +49,8 @@ The extension options UI stores `serverUrl`, `deviceKey`, `browserLabel` in stor
 
 A `tabs.create` command can carry an optional top-level `sessionGroup: {id, label?}`.
 Only the extension interprets it. Older releases can still pass `args` directly to Chrome.
-A group is local to a Chrome window. Acquiring a lease on an existing tab leaves its group alone.
-`browser_tabs` create and `new_page` return a reusable `sessionId` alongside the tab and lease.
+A group is local to a Chrome window. New and claimed tabs join the session group while the lease is active. Release, expiry or disconnect restores prior grouping when the tab still belongs to the managed group.
+`browser_tab_claim`, `browser_tabs` create and `new_page` return a reusable `sessionId`. Pass it to `browser_tabs` list for only that session’s current leases and tabs. A tab moved manually still belongs to the lease until release or expiry.
 
 The stdio client supplies a session identity automatically. For HTTP, pass a stable
 `X-Bezbrowser-Session-Id` header or `_meta["com.bezrabotnyi/sessionId"]`.

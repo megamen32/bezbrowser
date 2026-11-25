@@ -164,9 +164,9 @@ export class BrowserBridge extends EventEmitter {
     return this.connections.values().next().value;
   }
 
-  setLease(browserId, lease) {
+  setLease(browserId, lease, sessionGroup) {
     const c = this.resolve(browserId);
-    this.send(c, { type: 'lease', epoch: c.epoch, lease });
+    this.send(c, { type: 'lease', epoch: c.epoch, lease, ...(sessionGroup ? { sessionGroup } : {}) });
   }
 
   command({ browserId, operation, args = {}, lease, sessionGroup, signal, taskId, requestId, requestHash, principal = 'owner', timeoutMs }) {
