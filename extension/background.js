@@ -1,9 +1,14 @@
 import { createTransport } from './transport.js';
-import { forgetSessionGroup } from './session-groups.js';
+import { cleanupOtherEpochs, forgetSessionGroup, reconcileLeaseTab } from './session-groups.js';
+import { listenForLeaseExpiry } from './session-expiry.js';
 import { RECONNECT_ALARM } from './common.js';
 
 const transport = createTransport();
-const start = () => { void transport.start().catch(() => {}); };
+listenForLeaseExpiry(chrome, tabId => reconcileLeaseTab(chrome, tabId));
+// The previous worker's socket and its server leases ended with that worker.
+// Finish its visual cleanup before this worker can receive fresh lease grants.
+const recovered = cleanupOtherEpochs(chrome, null).catch(() => {});
+const start = () => { void recovered.then(() => transport.start()).catch(() => {}); };
 
 chrome.tabGroups?.onRemoved.addListener(group => { void forgetSessionGroup(chrome, group.id).catch(() => {}); });
 chrome.runtime.onStartup.addListener(start);
@@ -25,7 +30,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     respond(transport.getStatus()); return;
   }
   if (message?.type === 'bezbrowser.reconnect') {
-    transport.reconnect().then(respond, () => respond({ state: 'error' }));
+    recovered.then(() => transport.reconnect()).then(respond, () => respond({ state: 'error' }));
     return true;
   }
 });
