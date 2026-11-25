@@ -148,11 +148,15 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (bridge.resolve(connection.browserId) !== connection)
       fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect the current browser before continuing.', { dispatched: false });
     const requestId = options.requestId ?? args.requestId ?? context.requestId ?? randomUUID();
-    const requestHash = hash({ browserId: connection.browserId, operation, args, sessionGroup: options.sessionGroup, leaseId: lease?.leaseId, fence: lease?.fence });
+    const requestFields = { browserId: connection.browserId, operation, args, leaseId: lease?.leaseId, fence: lease?.fence };
+    const requestHash = hash({ ...requestFields, sessionGroup: options.sessionGroup });
     const principal = caller(context); const flightKey = `${principal}\0${requestId}`;
     const prior = store.commandFind(requestId, principal);
     if (prior) {
-      if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used for different arguments.', { commandId: prior.commandId });
+      // Releases before session groups hashed only Chrome's create arguments.
+      // Their durable receipts still fence retries, including across an upgrade.
+      const legacyCreate = operation === 'tabs.create' && prior.requestHash === hash(requestFields);
+      if (prior.requestHash !== requestHash && !legacyCreate) fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used for different arguments.', { commandId: prior.commandId });
       if (prior.status === 'completed') {
         if (operation === 'tabs.create' && prior.connectionEpoch !== connection.epoch)
           fail('BROWSER_RECONNECTED', 'This tab was created in an earlier connection. Its recorded tab ID cannot receive a new lease automatically. Inspect the current tabs and claim the intended tab.',

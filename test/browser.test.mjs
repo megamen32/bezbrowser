@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { createBrowserService } from '../src/browser.mjs';
@@ -212,4 +212,17 @@ test('tab sessions isolate callers, support stateless continuation, and preserve
   const before = await create(replay);
   assert.equal((await create(replay)).sessionId, before.sessionId);
   await assert.rejects(create({ ...replay, sessionId: 'different' }), { code: 'IDEMPOTENCY_CONFLICT' });
+});
+
+test('an old create receipt survives an upgrade and fences a historical tab id', async t => {
+  const f = await fixture(t, async () => ({ tabId: 41 }));
+  const input = { action: 'create', requestId: 'from-0.2' };
+  await f.service.callTool('browser_tabs', input);
+  const oldHash = createHash('sha256').update(JSON.stringify({
+    args: { active: false, url: 'about:blank' }, browserId: 'test-browser', operation: 'tabs.create',
+  })).digest('hex');
+  f.service.store.db.prepare('UPDATE commands SET request_hash=? WHERE request_id=?').run(oldHash, input.requestId);
+  await f.connect('after-upgrade');
+  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'BROWSER_RECONNECTED' });
+  assert.equal(f.frames.filter(frame => frame.operation === 'tabs.create').length, 1);
 });
