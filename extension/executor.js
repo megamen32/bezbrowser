@@ -1,4 +1,5 @@
 import { ExecutorError } from './common.js';
+import { createSessionTab } from './session-groups.js';
 
 const TAB_OPERATIONS = new Set([
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -24,6 +25,7 @@ function metadata(tab) {
   return {
     tabId: tab.id, windowId: tab.windowId, title: tab.title, url: tab.url,
     active: Boolean(tab.active), incognito: Boolean(tab.incognito),
+    ...(Number.isInteger(tab.groupId) ? { groupId: tab.groupId } : {}),
   };
 }
 function short(value, limit = 2000) {
@@ -350,10 +352,12 @@ export function createExecutor({ chrome, now = Date.now,
       case 'tabs.list':
         result = (await chrome.tabs.query(args)).map(metadata);
         break;
-      case 'tabs.create':
-        guard(command, connection, false);
-        result = metadata(await chrome.tabs.create({ ...args, active: args.active ?? false }));
+      case 'tabs.create': {
+        const { tab, groupingError } = await createSessionTab(chrome, { ...args, active: args.active ?? false },
+          command.sessionGroup, () => guard(command, connection, false));
+        result = { ...metadata(tab), ...(groupingError ? { groupingError } : {}) };
         break;
+      }
       case 'tabs.update':
         guard(command, connection, true);
         result = metadata(await chrome.tabs.update(args.tabId, args.update ?? {}));

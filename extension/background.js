@@ -1,9 +1,11 @@
 import { createTransport } from './transport.js';
+import { forgetSessionGroup } from './session-groups.js';
 import { RECONNECT_ALARM } from './common.js';
 
 const transport = createTransport();
 const start = () => { void transport.start().catch(() => {}); };
 
+chrome.tabGroups?.onRemoved.addListener(group => { void forgetSessionGroup(chrome, group.id).catch(() => {}); });
 chrome.runtime.onStartup.addListener(start);
 chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onExtensionLoaded?.addListener(start);
