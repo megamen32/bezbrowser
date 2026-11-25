@@ -52,7 +52,7 @@ Only the extension interprets it. Older releases can still pass `args` directly 
 A group is local to a Chrome window. New and claimed tabs join the session group while the lease is active. Release, expiry or disconnect restores prior grouping when the tab still belongs to the managed group.
 `browser_tab_claim`, `browser_tabs` create and `new_page` return a reusable `sessionId`. Pass it to `browser_tabs` list for only that session’s current leases and tabs. A tab moved manually still belongs to the lease until release or expiry.
 
-The stdio client supplies a session identity automatically. For HTTP, pass a stable
+A dedicated stdio client supplies a session identity automatically. The shared GPTAdmin stdio child keeps its credential namespace and starts a fresh visual session for each first acquisition. For HTTP, pass a stable
 `X-Bezbrowser-Session-Id` header or `_meta["com.bezrabotnyi/sessionId"]`.
 The native GPTAdmin session header, MCP session header, or existing per-client ID can also identify the caller's session when forwarded.
 A shared stateless gateway can pass the first creation's returned `sessionId` on later creates.

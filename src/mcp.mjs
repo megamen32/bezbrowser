@@ -56,10 +56,12 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
       validateArguments(tool, args);
       const meta = request.params._meta;
       const headers = requestInfo?.headers;
+      const sharedClient = headers?.get('x-bezbrowser-session-mode') === 'shared' ||
+        meta?.['io.modelcontextprotocol/clientInfo']?.name === 'shellmcp-go';
       const sessionHint = [
         meta?.['com.bezrabotnyi/sessionId'],
         headers?.get('x-bezbrowser-session-id'), headers?.get('x-gptadmin-native-session-id'),
-        headers?.get('mcp-session-id'), headers?.get('x-bezbrowser-client-id'),
+        ...(!sharedClient ? [headers?.get('mcp-session-id'), headers?.get('x-bezbrowser-client-id')] : []),
       ].find(id => typeof id === 'string' && id.length > 0 && id.length <= 256);
       const eligible = taskEligible(tool);
       const legacyTaskRequested = era === 'legacy' && request.params.task !== undefined;

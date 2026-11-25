@@ -16,6 +16,7 @@ export async function runStdio({ url, token, clientId = randomUUID(), sessionId 
   const jobs = new Set();
   let closing = false;
   let legacyVersion;
+  let sharedClient = false;
   const lines = createInterface({ input, crlfDelay: Infinity, terminal: false });
   const write = message => {
     if (!closing && !output.destroyed) output.write(`${JSON.stringify(message)}\n`);
@@ -59,11 +60,18 @@ export async function runStdio({ url, token, clientId = randomUUID(), sessionId 
     }
     const controller = new AbortController();
     if (key !== undefined) pending.set(key, controller);
-    const version = message.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+    const meta = message.params?._meta;
+    const version = meta?.['io.modelcontextprotocol/protocolVersion'];
+    if (message.method === 'initialize' || message.method === 'server/discover') {
+      const info = message.params?.clientInfo ?? meta?.['io.modelcontextprotocol/clientInfo'];
+      // GPTAdmin multiplexes unrelated callers onto this one stdio child.
+      sharedClient = info?.name === 'shellmcp-go';
+    }
     const modern = typeof version === 'string' && version >= '2026-07-28';
     const headers = {
       'content-type': 'application/json', accept: 'application/json, text/event-stream',
-      authorization: `Bearer ${token}`, 'x-bezbrowser-client-id': clientId, 'x-bezbrowser-session-id': sessionId,
+      authorization: `Bearer ${token}`, 'x-bezbrowser-client-id': clientId,
+      ...(sharedClient ? { 'x-bezbrowser-session-mode': 'shared' } : { 'x-bezbrowser-session-id': sessionId }),
       ...(version || legacyVersion ? { 'mcp-protocol-version': version ?? legacyVersion } : {}),
     };
     if (modern || message.method === 'server/discover') {
