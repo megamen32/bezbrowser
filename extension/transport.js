@@ -169,7 +169,7 @@ export function createTransport({
     if (message.type === 'pong') return;
     if (message.type === 'lease') {
       if (message.epoch !== context.epoch) return;
-      executor.updateLease(context.connection, message.lease);
+      executor.updateLease(context.connection, message.lease, message.sessionGroup);
       return;
     }
     if (message.type === 'cancel') {

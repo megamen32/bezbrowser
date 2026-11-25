@@ -1,6 +1,7 @@
 import { ExecutorError } from './common.js';
 import { cursorExpression } from './cursor.js';
-import { createSessionTab } from './session-groups.js';
+import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
+  rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 const TAB_OPERATIONS = new Set([
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -93,6 +94,10 @@ export function createExecutor({ chrome, now = Date.now,
   let latestConnection;
   let disposed = false;
 
+  function groupUpdate(work) {
+    void work.catch(error => emit('tab.group.error', { message: error.message }));
+  }
+
   function emit(event, data) {
     const connection = latestConnection;
     if (connection?.isActive()) connection.emit(event, data);
@@ -112,6 +117,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (runner?.pendingNative) interrupt(runner, 'DEBUGGER_DETACHED', 'Chrome detached the debugger.', true);
     emit('debugger.detached', { tabId: source.tabId, reason });
   };
+  const onCreated = tab => groupUpdate(rememberNativeChild(chrome, tab));
   const onRemoved = (id, info) => {
     attached.delete(id);
     focusInitialized.delete(id);
@@ -121,6 +127,7 @@ export function createExecutor({ chrome, now = Date.now,
     const runner = runningTabs.get(id);
     if (runner?.pendingNative) interrupt(runner, 'TAB_CLOSED', 'The tab was closed.', true);
     latestConnection?.leases.delete(id);
+    groupUpdate(removeLeaseTab(chrome, id));
     emit('tab.closed', { tabId: id, ...info });
   };
   const onReplaced = (addedTabId, removedTabId) => {
@@ -132,10 +139,12 @@ export function createExecutor({ chrome, now = Date.now,
     const runner = runningTabs.get(removedTabId);
     if (runner?.pendingNative) interrupt(runner, 'TAB_REPLACED', 'Chrome replaced the tab.', true);
     latestConnection?.leases.delete(removedTabId);
+    groupUpdate(removeLeaseTab(chrome, removedTabId, addedTabId));
     emit('tab.replaced', { addedTabId, removedTabId });
   };
   chrome.debugger.onEvent.addListener(onDebuggerEvent);
   chrome.debugger.onDetach.addListener(onDetach);
+  chrome.tabs.onCreated?.addListener(onCreated);
   chrome.tabs.onRemoved.addListener(onRemoved);
   chrome.tabs.onReplaced?.addListener(onReplaced);
 
@@ -144,6 +153,7 @@ export function createExecutor({ chrome, now = Date.now,
     const connection = { epoch, isActive, emit: emitEvent, leases: new Map(), cancelled: new Set(),
       runners: new Map(), disconnected: false };
     latestConnection = connection;
+    groupUpdate(cleanupOtherEpochs(chrome, epoch));
     return connection;
   }
 
@@ -194,6 +204,7 @@ export function createExecutor({ chrome, now = Date.now,
   function disconnect(connection) {
     if (!connection || connection.disconnected) return;
     connection.disconnected = true;
+    groupUpdate(cleanupClosedEpoch(chrome, connection.epoch));
     for (const runner of connection.runners.values()) {
       interrupt(runner, 'STALE_EPOCH', 'The browser connection ended.');
     }
@@ -204,7 +215,7 @@ export function createExecutor({ chrome, now = Date.now,
     interrupt(connection.runners.get(id), 'CANCELLED', 'Cancellation was requested.');
   }
 
-  function updateLease(connection, lease) {
+  function updateLease(connection, lease, sessionGroup) {
     if (connection.disconnected || connection !== latestConnection || !connection.isActive()) return false;
     const id = tabId(lease?.tabId);
     if (typeof lease.leaseId !== 'string' || !lease.leaseId ||
@@ -217,6 +228,7 @@ export function createExecutor({ chrome, now = Date.now,
       (lease.fence === previous.fence && (lease.leaseId !== previous.leaseId ||
         (previous.expiresAt === 0 && lease.expiresAt !== 0))))) return false;
     connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt });
+    groupUpdate(applyGroupLease(chrome, connection.epoch, lease, sessionGroup, now));
     return true;
   }
 
@@ -367,11 +379,12 @@ export function createExecutor({ chrome, now = Date.now,
           activeLeases: [...connection.leases.values()].filter(lease => lease.expiresAt > now()).length };
         break;
       case 'tabs.list':
+        await waitForLeaseGroups(chrome);
         result = (await chrome.tabs.query(args)).map(metadata);
         break;
       case 'tabs.create': {
         const { tab, groupingError } = await createSessionTab(chrome, { ...args, active: args.active ?? false },
-          command.sessionGroup, () => guard(command, connection, false));
+          command.sessionGroup, () => guard(command, connection, false), connection.epoch);
         result = { ...metadata(tab), ...(groupingError ? { groupingError } : {}) };
         break;
       }
@@ -576,6 +589,7 @@ export function createExecutor({ chrome, now = Date.now,
     disposed = true;
     chrome.debugger.onEvent.removeListener(onDebuggerEvent);
     chrome.debugger.onDetach.removeListener(onDetach);
+    chrome.tabs.onCreated?.removeListener(onCreated);
     chrome.tabs.onRemoved.removeListener(onRemoved);
     chrome.tabs.onReplaced?.removeListener(onReplaced);
   }
