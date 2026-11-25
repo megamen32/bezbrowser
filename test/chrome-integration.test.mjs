@@ -86,6 +86,41 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     const clicked=(await call('browser_evaluate',{...argsA,expression:'document.body.dataset.clicked'})).structuredContent;
     assert.ok(JSON.stringify(clicked).includes('yes'));
     await call('browser_cdp',{...argsA,method:'Runtime.evaluate',params:{expression:'document.querySelector("#remove").remove(); !document.querySelector("#remove")',returnByValue:true}});
+    // These tools run through the same real WSS extension and exclusive lease.
+    await call('browser_evaluate',{...argsA,expression:`(() => {
+      document.body.insertAdjacentHTML('beforeend','<div style="height:2400px"></div><p id="attention" style="outline: 1px solid black">Selected fixture text</p>');
+      window.scrollTo(0,0);
+      document.activeElement.blur();
+      const range=document.createRange(); range.selectNodeContents(document.querySelector('#attention'));
+      getSelection().removeAllRanges(); getSelection().addRange(range);
+    })()`});
+    const selection=(await call('browser_selection',argsA)).structuredContent;
+    assert.equal(selection.text,'Selected fixture text');
+    assert.equal(selection.source,'document');
+    const snapshot=(await call('browser_snapshot',argsA)).structuredContent;
+    assert.ok(snapshot.nodes.some(node=>node.name==='Selected fixture text'));
+    const scroll=(await call('browser_scroll',{...argsA,selector:'#attention'})).structuredContent;
+    assert.equal(scroll.inViewport,true);
+    const highlighted=(await call('browser_highlight',{...argsA,selector:'#attention',durationMs:1000})).structuredContent;
+    assert.equal(highlighted.inViewport,true);
+    const animated=(await call('browser_evaluate',{...argsA,expression:`document.querySelector('#attention').getAnimations().length`})).structuredContent;
+    assert.equal(animated.result.value,1);
+    await waitFor(async()=> {
+      const r=(await call('browser_evaluate',{...argsA,expression:`document.querySelector('#attention').getAnimations().length === 0 && document.querySelector('#attention').style.outline === 'black solid 1px'`})).structuredContent;
+      return r.result.value;
+    });
+    await call('browser_evaluate',{...argsA,expression:`(() => {const el=document.querySelector('#value');el.focus();el.setSelectionRange(0,5)})()`});
+    const inputSelection=(await call('browser_selection',argsA)).structuredContent;
+    assert.equal(inputSelection.text,'value');
+    assert.equal(inputSelection.source,'input');
+    await call('browser_evaluate',{...argsA,expression:`(() => {const el=document.querySelector('#value');el.type='password';el.focus();el.select()})()`});
+    assert.equal((await call('browser_selection',argsA)).structuredContent.text,'');
+    for (const [name,extra] of [['browser_highlight',{selector:'#attention'}],['browser_scroll',{selector:'#attention'}],['browser_selection',{}]]) {
+      const foreign=await rpc('tools/call',{name,arguments:{browserId,...argsA,...extra}},'agent-b');
+      assert.equal(foreign.isError,true); assert.match(JSON.stringify(foreign),/LEASE_REQUIRED/);
+    }
+    const missing=await rpc('tools/call',{name:'browser_scroll',arguments:{browserId,...argsA,selector:'#nonexistent'}});
+    assert.equal(missing.isError,true); assert.match(JSON.stringify(missing),/Selector did not match/);
     const screenshot=await call('browser_screenshot',argsA);
     const image=screenshot.content.find(x=>x.type==='image');assert.equal(image.mimeType,'image/png');assert.equal(Buffer.from(image.data,'base64').subarray(1,4).toString(),'PNG');
     const extensions=(await call('browser_extensions',{action:'list'})).structuredContent;

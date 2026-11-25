@@ -81,3 +81,14 @@ BEZBROWSER_CHROME=/absolute/path/to/chromium node --test test/chrome-integration
 Результаты проверки фоновых снимков и известная особенность Chromium 153 описаны в [docs/CHROME_SCREENSHOTS.md](docs/CHROME_SCREENSHOTS.md). Эмуляция фокуса относится к отдельному target и не переключает активную вкладку браузера.
 
 Контракт внутреннего транспорта: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## UI attention tools
+
+Use `browser_snapshot` to inspect the leased tab's accessibility tree and document context.
+The following tools use the same tabId / leaseId (and optional browserId) as existing browser calls:
+
+- `browser_highlight({tabId, leaseId, selector, durationMs?})` — highlight a CSS selector temporarily (default 3000 ms); does not click, focus or scroll.
+- `browser_scroll({tabId, leaseId, selector})` — scroll the element into view without clicking or focusing.
+- `browser_selection({tabId, leaseId})` — selected text (up to 16384 characters), including focused text inputs and textareas, excluding passwords.
+
+The selector tools return the element's viewport rectangle and whether it intersects the viewport. They target the main document; use the existing evaluate/CDP tools for frame-specific or shadow DOM targets. A CSS selector can be obtained with the existing browser evaluation tool. The highlight is a temporary Web Animation with no permanent inline style changes. The extension does not need updating.

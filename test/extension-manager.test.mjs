@@ -56,7 +56,9 @@ test('direct browser and installed-extension control works with no native execut
   assert.equal(profiles.browsersWithoutNativeExecutor[0].browserId, 'remote-browser');
   assert.equal((await service.callTool('browser_extensions', { action: 'list' })).extensions[0].id, extensionId);
   await assert.rejects(service.callTool('browser_extensions', { action: 'install', source: '/package' }), { code: 'NATIVE_EXECUTOR_UNAVAILABLE' });
-  assert.equal(service.toolDefinitions().length, 23);
+  assert.equal(service.toolDefinitions().length, 26);
+  for (const name of ['browser_snapshot', 'browser_highlight', 'browser_scroll', 'browser_selection'])
+    assert.ok(service.toolDefinitions().some(tool => tool.name === name));
 });
 
 test('native install is idempotent per principal, including concurrent requests and changed arguments', async t => {

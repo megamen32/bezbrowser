@@ -160,3 +160,25 @@ test('retrying a completed tab creation cannot lease a reused tab ID in a new co
   assert.equal(creates, 1);
   assert.equal(f.service.store.owned('test-browser', 7, 'a'), null);
 });
+
+
+test('UI attention tools use the existing evaluate bridge and enforce the same lease', async t => {
+  const seen=[];
+  const f=await fixture(t, async frame=>{
+    seen.push(frame);
+    return {result:{value:{fixture:true}}};
+  });
+  const lease=await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  const args={tabId:1,leaseId:lease.leaseId};
+  for (const [name,extra] of [['browser_highlight',{selector:'#target',durationMs:1000}],['browser_scroll',{selector:'#target'}],['browser_selection',{}]]) {
+    await assert.rejects(f.service.callTool(name,{...args,...extra},{principal:'b'}),{code:'LEASE_REQUIRED'});
+    assert.deepEqual(await f.service.callTool(name,{...args,...extra},{principal:'a'}),{fixture:true});
+  }
+  assert.deepEqual(seen.map(frame=>frame.operation),['evaluate','evaluate','evaluate']);
+  assert.match(seen[0].args.expression,/el\.animate/);
+  assert.match(seen[1].args.expression,/scrollIntoView/);
+  assert.match(seen[2].args.expression,/getSelection/);
+  assert.ok(seen.every(frame=>frame.args.tabId===1));
+  await assert.rejects(f.service.callTool('browser_highlight',{...args,selector:'#target',durationMs:10001},{principal:'a'}),{code:'INVALID_DURATION'});
+  await assert.rejects(f.service.callTool('browser_scroll',{...args,selector:''},{principal:'a'}),{code:'INVALID_SELECTOR'});
+});

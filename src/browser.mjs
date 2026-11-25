@@ -30,6 +30,13 @@ const definitions = [
   }, ['tabId'])),
   tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
   tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
+  tool('browser_highlight', 'Temporarily highlight a CSS selector in the owned tab main document without scrolling or clicking.', tabSchema({
+    selector: { type: 'string', minLength: 1 }, durationMs: { type: 'integer', minimum: 100, maximum: 10000, default: 3000 },
+  }, ['selector'])),
+  tool('browser_scroll', 'Scroll a CSS selector in the owned tab main document into view without clicking or focusing it.', tabSchema({
+    selector: { type: 'string', minLength: 1 },
+  }, ['selector'])),
+  tool('browser_selection', 'Read the selected text in the owned tab main document, including focused text inputs and textareas (excluding passwords).', tabSchema(), true),
   tool('browser_screenshot', 'Capture the owned tab through CDP, including background tabs.', tabSchema({
     format: { type: 'string', enum: ['png', 'jpeg', 'webp'], default: 'png' }, quality: { type: 'integer', minimum: 0, maximum: 100 }, fullPage: { type: 'boolean' },
   }), true),
@@ -243,6 +250,39 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       return profileOperation(connection.browserId, () => dispatch(connection, operation,
         { ...(args.extensionId ? { extensionId: args.extensionId } : {}), ...(['enable','disable'].includes(args.action) ? { enabled: args.action === 'enable' } : {}) },
         context, undefined, { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs }));
+    }
+    // UI attention tools reuse the existing leased evaluate operation. No extension upgrade is needed.
+    if (['browser_highlight', 'browser_scroll', 'browser_selection'].includes(name)) {
+      let expression;
+      if (name === 'browser_selection') {
+        expression = `(() => {
+          const el = document.activeElement;
+          const isInput = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+          if (isInput && el.type === 'password') return { text: '', source: 'none', truncated: false };
+          const input = isInput && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number';
+          const text = input ? el.value.slice(el.selectionStart, el.selectionEnd) : (getSelection()?.toString() ?? '');
+          return { text: text.slice(0, 16384), source: text ? (input ? 'input' : 'document') : 'none', truncated: text.length > 16384 };
+        })()`;
+      } else {
+        if (typeof args.selector !== 'string' || !args.selector.trim()) fail('INVALID_SELECTOR', 'Supply a CSS selector.');
+        const duration = args.durationMs ?? 3000;
+        if (name === 'browser_highlight' && (!Number.isInteger(duration) || duration < 100 || duration > 10000))
+          fail('INVALID_DURATION', 'durationMs must be an integer between 100 and 10000.');
+        const action = name === 'browser_scroll'
+          ? "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+          : `el.animate([{outline:'3px solid #a855f7',outlineOffset:'3px'},{outline:'3px solid #a855f7',outlineOffset:'3px'}], {duration:${duration},fill:'none'});`;
+        expression = `(() => {
+          const el = document.querySelector(${JSON.stringify(args.selector)});
+          if (!el) throw new Error('Selector did not match an element');
+          if (!el.getClientRects().length) throw new Error('Element has no rendered box');
+          ${action}
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height,
+            inViewport: r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight };
+        })()`;
+      }
+      const result = await withLease(connection, args, context, 'evaluate', { expression, awaitPromise: false });
+      return result.result.value;
     }
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };
