@@ -164,12 +164,12 @@ export class BrowserBridge extends EventEmitter {
     return this.connections.values().next().value;
   }
 
-  setLease(browserId, lease) {
+  setLease(browserId, lease, sessionGroup) {
     const c = this.resolve(browserId);
-    this.send(c, { type: 'lease', epoch: c.epoch, lease });
+    this.send(c, { type: 'lease', epoch: c.epoch, lease, ...(sessionGroup ? { sessionGroup } : {}) });
   }
 
-  command({ browserId, operation, args = {}, lease, signal, taskId, requestId, requestHash, principal = 'owner', timeoutMs }) {
+  command({ browserId, operation, args = {}, lease, sessionGroup, signal, taskId, requestId, requestHash, principal = 'owner', timeoutMs }) {
     if (signal?.aborted) return Promise.reject(new BrowserError('ABORTED', 'Operation was cancelled before dispatch.', { dispatched: false }));
     const connection = this.resolve(browserId);
     const id = randomUUID(); const duration = timeoutMs ?? this.requestTimeoutMs;
@@ -202,7 +202,7 @@ export class BrowserBridge extends EventEmitter {
         }, duration);
         timer.unref(); signal?.addEventListener('abort', abort, { once: true });
         if (signal?.aborted) { abort(); return; }
-        this.send(connection, { type: 'command', id, epoch: connection.epoch, operation, args, lease, deadline: Date.now() + duration });
+        this.send(connection, { type: 'command', id, epoch: connection.epoch, operation, args, lease, ...(sessionGroup ? { sessionGroup } : {}), deadline: Date.now() + duration });
         sent = true;
       } catch (error) { finish(undefined, error); }
     });

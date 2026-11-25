@@ -5,6 +5,8 @@ import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
 
 const browserProperty = { browserId: { type: 'string', description: 'Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.' } };
+const sessionIdProperty = { type: 'string', minLength: 1, maxLength: 256,
+  description: 'Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session’s live tabs.' };
 const leaseProperties = { ...browserProperty,
   tabId: { type: 'integer', minimum: 0, description: 'Exact tab ID returned by browser_tabs.' },
   leaseId: { type: 'string', description: 'Opaque lease returned by browser_tab_claim or browser_tabs create.' },
@@ -21,12 +23,13 @@ const definitions = [
   tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
     ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },
     url: { type: 'string' }, active: { type: 'boolean', default: false }, windowId: { type: 'integer' },
-    owner: { type: 'string', description: 'Human-readable agent/run label, not an authentication credential.' },
+    sessionId: sessionIdProperty,
+    owner: { type: 'string', description: 'Optional human-readable agent/run label for the tab group and lease.' },
     update: { type: 'object', additionalProperties: true }, ttlMs: { type: 'integer', minimum: 1000 },
   })),
   tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
     ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
-    owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000, default: 300000 }, force: { type: 'boolean', default: false },
+    sessionId: sessionIdProperty, owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000, default: 300000 }, force: { type: 'boolean', default: false },
   }, ['tabId'])),
   tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
   tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
@@ -80,7 +83,7 @@ const definitions = [
   tool('browser_command_status', 'Read a durable execution receipt. An unknown outcome is never automatically replayed.', schema({ commandId: { type: 'string' } }, ['commandId']), true),
   tool('list_pages', 'List browser tabs. Compatibility alias for browser_tabs list.', schema(browserProperty), true),
   tool('new_page', 'Create a tab and return its exclusive lease. Compatibility alias for browser_tabs create.', schema({
-    ...browserProperty, url: { type: 'string' }, active: { type: 'boolean', default: false }, owner: { type: 'string' },
+    ...browserProperty, url: { type: 'string' }, active: { type: 'boolean', default: false }, owner: { type: 'string' }, sessionId: sessionIdProperty,
   })),
   tool('close_page', 'Close the explicitly owned tab.', tabSchema()),
   tool('navigate_page', 'Navigate the explicitly owned tab.', tabSchema({ url: { type: 'string' } }, ['url'])),
@@ -93,6 +96,14 @@ const stable = value => Array.isArray(value) ? value.map(stable) : value && type
   ? Object.fromEntries(Object.keys(value).sort().map(k => [k, stable(value[k])])) : value;
 const hash = value => createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
 
+// A shared bearer alone cannot distinguish sessions on a stateless gateway.
+function tabSession(args, context, requestId) {
+  const principal = context.principal || 'owner';
+  const sessionId = args.sessionId ?? hash([principal, context.sessionHint || requestId]).slice(0, 32);
+  return { sessionId, sessionGroup: { id: hash([principal, sessionId]),
+    ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
+}
+
 export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 60000, extensionProfiles = [], bridge: suppliedBridge }) {
   const store = new LeaseStore(stateDir);
   // A fresh server must never reuse tab IDs from an unobserved Chrome incarnation.
@@ -100,13 +111,35 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   const bridge = suppliedBridge ?? new BrowserBridge({ deviceKey, requestTimeoutMs,
     onCommand: command => store.commandStart(command), onOutcome: (id, result, error) => store.commandFinish(id, result, error) });
   const queues = new Map(); const profileGates = new Map(); const inFlight = new Map();
-  bridge.on('disconnected', connection => store.revokeBrowser(connection.browserId));
+  // Visual session membership lives only for the current browser connection.
+  // LeaseStore remains authoritative for fences, expiry and access.
+  const tabSessions = new Map();
+  function publishLease(connection, lease, session) {
+    let tabs = tabSessions.get(connection.browserId);
+    if (!tabs) {
+      tabs = new Map();
+      tabSessions.set(connection.browserId, tabs);
+    }
+    const existing = tabs.get(lease.tabId);
+    if (existing?.fence === lease.fence) session = existing.session;
+    tabs.set(lease.tabId, { fence: lease.fence, session });
+    bridge.setLease(connection.browserId, lease, session.sessionGroup);
+    return session.sessionId;
+  }
+  function forgetTab(browserId, tabId) {
+    tabSessions.get(browserId)?.delete(tabId);
+    store.revokeTab(browserId, tabId);
+  }
+  bridge.on('disconnected', connection => {
+    tabSessions.delete(connection.browserId);
+    store.revokeBrowser(connection.browserId);
+  });
   bridge.on('browserEvent', event => {
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
-      const id = event.data?.tabId; if (Number.isSafeInteger(id)) store.revokeTab(event.browserId, id);
+      const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
     if (event.event === 'tab.replaced' && Number.isSafeInteger(event.data?.removedTabId))
-      store.revokeTab(event.browserId, event.data.removedTabId);
+      forgetTab(event.browserId, event.data.removedTabId);
   });
 
   function enqueue(key, run) {
@@ -137,11 +170,15 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (bridge.resolve(connection.browserId) !== connection)
       fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect the current browser before continuing.', { dispatched: false });
     const requestId = options.requestId ?? args.requestId ?? context.requestId ?? randomUUID();
-    const requestHash = hash({ browserId: connection.browserId, operation, args, leaseId: lease?.leaseId, fence: lease?.fence });
+    const requestFields = { browserId: connection.browserId, operation, args, leaseId: lease?.leaseId, fence: lease?.fence };
+    const requestHash = hash({ ...requestFields, sessionGroup: options.sessionGroup });
     const principal = caller(context); const flightKey = `${principal}\0${requestId}`;
     const prior = store.commandFind(requestId, principal);
     if (prior) {
-      if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used for different arguments.', { commandId: prior.commandId });
+      // Releases before session groups hashed only Chrome's create arguments.
+      // Their durable receipts still fence retries, including across an upgrade.
+      const legacyCreate = operation === 'tabs.create' && prior.requestHash === hash(requestFields);
+      if (prior.requestHash !== requestHash && !legacyCreate) fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used for different arguments.', { commandId: prior.commandId });
       if (prior.status === 'completed') {
         if (operation === 'tabs.create' && prior.connectionEpoch !== connection.epoch)
           fail('BROWSER_RECONNECTED', 'This tab was created in an earlier connection. Its recorded tab ID cannot receive a new lease automatically. Inspect the current tabs and claim the intended tab.',
@@ -154,7 +191,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     const timeoutMs = options.timeoutMs ?? args.timeoutMs ?? requestTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) fail('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.');
-    const work = bridge.command({ browserId: connection.browserId, operation, args, lease,
+    const work = bridge.command({ browserId: connection.browserId, operation, args, lease, sessionGroup: options.sessionGroup,
       signal: context.signal, principal, taskId: context.taskId, requestId, requestHash, timeoutMs });
     inFlight.set(flightKey, work);
     try { return await work; } finally { if (inFlight.get(flightKey) === work) inFlight.delete(flightKey); }
@@ -215,31 +252,52 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       if (!Array.isArray(list) || !list.some(tab => (tab.tabId ?? tab.id) === args.tabId)) fail('TAB_NOT_FOUND', 'The requested tab is not in this connected browser.', { tabId: args.tabId });
       if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
       const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
-      bridge.setLease(connection.browserId, lease); return lease;
+      const session = tabSession(args, context, context.requestId ?? randomUUID());
+      return { ...lease, sessionId: publishLease(connection, lease, session) };
     }, { waitForTabs: false });
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
+      tabSessions.get(connection.browserId)?.delete(lease.tabId);
       bridge.setLease(connection.browserId, lease); return { released: true, browserId: lease.browserId, tabId: lease.tabId, fence: lease.fence };
     }
     if (name === 'browser_tabs') {
       const action = args.action || 'list';
-      if (action === 'list') return { browserId: connection.browserId, tabs: await dispatch(connection, 'tabs.list', {}, context, undefined,
-        { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs }), leases: store.list(connection.browserId) };
+      if (action === 'list') {
+        const tabs = await dispatch(connection, 'tabs.list', {}, context, undefined,
+          { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs });
+        let leases = store.list(connection.browserId);
+        if (!args.sessionId) return { browserId: connection.browserId, tabs, leases };
+        const { sessionGroup } = tabSession(args, context);
+        const membership = tabSessions.get(connection.browserId);
+        leases = leases.filter(lease => {
+          const record = membership?.get(lease.tabId);
+          return record?.fence === lease.fence && record.session.sessionGroup.id === sessionGroup.id;
+        });
+        const ids = new Set(leases.map(lease => lease.tabId));
+        return { browserId: connection.browserId, tabs: tabs.filter(tab => ids.has(tab.tabId ?? tab.id)), leases };
+      }
       if (action === 'create') return profileOperation(connection.browserId, async () => {
+        const requestId = args.requestId ?? context.requestId ?? randomUUID();
+        const { sessionId, sessionGroup } = tabSession(args, context, requestId);
+        const replay = store.commandFind(requestId, caller(context))?.status === 'completed';
         const result = await dispatch(connection, 'tabs.create', { url: args.url || 'about:blank', active: args.active ?? false,
           ...(args.windowId !== undefined ? { windowId: args.windowId } : {}) }, context, undefined,
-          { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs });
+          { requestId, sessionGroup, timeoutMs: args.timeoutMs });
         if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected after tab creation. Inspect tabs before continuing.');
         const tabId = result.tabId ?? result.id;
-        const lease = store.owned(connection.browserId, tabId, caller(context)) ??
-          store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs });
-        bridge.setLease(connection.browserId, lease);
-        return { browserId: connection.browserId, tab: result, lease };
+        const owned = store.owned(connection.browserId, tabId, caller(context));
+        const current = tabSessions.get(connection.browserId)?.get(tabId);
+        if (replay && (!owned || current?.fence !== owned.fence || current.session.sessionGroup.id !== sessionGroup.id)) {
+          fail('LEASE_LOST', 'This tab was previously created and its lease has ended or changed. Claim it explicitly to resume.', { tabId });
+        }
+        const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs });
+        const activeSession = publishLease(connection, lease, { sessionId, sessionGroup });
+        return { browserId: connection.browserId, tab: result, lease, sessionId: activeSession };
       });
       if (action === 'update') return withLease(connection, args, context, 'tabs.update', { update: args.update || { ...(args.url ? { url: args.url } : {}), ...(args.active !== undefined ? { active: args.active } : {}) } });
       if (action === 'close') {
         const result = await withLease(connection, args, context, 'tabs.close', {});
-        store.revokeTab(connection.browserId, args.tabId); return result;
+        forgetTab(connection.browserId, args.tabId); return result;
       }
       fail('INVALID_ACTION', 'Unsupported tabs action.');
     }

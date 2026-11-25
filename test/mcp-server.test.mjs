@@ -49,6 +49,7 @@ async function fixture(t) {
     return instance;
   }
   async function connectExtension() {
+    let nextTabId = 1;
     extension = new WebSocket(url.replace('http:', 'ws:').replace('/mcp', '/bridge'));
     await new Promise((resolve, reject) => {
       extension.on('error', reject);
@@ -60,6 +61,7 @@ async function fixture(t) {
         } else if (frame.type === 'welcome') resolve();
         else if (frame.type === 'command') {
           const result = frame.operation === 'tabs.list' ? [{ tabId: 1, url: 'https://example.com' }]
+            : frame.operation === 'tabs.create' ? { tabId: ++nextTabId }
             : frame.operation === 'screenshot' ? { data: 'aW1hZ2U=' } : { value: 42 };
           extension.send(JSON.stringify({ type: 'result', id: frame.id, epoch: frame.epoch, result }));
         } else if (frame.type === 'ping') extension.send(JSON.stringify({ type: 'pong', id: frame.id }));
@@ -152,4 +154,17 @@ test('a duplicate start fails before invalidating the existing daemon state', as
   const f = await fixture(t);
   await assert.rejects(startServer({ ...f.config, port: f.server.address.port }), { code: 'EADDRINUSE' });
   assert.equal((await fetch(new URL('/health', f.url))).status, 200);
+});
+
+test('a shared GPTAdmin stdio child keeps unrelated chats apart on their first call', async t => {
+  const f = await fixture(t);
+  await f.connectExtension();
+  const hub = await f.client('shellmcp-go', { stdio: true });
+  const create = async args => (await hub.callTool({ name: 'new_page', arguments: args })).structuredContent;
+  const first = await create({});
+  const other = await create({});
+  const next = await create({ sessionId: first.sessionId });
+  assert.ok(first.sessionId);
+  assert.notEqual(first.sessionId, other.sessionId);
+  assert.equal(next.sessionId, first.sessionId);
 });

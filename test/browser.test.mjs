@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { createBrowserService } from '../src/browser.mjs';
@@ -181,4 +181,86 @@ test('UI attention tools use the existing evaluate bridge and enforce the same l
   assert.ok(seen.every(frame=>frame.args.tabId===1));
   await assert.rejects(f.service.callTool('browser_highlight',{...args,selector:'#target',durationMs:10001},{principal:'a'}),{code:'INVALID_DURATION'});
   await assert.rejects(f.service.callTool('browser_scroll',{...args,selector:''},{principal:'a'}),{code:'INVALID_SELECTOR'});
+});
+
+test('tab sessions isolate callers, support stateless continuation, and preserve legacy Chrome create arguments', async t => {
+  let nextTab = 10;
+  const f = await fixture(t, async () => ({ tabId: ++nextTab }));
+  const create = (args = {}, context = {}, name = 'browser_tabs') =>
+    f.service.callTool(name, name === 'new_page' ? args : { action: 'create', ...args }, context);
+  const one = { principal: 'shared', sessionHint: 'thread-one' };
+  const first = await create({ owner: 'Test' }, one, 'new_page');
+  const second = await create({}, one);
+  const another = await create({}, { ...one, sessionHint: 'thread-two' });
+  const foreign = await create({ sessionId: first.sessionId }, { principal: 'different' });
+  const standalone = await create({}, { principal: 'shared' });
+  const continued = await create({ sessionId: standalone.sessionId }, { principal: 'shared' });
+  const otherStandalone = await create({}, { principal: 'shared' });
+  const frames = f.frames.filter(frame => frame.operation === 'tabs.create');
+  assert.equal(frames.length, 7);
+  assert.equal(first.sessionId, second.sessionId);
+  assert.notEqual(first.sessionId, another.sessionId);
+  assert.notEqual(standalone.sessionId, otherStandalone.sessionId);
+  assert.equal(standalone.sessionId, continued.sessionId);
+  assert.equal(foreign.sessionId, first.sessionId);
+  assert.equal(frames[0].sessionGroup.id, frames[1].sessionGroup.id);
+  assert.notEqual(frames[0].sessionGroup.id, frames[3].sessionGroup.id);
+  assert.equal(frames[4].sessionGroup.id, frames[5].sessionGroup.id);
+  assert.equal(frames[0].sessionGroup.label, 'Test');
+  for (const frame of frames) assert.deepEqual(frame.args, { url: 'about:blank', active: false });
+  const replay = { requestId: 'repeat-this' };
+  const before = await create(replay);
+  assert.equal((await create(replay)).sessionId, before.sessionId);
+  await assert.rejects(create({ ...replay, sessionId: 'different' }), { code: 'IDEMPOTENCY_CONFLICT' });
+});
+
+test('an old create receipt survives an upgrade and fences a historical tab id', async t => {
+  const f = await fixture(t, async () => ({ tabId: 41 }));
+  const input = { action: 'create', requestId: 'from-0.2' };
+  await f.service.callTool('browser_tabs', input);
+  const oldHash = createHash('sha256').update(JSON.stringify({
+    args: { active: false, url: 'about:blank' }, browserId: 'test-browser', operation: 'tabs.create',
+  })).digest('hex');
+  f.service.store.db.prepare('UPDATE commands SET request_hash=? WHERE request_id=?').run(oldHash, input.requestId);
+  await f.connect('after-upgrade');
+  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'BROWSER_RECONNECTED' });
+  assert.equal(f.frames.filter(frame => frame.operation === 'tabs.create').length, 1);
+});
+
+test('claim, renewal, transfer and release track live session tabs on the existing lease channel', async t => {
+  const f = await fixture(t, async () => ({ tabId: 2 }));
+  const ctx = { principal: 'shared', sessionHint: 'one' };
+  const claim = (args, context = ctx) => f.service.callTool('browser_tab_claim', args, context);
+  const list = (sessionId, context = ctx) => f.service.callTool('browser_tabs', { action: 'list', sessionId }, context);
+  const release = lease => f.service.callTool('browser_tab_release', { tabId: lease.tabId, leaseId: lease.leaseId }, ctx);
+  const a = await claim({ tabId: 1 });
+  const renew = await claim({ tabId: 1, leaseId: a.leaseId });
+  assert.equal(a.sessionId, renew.sessionId);
+  const b = await f.service.callTool('new_page', { sessionId: a.sessionId }, ctx);
+  assert.deepEqual((await list(a.sessionId)).tabs.map(tab => tab.tabId), [1, 2]);
+  assert.equal((await list(a.sessionId, { principal: 'another' })).tabs.length, 0);
+  const moved = await claim({ tabId: 1, force: true }, { ...ctx, sessionHint: 'two' });
+  assert.notEqual(moved.sessionId, a.sessionId);
+  assert.deepEqual((await list(a.sessionId)).tabs.map(tab => tab.tabId), [2]);
+  assert.deepEqual((await list(moved.sessionId)).tabs.map(tab => tab.tabId), [1]);
+  const grants = f.frames.filter(frame => frame.type === 'lease' && frame.sessionGroup);
+  assert.equal(grants[0].sessionGroup.id, grants[1].sessionGroup.id);
+  assert.equal(grants[0].sessionGroup.id, grants[2].sessionGroup.id);
+  assert.notEqual(grants[0].sessionGroup.id, grants[3].sessionGroup.id);
+  await release(moved);
+  assert.equal((await list(moved.sessionId)).tabs.length, 0);
+  assert.ok(f.frames.some(frame => frame.type === 'lease' && frame.lease.expiresAt === 0));
+  await release(b.lease);
+  assert.equal((await list(a.sessionId)).tabs.length, 0);
+});
+
+test('a duplicate create after release cannot resurrect a lease or regroup its tab', async t => {
+  let created = 0;
+  const f = await fixture(t, async () => ({ tabId: ++created }));
+  const input = { action: 'create', requestId: 'original-create' };
+  const { lease } = await f.service.callTool('browser_tabs', input);
+  await f.service.callTool('browser_tab_release', { tabId: lease.tabId, leaseId: lease.leaseId });
+  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'LEASE_LOST' });
+  assert.equal(created, 1);
+  assert.deepEqual(f.service.store.list('test-browser'), []);
 });

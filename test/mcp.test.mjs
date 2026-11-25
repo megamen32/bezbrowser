@@ -173,3 +173,14 @@ test('invalid tool arguments fail before task creation or browser dispatch', asy
   assert.equal(calls, 0);
   assert.equal(f.tasks.list('alice').tasks.length, 0);
 });
+
+test('sync and task tools retain the caller tab session across a stateless HTTP boundary', async t => {
+  const seen = [];
+  const f = fixture(t, async (_name, _args, context) => { seen.push(context.sessionHint); return {}; });
+  const call = { name: 'browser_action', arguments: {} };
+  await f.rpc('tools/call', call, { modern: false, extraHeaders: { 'x-bezbrowser-client-id': 'client-a' } });
+  const task = await f.rpc('tools/call', call, { extraHeaders: { 'x-bezbrowser-session-id': 'thread-b' } });
+  await f.tasks.wait(task.result.taskId, 'alice');
+  await f.rpc('tools/call', { ...call, _meta: { 'com.bezrabotnyi/sessionId': 'thread-c' } }, { capabilities: {} });
+  assert.deepEqual(seen, ['client-a', 'thread-b', 'thread-c']);
+});

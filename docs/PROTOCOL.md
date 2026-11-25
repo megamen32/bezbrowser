@@ -22,7 +22,7 @@ Cancel: `{type:'cancel', id, epoch}`. Cancellation is cooperative.
 Event: `{type:'event', epoch, event, data}`. Debugger events use event=`cdp`, data includes tabId, method, params. Detach and tab closure are explicit events.
 Never replay a command automatically after connection loss. An in-flight disconnect has unknown outcome. Replies use only their original socket and epoch.
 
-Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease}` updates it before sending commands. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
+Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease,sessionGroup?}` updates it before sending commands. The initial claim includes its session group. Renewals may omit it and keep the original group. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
 
 Operations:
 - `status`: runtime/version diagnostics, no page data.
@@ -44,3 +44,17 @@ Operations:
 - `extensions.uninstall`: args={extensionId}; chrome.management.uninstall. Chrome may require its own confirmation, no extra custom prompt.
 
 The extension options UI stores `serverUrl`, `deviceKey`, `browserLabel` in storage.local. Optional packaged bootstrap config may initialize these on first install; no private material is committed. A persistent native host can additionally supply config; it is not part of the working RPC data path.
+
+## Agent tab groups
+
+A `tabs.create` command can carry an optional top-level `sessionGroup: {id, label?}`.
+Only the extension interprets it. Older releases can still pass `args` directly to Chrome.
+A group is local to a Chrome window. New and claimed tabs join the session group while the lease is active. Release, expiry or disconnect restores prior grouping when the tab still belongs to the managed group.
+`browser_tab_claim`, `browser_tabs` create and `new_page` return a reusable `sessionId`. Pass it to `browser_tabs` list for only that session’s current leases and tabs. A tab moved manually still belongs to the lease until release or expiry.
+
+A dedicated stdio client supplies a session identity automatically. The shared GPTAdmin stdio child keeps its credential namespace and starts a fresh visual session for each first acquisition. For HTTP, pass a stable
+`X-Bezbrowser-Session-Id` header or `_meta["com.bezrabotnyi/sessionId"]`.
+The native GPTAdmin session header, MCP session header, or existing per-client ID can also identify the caller's session when forwarded.
+A shared stateless gateway can pass the first creation's returned `sessionId` on later creates.
+Separate conversations behind one shared credential otherwise have no common identity and start fresh groups.
+The optional `owner` field names the group. The opaque group key is scoped to the authenticated caller.
