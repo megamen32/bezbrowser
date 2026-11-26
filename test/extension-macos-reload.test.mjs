@@ -99,3 +99,57 @@ test('an uncertain post-click result can never issue a second native press', asy
   assert.deepEqual(pressed, [7]);
   assert.equal(steps.at(-1), 'close');
 });
+
+test('Chrome marker capture, attach and cleanup ignore preexisting and user-navigated tabs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const script = await readFile(new URL('../scripts/macos-extension-tab.jxa', import.meta.url), 'utf8');
+  const marker = 'file:///private/tmp/fixture-probe.html', check = 'chrome://version/#bezbrowser-11';
+  const windows = [];
+  let clock = 0;
+  function makeWindow(wid, initial) {
+    const tabs = [], w = {
+      id: () => wid, selected: 0, activeTab: () => tabs[w.selected], tabs: () => tabs,
+      set activeTabIndex(oneBased) { w.selected = oneBased - 1; },
+      set index(oneBased) { windows.splice(windows.indexOf(w), 1); windows.splice(oneBased - 1, 0, w); },
+      add(tid, url) {
+        let current = url;
+        const t = { id: () => tid, get url() { return () => current; }, set url(value) { current = value; },
+          close() { tabs.splice(tabs.indexOf(t), 1); if (!tabs.length) windows.splice(windows.indexOf(w), 1); } };
+        tabs.push(t);
+        return t;
+      },
+    };
+    w.tabs.id = () => tabs.map(t => String(t.id()));
+    for (const [tid, url] of initial) w.add(tid, url);
+    windows.push(w);
+    return w;
+  }
+  const existing = makeWindow(19, [[100, 'chrome://newtab/']]);
+  const chrome = { running: () => true, windows: () => windows, activate() {} };
+  const gui = { exists: () => true, unixId: () => 77, frontmost: () => true };
+  const system = { applicationProcesses: { byName: () => gui,
+    whose: () => [{ bundleIdentifier: () => 'com.google.Chrome' }] } };
+  const invoke = runInNewContext(script + ';run', {
+    Application: name => name === 'com.google.Chrome' ? chrome : system,
+    Date: { now: () => clock }, delay() { clock += 2000; },
+  });
+  const capture = JSON.parse(invoke(['capture', '77']));
+  assert.deepEqual(capture.previousTabIds, [100]);
+  const context = JSON.stringify({ ...capture, marker, check });
+  existing.activeTab().url = marker;
+  const cold = makeWindow(20, [[101, 'chrome://newtab/'], [102, marker]]);
+  const acquired = JSON.parse(invoke(['attach', context]));
+  assert.equal(acquired.windowId, 20);
+  assert.equal(acquired.tabId, 102);
+  assert.equal(cold.activeTab().url(), check);
+  assert.equal(existing.activeTab().url(), marker);
+  invoke(['detail', JSON.stringify(acquired), id]);
+  assert.equal(cold.activeTab().url(), 'chrome://extensions/?id=' + id);
+  cold.activeTab().url = 'https://example.test/my-work';
+  invoke(['close', JSON.stringify(acquired), id]);
+  assert.deepEqual(cold.tabs.id(), ['101', '102']);
+  invoke(['cancel', context]);
+  assert.deepEqual(existing.tabs.id(), ['100']);
+  assert.deepEqual(cold.tabs.id(), ['101', '102']);
+});
