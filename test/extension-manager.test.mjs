@@ -81,7 +81,7 @@ test('fleet_update fans out one durable update per configured profile and is ide
     calls.push(request.requestId);
     return nativeResult;
   }, profiles, new Bridge(['b1', 'b2']));
-  const args = { action: 'fleet_update', extensionId, source: '/package', requestId: 'fleet' };
+  const args = { action: 'fleet_update', extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet' };
   const first = await manager.call('fleet_update', args, { principal: 'alice' });
   assert.equal(first.complete, true);
   assert.deepEqual(first.connected.sort(), ['fixture', 'sibling']);
@@ -100,7 +100,7 @@ test('fleet_update automatically connects a profile whose native update has no l
     if (request.action === 'connect') bridge.connections.set('b2', { browserId: 'b2', epoch: 'connected' });
     return { ...nativeResult, action: request.action };
   }, profiles, bridge);
-  const result = await manager.call('fleet_update', { extensionId, source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
+  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
   assert.equal(result.complete, true);
   assert.deepEqual(result.connected.sort(), ['fixture', 'offline']);
   const reconnect = result.profiles.find(item => item.profileId === 'offline').result.reconnect;
@@ -115,7 +115,7 @@ test('fleet_update can collect native receipts without opening offline profiles'
   const { manager } = managerFixture(t, async (_profile, request) => {
     calls.push(request.action); return { ...nativeResult, action: request.action };
   }, profiles, new Bridge(['b1']));
-  const result = await manager.call('fleet_update', { extensionId, source: '/package', autoConnect: false, requestId: 'fleet-no-connect' }, { principal: 'alice' });
+  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', autoConnect: false, requestId: 'fleet-no-connect' }, { principal: 'alice' });
   assert.equal(result.complete, true);
   assert.deepEqual(result.connected, ['fixture']);
   assert.equal(result.pending.length, 1);
@@ -133,7 +133,7 @@ test('fleet_update retries only a pre-dispatch failure and reports unknown outco
       throw new BrowserError('OUTCOME_UNKNOWN', 'caller disconnected', { outcomeUnknown: true, actionMayHaveOccurred: true });
     return nativeResult;
   }, profiles, new Bridge(['b1', 'b2']));
-  const result = await manager.call('fleet_update', { extensionId, source: '/package', requestId: 'fleet' }, { principal: 'alice' });
+  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet' }, { principal: 'alice' });
   assert.equal(result.complete, false);
   assert.deepEqual(result.failed, []);
   assert.deepEqual(result.unknown, ['unknown']);
@@ -159,7 +159,7 @@ test('bootstrap sync is a durable native action with live extension verification
     assert.equal(request.action, 'bootstrap');
     return { action: 'bootstrap', extensionId, version: '1.0', enabled: true, bootstrapRevision: 'rev-2' };
   }, profiles, new Bridge(['b1']));
-  const result = await manager.call('bootstrap', { extensionId, source: '/package', requestId: 'bootstrap-profile' }, { principal: 'alice' });
+  const result = await manager.call('bootstrap', { extensionId, updateMode: 'restart', source: '/package', requestId: 'bootstrap-profile' }, { principal: 'alice' });
   assert.equal(result.native.action, 'bootstrap');
   assert.equal(result.verification.live, 'verified');
 });
@@ -391,4 +391,68 @@ test('SQLite restart restores an uncertain native gate and status bypasses it wi
   assert.equal((await within(claim)).browserId, 'b2');
   assert.deepEqual(await service.callTool('browser_extensions', args, { principal: 'alice' }), recovered.result);
   assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1, 'recovery must never dispatch the mutation again');
+});
+
+const fileReceipt = (id = extensionId) => ({ ...nativeResult, action: 'update_files', extensionId: id,
+  reloadScope: 'extension', afterFingerprint: 'b'.repeat(64), reloadEvidence: { method: 'fixture' } });
+
+test('local sources select extension-only updates, with a trusted per-host fleet scope', async t => {
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1' })];
+  const requests = [];
+  const { manager } = managerFixture(t, async (_, request) => { requests.push(request); return fileReceipt(); }, profiles, new Bridge(['b1','b2']));
+  const args = { extensionId, source: 'file:///package.zip', requestId: 'files-fleet' };
+  assert.equal((await manager.call('fleet_update', args)).complete, true);
+  assert.equal((await manager.call('fleet_update', args)).complete, true);
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.equal(request.action, 'update_files');
+    assert.deepEqual(request.fileScope, ['Default', 'Profile 1']);
+  }
+  await manager.call('update', { ...args, profileId: 'fixture', requestId: 'single', fileScope: ['other-profile'] });
+  assert.deepEqual(requests.at(-1).fileScope, ['Default']);
+  await assert.rejects(manager.call('update', { profileId: 'fixture', extensionId, updateMode: 'files' }), { code: 'LOCAL_SOURCE_REQUIRED' });
+});
+
+test('a matching manifest alone cannot verify a live bezbrowser file update', async t => {
+  const id = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+  const bridge = new Bridge(['b1']);
+  bridge.connections.get('b1').bootId = 'old';
+  let reboot = false;
+  const { manager } = managerFixture(t, async () => {
+    if (reboot) bridge.connections.set('b1', { browserId: 'b1', bootId: 'fresh' });
+    return fileReceipt(id);
+  }, [profile({ browserId: 'b1' })], bridge);
+  const args = { extensionId: id, source: '/dir', verificationTimeoutMs: 1, requestId: 'stale' };
+  const stale = await manager.call('fleet_update', args);
+  assert.equal(stale.complete, false);
+  assert.deepEqual(stale.pending, ['fixture']);
+  assert.equal(stale.profiles[0].result.verification.reason, 'EXTENSION_WORKER_NOT_RELOADED');
+  bridge.connections.get('b1').bootId = 'now-connected';
+  assert.equal((await manager.call('status', { requestId: 'stale:fixture' })).result.verification.bootId, 'now-connected');
+  assert.equal((await manager.call('fleet_update', args)).complete, true);
+  reboot = true;
+  const fresh = await manager.call('update', { ...args, requestId: 'fresh' });
+  assert.equal(fresh.verification.live, 'verified');
+  assert.equal(fresh.verification.previousBootId, 'now-connected');
+  assert.equal(fresh.verification.bootId, 'fresh');
+});
+
+test('a single file update can run while a different profile is in use', async t => {
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'busy', directory: 'Profile 1', browserId: 'b2' })];
+  const { manager, store } = managerFixture(t, async () => fileReceipt(), profiles, new Bridge(['b1', 'b2']));
+  store.acquire({ browserId: 'b2', tabId: 7, principal: 'other-agent' });
+  const args = { extensionId, profileId: 'fixture', source: '/new.zip', requestId: 'independent' };
+  assert.equal((await manager.call('update', args)).verification.live, 'verified');
+  await assert.rejects(manager.call('update', { ...args, profileId: 'busy', requestId: 'busy' }), { code: 'PROFILE_IN_USE' });
+});
+
+test('a file fleet with autoConnect disabled skips offline profiles without opening Chrome', async t => {
+  const calls = [];
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'offline', directory: 'Profile 1', browserId: 'b2' })];
+  const { manager } = managerFixture(t, async (_, request) => { calls.push(request.action); return fileReceipt(); }, profiles, new Bridge(['b1']));
+  const result = await manager.call('fleet_update', { extensionId, source: '/new.zip', requestId: 'quiet', autoConnect: false });
+  assert.deepEqual(result.connected, ['fixture']);
+  assert.deepEqual(result.pending, ['offline']);
+  assert.equal(result.complete, false);
+  assert.deepEqual(calls, ['update_files']);
 });

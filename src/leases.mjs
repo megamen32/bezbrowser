@@ -142,6 +142,14 @@ export class LeaseStore {
       .run(status, this.now(), result === undefined ? null : JSON.stringify(result), error ? JSON.stringify({ code: error.code || 'EXECUTOR_ERROR', message: error.message, details: error.details }) : null, id);
   }
 
+  commandVerifyNative(id, principal, result) {
+    this.db.prepare(`UPDATE commands SET result_json=?, updated_at=? WHERE id=? AND principal=?
+      AND operation IN ('extensions.native.update_files', 'extensions.native.update') AND status='completed'
+      AND json_extract(result_json,'$.native.action')='update_files'
+      AND json_extract(result_json,'$.verification.live') IN ('pending','not_rechecked')`)
+      .run(JSON.stringify(result), this.now(), id, principal);
+  }
+
   /** Reconcile only native operations from the authenticated worker's durable receipt. */
   commandReconcile(id, principal, result, error) {
     return this.transaction(() => {

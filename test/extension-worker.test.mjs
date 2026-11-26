@@ -7,9 +7,12 @@ import { spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runExtensionWorker, verifyProfileBinding, readNativeExtensions } from '../scripts/extension-worker.mjs';
+import { runExtensionWorker, verifyProfileBinding, readNativeExtensions, proveFileScope } from '../scripts/extension-worker.mjs';
 import { collectNativeStores } from '../scripts/create-native-profile-template.mjs';
 import { validateTemplate, FORMAT } from '../scripts/install-native-profile-template.mjs';
+
+import { promoteExtensionFiles } from '../scripts/lib/extension-file-update.mjs';
+import { prepareExtensionSource, extensionIdFromKey, extensionIdFromPath } from '../src/extension-sources.mjs';
 
 const workerScript = fileURLToPath(new URL('../scripts/extension-worker.mjs', import.meta.url));
 const id = 'abcdefghijklmnopabcdefghijklmnop';
@@ -394,4 +397,167 @@ test('real Mac GUI worker finishes after caller loss and status removes its tran
   await assert.rejects(fs.stat(path.join(path.dirname(guiPath), 'request.json')), { code: 'ENOENT' });
   await assert.rejects(fs.stat(path.join(path.dirname(guiPath), 'job.plist')), { code: 'ENOENT' });
   complete = true;
+});
+
+async function fileUpdateFixture(t, key) {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const target = path.join(f.root, 'installed'), source = path.join(f.root, 'new.zip');
+  await fs.mkdir(target);
+  const manifest = { name: 'Same version', manifest_version: 3, version: '1.0', background: { service_worker: 'worker.js' }, ...(key ? { key } : {}) };
+  await fs.writeFile(path.join(target, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  await fs.writeFile(path.join(target, 'worker.js'), 'const generation = 1;');
+  await fs.writeFile(path.join(target, 'bootstrap.json'), '{"profile":"mine"}');
+  await fs.writeFile(source, storedZip({ 'manifest.json': JSON.stringify(manifest), 'worker.js': 'const generation = 2;',
+    'bootstrap.json': '{"profile":"wrong"}' }));
+  const prepared = await prepareExtensionSource({ source, destinationRoot: path.join(f.root, 'staged') });
+  const extensionId = key ? extensionIdFromKey(key) : extensionIdFromPath(target);
+  const request = { ...f.request, extensionId };
+  const entry = { location: 4, creation_flags: 38, path: target };
+  const prefs = JSON.stringify({ extensions: { settings: { [extensionId]: entry } } });
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), prefs);
+  return { ...f, target, prepared, extensionId, request, prefs,
+    async run(overrides = {}) { return promoteExtensionFiles({ prepared, target, extensionId, checkWritableScope: async () => {},
+      reload: async () => ({ reloadScope: 'extension' }), journal: {}, save: async () => {}, ...overrides }); } };
+}
+
+test('fast keyless ZIP update detects changed JavaScript at the same version and preserves profile state', async t => {
+  const f = await fileUpdateFixture(t);
+  const result = await f.run();
+  assert.equal(result.changed, true);
+  assert.match(result.beforeFingerprint, /^[a-f0-9]{64}$/);
+  assert.notEqual(result.beforeFingerprint, result.afterFingerprint);
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 2;');
+  assert.equal(await fs.readFile(path.join(f.target, 'bootstrap.json'), 'utf8'), '{"profile":"wrong"}');
+  assert.equal(await fs.readFile(path.join(result.backupPath, 'worker.js'), 'utf8'), 'const generation = 1;');
+  assert.equal(await fs.readFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), 'utf8'), f.prefs);
+  const installed = await prepareExtensionSource({ source: f.target });
+  let reloads = 0;
+  const same = await f.run({ prepared: installed,
+    checkWritableScope: () => { throw new Error('unchanged shared targets do not require a write'); },
+    reload: async () => { reloads++; return { reloadScope: 'extension' }; } });
+  assert.equal(same.changed, false); assert.equal(reloads, 1); assert.equal(same.backupPath, undefined);
+  assert.equal(same.beforeFingerprint, result.afterFingerprint);
+});
+
+test('undispatched reload errors restore the previous package; an uncertain click retains its receipt and both complete versions', async t => {
+  const f = await fileUpdateFixture(t);
+  const journal = {};
+  await assert.rejects(f.run({ journal, reload: async () => { throw Object.assign(new Error('window disappeared'), { code: 'NO_WINDOW' }); } }),
+    { code: 'NO_WINDOW' });
+  assert.equal(journal.fileUpdate.rolledBack, true);
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 1;');
+  await assert.rejects(f.run({ journal, reload: async () => { throw Object.assign(new Error('reply lost'),
+    { code: 'RELOAD_LOST', details: { dispatched: true } }); } }), { code: 'OPERATION_OUTCOME_UNKNOWN' });
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 2;');
+  assert.equal(await fs.readFile(path.join(journal.fileUpdate.backupPath, 'worker.js'), 'utf8'), 'const generation = 1;');
+});
+
+test('fast file ownership requires a managed target and the scope of all physical registrations', async t => {
+  const f = await fileUpdateFixture(t);
+  const binding = await verifyProfileBinding(f.profile);
+  const locations = { profileRoot: f.root };
+  await assert.rejects(proveFileScope(f.request, binding, locations, f.target, undefined), { code: 'UNMANAGED_EXTENSION_DIRECTORY' });
+  const remembered = { managed: true, path: f.target };
+  await proveFileScope(f.request, binding, locations, f.target, remembered);
+  const sibling = path.join(f.profile.userDataDir, 'Profile 4');
+  await fs.mkdir(sibling);
+  await fs.writeFile(path.join(sibling, 'Preferences'), f.prefs);
+  await assert.rejects(proveFileScope(f.request, binding, locations, f.target, remembered),
+    error => error.code === 'SHARED_EXTENSION_DIRECTORY' && error.details.additionalProfile === 'Profile 4');
+  await proveFileScope({ ...f.request, fileScope: ['Profile 4', 'Default'] }, binding, locations, f.target, remembered);
+});
+
+test('unsupported fast-reload hosts persist a definite pre-write error without changing installed files', {
+  skip: process.platform === 'darwin',
+}, async t => {
+  const f = await fileUpdateFixture(t);
+  const input = { ...f.request, action: 'update_files', requestId: 'no-hot-reload' };
+  const result = await runExtensionWorker(input);
+  assert.equal(result.error.code, 'EXTENSION_RELOAD_UNAVAILABLE', JSON.stringify(result));
+  const replay = await runExtensionWorker(input);
+  assert.equal(replay.error.details.idempotentReplay, true);
+  const conflict = await runExtensionWorker({ ...input, fileScope: ['Default', 'Profile 1'] });
+  assert.equal(conflict.error.code, 'IDEMPOTENCY_CONFLICT');
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 1;');
+});
+
+test('profile-owned packaged copies qualify only under their configured ID and authenticated installer device binding', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const binding = await verifyProfileBinding(f.profile);
+  const prefix = path.join(f.root, 'bezbrowser'), releaseId = '0.3.1-fixture', release = path.join(prefix, 'releases', releaseId);
+  const configPath = path.join(prefix, 'config.json');
+  await fs.mkdir(release, { recursive: true });
+  await fs.symlink(release, path.join(prefix, 'current'));
+  await fs.writeFile(configPath, JSON.stringify({ deviceKey: 'a'.repeat(64) }));
+  for (const home of [path.join(prefix, 'profiles', f.profile.id, 'releases', releaseId), path.join(prefix, 'profiles', f.profile.id)]) {
+    const target = path.join(home, 'extension');
+    await fs.mkdir(target, { recursive: true });
+    const extensionId = extensionIdFromPath(target);
+    await fs.writeFile(path.join(release, 'install.json'), JSON.stringify({ managedBy: 'Managed by bezbrowser-server-mcp',
+      format: 1, extensionId, release, prefix, releaseId, configPath }));
+    await fs.writeFile(path.join(target, 'manifest.json'), JSON.stringify({ name: 'Owned', manifest_version: 3, version: '1' }));
+    await fs.writeFile(path.join(target, 'bootstrap.json'), JSON.stringify({ deviceKey: 'a'.repeat(64) }));
+    await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), JSON.stringify({ extensions: { settings: {
+      [extensionId]: { location: 4, creation_flags: 38, path: target } } } }));
+    const request = { ...f.request, extensionId };
+    const locations = { profileRoot: path.join(f.root, 'state') };
+    await proveFileScope(request, binding, locations, target, { managed: true, path: '/stale/path' });
+    await fs.writeFile(path.join(target, 'bootstrap.json'), JSON.stringify({ deviceKey: 'b'.repeat(64) }));
+    await assert.rejects(proveFileScope(request, binding, locations, target, undefined), { code: 'UNMANAGED_EXTENSION_DIRECTORY' });
+  }
+});
+
+test('a positively rejected replacement restores and reloads original bytes before returning failure', async t => {
+  const f = await fileUpdateFixture(t);
+  const observed = [];
+  const journal = {};
+  const reload = async () => {
+    observed.push(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'));
+    if (observed.length === 1) throw Object.assign(new Error('Chrome rejected this worker'),
+      { code: 'EXTENSION_RELOAD_FAILED', details: { dispatched: true, outcomeUnknown: false } });
+    return { reloadScope: 'extension' };
+  };
+  await assert.rejects(f.run({ journal, reload }),
+    e => e.code === 'EXTENSION_RELOAD_FAILED' && e.details.previousReloadConfirmed === true);
+  assert.deepEqual(observed, ['const generation = 2;', 'const generation = 1;']);
+  assert.equal(journal.fileUpdate.rolledBack, true);
+  assert.equal(journal.fileUpdate.rollbackReload.reloadScope, 'extension');
+});
+
+test('only the packaged bezbrowser ID preserves its profile bootstrap; other IDs fingerprint and replace it', async t => {
+  const { key } = JSON.parse(await fs.readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  const bridge = await fileUpdateFixture(t, key);
+  await bridge.run();
+  assert.equal(await fs.readFile(path.join(bridge.target, 'bootstrap.json'), 'utf8'), '{"profile":"mine"}');
+  await fs.writeFile(path.join(bridge.prepared.directory, 'bootstrap.json'), '{"profile":"changed-source"}');
+  assert.equal((await bridge.run()).changed, false);
+  const generic = await fileUpdateFixture(t);
+  await generic.run();
+  await fs.writeFile(path.join(generic.prepared.directory, 'bootstrap.json'), '{"appVersion":"v3"}');
+  const updated = await generic.run();
+  assert.equal(updated.changed, true);
+  assert.notEqual(updated.beforeFingerprint, updated.afterFingerprint);
+  assert.equal(await fs.readFile(path.join(generic.target, 'bootstrap.json'), 'utf8'), '{"appVersion":"v3"}');
+});
+
+test('unpacked Git sources and read-only checkout reloads work, while writes retain nested checkout metadata', async t => {
+  const f = await fileUpdateFixture(t);
+  const git = path.join(f.prepared.directory, '.git');
+  await fs.mkdir(git);
+  await fs.writeFile(path.join(git, 'config'), 'fixture metadata');
+  const unpacked = await prepareExtensionSource({ source: f.prepared.directory });
+  await f.run({ prepared: unpacked });
+  await assert.rejects(fs.access(path.join(f.target, '.git')), { code: 'ENOENT' });
+  const nested = path.join(f.target, 'vendor', '.git');
+  await fs.mkdir(path.dirname(nested));
+  await fs.writeFile(nested, 'gitdir: protected-worktree');
+  await fs.mkdir(path.join(f.target, '.git'));
+  const installed = await prepareExtensionSource({ source: f.target });
+  assert.equal((await f.run({ prepared: installed })).changed, false);
+  await fs.rmdir(path.join(f.target, '.git'));
+  await fs.writeFile(path.join(unpacked.directory, 'worker.js'), 'requested change');
+  await assert.rejects(f.run({ prepared: unpacked }), { code: 'UNMANAGED_EXTENSION_DIRECTORY' });
+  assert.equal(await fs.readFile(nested, 'utf8'), 'gitdir: protected-worktree');
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 2;');
 });

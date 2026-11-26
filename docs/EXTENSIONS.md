@@ -14,7 +14,7 @@ The extension does not require a local bezbrowser server or a second extension. 
 | browser_extensions list/get | Extension over WSS | Inspect installed extensions |
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
 | browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
-| browser_extensions install/update | Optional native executor | Prepare a package and import a browser-generated native registration |
+| browser_extensions install/update | Optional native executor | Install a package or update an existing unpacked extension from a local source |
 | browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
 | browser_extensions bootstrap | Optional native executor | Atomically refresh the packaged bootstrap in an already registered extension without restarting Chrome |
 | browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
@@ -31,6 +31,18 @@ All operations are in the same MCP. Normal browser tools and extension list/get/
 3. For install/update/reload/uninstall, use a stable requestId. These actions can run as normal MCP calls or MCP Tasks.
 4. Read the resulting native receipt and live verification. On a timeout or reconnect, read status with the original requestId. An uncertain operation is not replayed automatically.
 
+### Updating from files
+
+On macOS with ordinary Google Chrome running, pass the browser host's unpacked directory, ZIP or CRX to `update`. This selects an extension-only reload. Chrome must expose its developer Reload control and macOS must allow the native helper to operate it. The manager verifies the physical profile, registered directory and extension ID before applying the update. A directory already registered with Chrome can be edited in place and passed as the source. Copying files from a different directory requires a manager-owned destination. Local bootstrap settings stay with the profile.
+
+~~~json
+{"action":"update","profileId":"mac-main","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
+~~~
+
+`native.changed` compares package contents even when the manifest version stays the same. The receipt includes SHA-256 fingerprints and Chrome's reload confirmation. When updating bezbrowser itself, live verification also checks the authenticated background worker's boot ID. `verification.live="pending"` means this last check has yet to succeed. Read `status` with the original child request ID after it reconnects to verify without reapplying files. The file path never falls back to restarting Chrome. To choose the previous browser-wide method explicitly, pass `"updateMode":"restart"`. Updates from the Web Store and HTTPS sources keep the previous lifecycle.
+
+For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. If a native reload is unavailable, inspect that profile's error before retrying.
+
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
 sequentially and returns one receipt per profile. Reusing the same fleet request ID
@@ -42,7 +54,7 @@ never replayed automatically. The response separates `connected`, `pending`,
 remaining work without repeating successful profiles.
 Use `profileIds` when only a selected subset should be updated.
 
-`fleet_update` is semi-automatic by default. When a native update completes but its
+With the browser-restart update mode, `fleet_update` is semi-automatic by default. When a native update completes but its
 profile is still offline, the server issues a separate durable `connect` operation for
 that exact profile, opens its existing browser window and waits for the extension's
 outbound WSS connection. Set `autoConnect:false` to collect native receipts without
