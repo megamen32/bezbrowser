@@ -547,6 +547,8 @@ export async function proveFileScope(request, binding, locations, target, rememb
 async function updateFiles(request, binding, locations, journal, save, previous, signal) {
   assert(process.platform === 'darwin' && binding.browser.family === 'chrome', 'EXTENSION_RELOAD_UNAVAILABLE',
     'Fast file update currently requires a running macOS Chrome profile. Use an explicit browser-restart update on other platforms.');
+  const { checkMacConsoleSession, withMacExtensionReload } = await import('./extension-worker-macos-reload.mjs');
+  await checkMacConsoleSession(binding.identity.uid);
   assert(previous.installType === 'development' && previous.persistent && previous.enabled && previous.path,
     'EXTENSION_RELOAD_UNAVAILABLE', 'A fast update requires an enabled, persistently registered unpacked extension.');
   const target = await fs.realpath(previous.path);
@@ -559,7 +561,6 @@ async function updateFiles(request, binding, locations, journal, save, previous,
     'Fast file update accepts a local unpacked directory, ZIP or CRX on the physical browser host.');
   journal.phase = 'preparing-source'; journal.extensionId = request.extensionId; await save();
   const prepared = await prepare({ source }, binding, path.join(locations.operation, 'packages'), signal);
-  const { withMacExtensionReload } = await import('./extension-worker-macos-reload.mjs');
   const { promoteExtensionFiles } = await import('./lib/extension-file-update.mjs');
   const receipt = await withMacExtensionReload(binding, request.extensionId, previous.path, reload =>
     promoteExtensionFiles({ prepared, target, extensionId: request.extensionId,

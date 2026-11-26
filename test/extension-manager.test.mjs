@@ -456,3 +456,17 @@ test('a file fleet with autoConnect disabled skips offline profiles without open
   assert.equal(result.complete, false);
   assert.deepEqual(calls, ['update_files']);
 });
+
+test('a locked macOS session stops native file dispatch for its remaining profiles', async t => {
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'other', directory: 'Profile 1', browserId: 'b2' })];
+  let calls = 0;
+  const { manager } = managerFixture(t, async () => {
+    calls++;
+    throw new BrowserError('MACOS_SESSION_LOCKED', 'Unlock the Mac.', { dispatched: false });
+  }, profiles);
+  const result = await manager.call('fleet_update', { extensionId, source: '/package', requestId: 'locked' });
+  assert.equal(result.complete, false);
+  assert.equal(calls, 1);
+  assert.deepEqual(result.failed, ['fixture', 'other']);
+  assert.equal(result.profiles[1].attempts, 0);
+});

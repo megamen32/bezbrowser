@@ -436,7 +436,15 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       }
     }
     const profiles = [];
+    const lockedGroups = new Set();
     for (const profile of selected) {
+      const firstRequest = childRequestId(profile, 0);
+      if (fromFiles && lockedGroups.has(groupKey(profile)) && !store.commandFind(firstRequest, principal)) {
+        profiles.push({ profileId: profile.id, status: 'failed', attempts: 0, requestId: firstRequest, retryable: false,
+          error: { code: 'MACOS_SESSION_LOCKED', message: 'Unlock the Mac to reload extensions in this profile.',
+            details: { dispatched: false } } });
+        continue;
+      }
       let attempt = 0;
       let lastError;
       while (attempt < 8) {
@@ -476,6 +484,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         }
       }
       if (lastError) {
+        if (fromFiles && lastError.code === 'MACOS_SESSION_LOCKED') lockedGroups.add(groupKey(profile));
         profiles.push({ profileId: profile.id, status: outcomeUnknown(lastError) ? 'unknown' : 'failed', attempts: Math.min(attempt + 1, 8),
           requestId: childRequestId(profile, Math.min(attempt, 7)), error: {
             code: lastError.code || 'NATIVE_EXECUTOR_ERROR', message: lastError.message,

@@ -26,6 +26,34 @@ function eligible(binding, id, directory) {
   }
 }
 
+async function readConsoleUsers() {
+  const options = { timeout: 2000, maxBuffer: 1024 * 1024 };
+  const plist = await execute('/usr/sbin/ioreg', ['-a', '-n', 'Root', '-d', '1'],
+    { ...options, encoding: 'buffer' });
+  const parse = execute('/usr/bin/plutil', ['-extract', 'IOConsoleUsers', 'json', '-o', '-', '-'], options);
+  // plutil can exit before consuming stdin when a platform does not expose this key.
+  parse.child.stdin.on('error', () => {});
+  parse.child.stdin.end(plist.stdout);
+  return JSON.parse((await parse).stdout);
+}
+
+export async function checkMacConsoleSession(uid, readUsers = readConsoleUsers) {
+  if (!Number.isSafeInteger(uid)) return 'unknown';
+  let users;
+  try { users = await readUsers(); } catch { return 'unknown'; }
+  if (!Array.isArray(users)) return 'unknown';
+  const active = users.filter(user => user?.kCGSSessionUserIDKey === uid &&
+    user.kCGSSessionOnConsoleKey === true && user.kCGSessionLoginDoneKey === true);
+  if (active.length !== 1) return 'unknown';
+  if (active[0].CGSSessionScreenIsLocked === true) {
+    const error = failure('The macOS console session for the bound Chrome user is locked. Unlock the Mac to update this extension.');
+    error.code = 'MACOS_SESSION_LOCKED';
+    throw error;
+  }
+  return active[0].CGSSessionScreenIsLocked === false || active[0].CGSSessionScreenIsLocked === undefined
+    ? 'unlocked' : 'unknown';
+}
+
 async function jxa(action, args) {
   const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', controls, action, ...args],
     { timeout: 15000, maxBuffer: 64 * 1024 });

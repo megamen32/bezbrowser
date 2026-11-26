@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -152,4 +152,16 @@ test('Chrome marker capture, attach and cleanup ignore preexisting and user-navi
   invoke(['cancel', context]);
   assert.deepEqual(existing.tabs.id(), ['100']);
   assert.deepEqual(cold.tabs.id(), ['101', '102']);
+});
+
+test('only the confirmed lock of the bound active macOS console user prevents preflight', async () => {
+  const active = { kCGSSessionUserIDKey: 501, kCGSSessionOnConsoleKey: true, kCGSessionLoginDoneKey: true };
+  const locked = { ...active, CGSSessionScreenIsLocked: true };
+  await assert.rejects(checkMacConsoleSession(501, async () => [locked]), error =>
+    error.code === 'MACOS_SESSION_LOCKED' && error.details.dispatched === false &&
+    error.details.outcomeUnknown === false && error.details.actionMayHaveOccurred === false);
+  assert.equal(await checkMacConsoleSession(501, async () => [active, { ...locked, kCGSSessionUserIDKey: 502 }]), 'unlocked');
+  assert.equal(await checkMacConsoleSession(501, async () => [{ ...locked, kCGSSessionOnConsoleKey: false }]), 'unknown');
+  assert.equal(await checkMacConsoleSession(501, async () => [{ ...locked, CGSSessionScreenIsLocked: 'true' }]), 'unknown');
+  assert.equal(await checkMacConsoleSession(501, async () => { throw new Error('Property not available'); }), 'unknown');
 });

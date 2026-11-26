@@ -33,7 +33,7 @@ All operations are in the same MCP. Normal browser tools and extension list/get/
 
 ### Updating from files
 
-On macOS with ordinary Google Chrome running, pass the browser host's unpacked directory, ZIP or CRX to `update`. This selects an extension-only reload. Chrome must expose its developer Reload control and macOS must allow the native helper to operate it. The manager verifies the physical profile, registered directory and extension ID before applying the update. A directory already registered with Chrome can be edited in place and passed as the source. Copying files from a different directory requires a manager-owned destination. Local bootstrap settings stay with the profile.
+With the macOS session unlocked and ordinary Google Chrome running, pass the browser host's unpacked directory, ZIP or CRX to `update`. This selects an extension-only reload. Chrome must expose its developer Reload control and macOS must allow the native helper to operate it. The manager verifies the physical profile, registered directory and extension ID before applying the update. A directory already registered with Chrome can be edited in place and passed as the source. Copying files from a different directory requires a manager-owned destination. Local bootstrap settings stay with the profile.
 
 ~~~json
 {"action":"update","profileId":"mac-main","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
@@ -41,7 +41,7 @@ On macOS with ordinary Google Chrome running, pass the browser host's unpacked d
 
 `native.changed` compares package contents even when the manifest version stays the same. The receipt includes SHA-256 fingerprints and Chrome's reload confirmation. When updating bezbrowser itself, live verification also checks the authenticated background worker's boot ID. `verification.live="pending"` means this last check has yet to succeed. Read `status` with the original child request ID after it reconnects to verify without reapplying files. The file path never falls back to restarting Chrome. To choose the previous browser-wide method explicitly, pass `"updateMode":"restart"`. Updates from the Web Store and HTTPS sources keep the previous lifecycle.
 
-For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. If a native reload is unavailable, inspect that profile's error before retrying.
+For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. A locked Mac returns `MACOS_SESSION_LOCKED`. Remaining profiles in the same group are skipped for that call. Unlock the Mac and use a fresh request ID to retry.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
