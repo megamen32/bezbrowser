@@ -3,6 +3,24 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError, fail } from './leases.mjs';
+import { extensionIdFromKey, parseExtensionSource } from './extension-sources.mjs';
+import manifest from '../extension/manifest.json' with { type: 'json' };
+
+const bridgeExtensionId = extensionIdFromKey(manifest.key);
+function validFileReceipt(native, expectedId) {
+  return native?.action === 'update_files' && /^[a-p]{32}$/.test(native.extensionId) &&
+    (!expectedId || native.extensionId === expectedId) && native.reloadScope === 'extension' &&
+    native.reloadEvidence && /^[0-9a-f]{64}$/.test(native.afterFingerprint ?? '');
+}
+function fileUpdateRequested(args) {
+  if (args.updateMode !== undefined && !['files', 'restart'].includes(args.updateMode))
+    fail('INVALID_UPDATE_MODE', 'Choose updateMode files or restart.', { dispatched: false });
+  if (args.updateMode === 'restart') return false;
+  const local = args.source !== undefined && parseExtensionSource(args.source).kind === 'path';
+  if (args.updateMode === 'files' && !local)
+    fail('LOCAL_SOURCE_REQUIRED', 'A file update requires an unpacked directory, local ZIP or local CRX on the browser host.', { dispatched: false });
+  return local;
+}
 
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
@@ -176,9 +194,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       fail('PROFILE_IDENTITY_MISMATCH', 'profileId and browserId identify different profiles.', { dispatched: false });
     return profile;
   }
-  function affected(profile) {
+  function affected(profile, directories) {
     const group = groupKey(profile);
-    return configured.filter(item => groupKey(item) === group && item.browserId).map(item => item.browserId);
+    return configured.filter(item => groupKey(item) === group && item.browserId && (!directories || directories.includes(item.directory))).map(item => item.browserId);
   }
   function connected(browserId) {
     if (!browserId) return undefined;
@@ -192,7 +210,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         host: profile.expectedHost, uid: profile.expectedUid, browser: profile.browser ?? 'chrome',
         userDataDir: profile.userDataDir, directory: profile.directory,
         nativeExecutorConfigured: true, browserConnected: Boolean(connected(profile.browserId)),
-        restartScope: 'browser', lifecycle: profile.lifecycle?.mode ?? 'ordinary',
+        restartScope: 'browser', fileUpdateScope: 'extension', lifecycle: profile.lifecycle?.mode ?? 'ordinary',
       })),
       browsersWithoutNativeExecutor: bridge.list().filter(browser => !mapped.has(browser.browserId)).map(browser => ({
         browserId: browser.browserId, browserLabel: browser.browserLabel, nativeExecutorConfigured: false,
@@ -222,12 +240,25 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return { profileId: profile.id, commandId: prior.commandId, requestId, status: prior.status,
       ...(prior.status === 'completed' ? { result: prior.result } : { error: prior.error }) };
   }
+  async function refreshFileResult(profile, prior, waitMs) {
+    const result = prior.result;
+    if (result?.native?.action !== 'update_files' || !['pending', 'not_rechecked'].includes(result.verification?.live) ||
+        !connected(profile.browserId)) return result;
+    const previousBootId = result.verification.previousBootId ?? (prior.connectionEpoch?.startsWith('native:') ? prior.connectionEpoch.slice(7) : undefined);
+    const verification = await verifyLive(profile, result.native, waitMs, previousBootId);
+    if (verification.live === 'verified') {
+      store.commandVerifyNative(prior.commandId, prior.principal, { ...result, verification });
+    }
+    return { ...result, verification };
+  }
   function reconcileReceipt(profile, prior, receipt) {
     if (closing) return;
     const current = store.commandFind(prior.requestId, prior.principal);
     const existing = terminalStatus(profile, current, prior.requestId);
     if (existing) return existing;
     if (!current || current.commandId !== prior.commandId) return;
+    if (!receipt.error && prior.operation === 'extensions.native.update_files' && !validFileReceipt(receipt.result))
+      return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId, status: 'unknown' };
     if (receipt.error) {
       store.commandReconcile(prior.commandId, prior.principal, undefined, workerError(receipt.error));
     } else {
@@ -263,7 +294,10 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (prior && (!prior.operation.startsWith('extensions.native.') || prior.browserId !== (profile.browserId ?? 'profile:' + profile.id)))
       fail('IDEMPOTENCY_CONFLICT', 'This requestId belongs to a different operation.', { commandId: prior.commandId });
     const existing = terminalStatus(profile, prior, requestId);
-    if (existing) return existing;
+    if (existing) {
+      if (existing.status === 'completed') existing.result = await refreshFileResult(profile, prior, context.verificationTimeoutMs ?? 1);
+      return existing;
+    }
     const key = operationKey(principal, requestId);
     if (statusReads.has(key)) return statusReads.get(key);
     const read = (async () => {
@@ -298,7 +332,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const hold = retainHold(profile, prior);
     void profileOperation([...affected(profile), 'native:' + groupKey(profile)], () => hold.promise).catch(() => {});
   }
-  async function verifyLive(profile, native, timeoutMs = 30000) {
+  async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
     if (!profile.browserId) return { nativeReceipt: true, live: 'unbound', reason: 'No browserId is bound to this native profile.' };
     const extensionId = native.extensionId ?? native.extension?.id ?? native.extension?.extensionId;
     if (!extensionId) return { nativeReceipt: true, live: 'not_requested' };
@@ -306,7 +340,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     let lastError;
     do {
       const connection = connected(profile.browserId);
-      if (connection) {
+      const selfReload = native.action === 'update_files' && extensionId === bridgeExtensionId;
+      if (connection && (!selfReload || (connection.bootId && connection.bootId !== previousBootId))) {
         try {
           if (native.action === 'uninstall' || native.uninstalled === true) {
             const listed = await bridge.command({ browserId: profile.browserId, operation: 'extensions.list', args: {}, principal: 'native-verifier',
@@ -325,16 +360,21 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           if (actual.id !== extensionId || (expectedVersion !== undefined && actual.version !== expectedVersion)
             || (expectedEnabled !== undefined && actual.enabled !== expectedEnabled))
             fail('EXTENSION_VERIFY_MISMATCH', 'The connected profile reports a different extension ID, version or enabled state.', { expectedId: extensionId, actualId: actual.id, expectedVersion, actualVersion: actual.version, expectedEnabled, actualEnabled: actual.enabled, actionMayHaveOccurred: true });
-          return { nativeReceipt: true, live: 'verified', extension: actual, browserId: profile.browserId };
+          if (selfReload && connected(profile.browserId)?.bootId !== connection.bootId)
+            throw new BrowserError('BROWSER_RECONNECTED', 'The extension worker changed while fetching its state.');
+          return { nativeReceipt: true, live: 'verified', extension: actual, browserId: profile.browserId,
+            ...(selfReload ? { bootId: connection.bootId, ...(previousBootId ? { previousBootId } : {}) } : {}) };
         } catch (error) {
           if (error.code === 'EXTENSION_VERIFY_MISMATCH') throw error;
           lastError = error;
         }
       }
-      if (Date.now() < deadline) await delay(200);
+      if (Date.now() < deadline) await delay(Math.min(200, deadline - Date.now()));
     } while (Date.now() < deadline);
     return { nativeReceipt: true, live: 'pending', browserId: profile.browserId,
-      reason: lastError?.code || 'BROWSER_NOT_CONNECTED' };
+      ...(previousBootId ? { previousBootId } : {}),
+      reason: lastError?.code || (previousBootId && connected(profile.browserId)?.bootId === previousBootId
+        ? 'EXTENSION_WORKER_NOT_RELOADED' : 'BROWSER_NOT_CONNECTED') };
   }
   async function fleetUpdate(args, context) {
     const principal = context.principal || 'owner';
@@ -348,7 +388,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (args.profileIds !== undefined && selected.length !== args.profileIds.length)
       fail('NATIVE_PROFILE_REQUIRED', 'profileIds must contain only configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
     if (!selected.length) fail('NATIVE_PROFILE_REQUIRED', 'fleet_update requires at least one configured native profile.', { profileIds: configured.map(profile => profile.id) });
-    const retryable = error => error?.details?.dispatched === false && !outcomeUnknown(error);
+    const fromFiles = fileUpdateRequested(args);
+    const retryable = error => error?.details?.dispatched === false && !outcomeUnknown(error)
+      && (!fromFiles || ['PROFILE_BUSY', 'NATIVE_BUSY', 'EXECUTOR_UNAVAILABLE', 'NATIVE_EXECUTOR_UNAVAILABLE'].includes(error.code));
     const autoConnect = args.autoConnect !== false;
     const childRequestId = (profile, attempt) => {
       const suffix = attempt ? `${profile.id}:retry-${attempt}` : profile.id;
@@ -362,7 +404,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       return value;
     };
     async function reconnectPending(profile, result, attempt) {
-      if (!autoConnect || !profile.browserId || result?.verification?.live !== 'pending') return result;
+      if (fromFiles || !autoConnect || !profile.browserId || result?.verification?.live !== 'pending') return result;
       const requestId = reconnectRequestId(profile, attempt);
       let bootstrap;
       if (args.source !== undefined) {
@@ -394,13 +436,26 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       }
     }
     const profiles = [];
+    const lockedGroups = new Set();
     for (const profile of selected) {
+      const firstRequest = childRequestId(profile, 0);
+      if (fromFiles && lockedGroups.has(groupKey(profile)) && !store.commandFind(firstRequest, principal)) {
+        profiles.push({ profileId: profile.id, status: 'failed', attempts: 0, requestId: firstRequest, retryable: false,
+          error: { code: 'MACOS_SESSION_LOCKED', message: 'Unlock the Mac to reload extensions in this profile.',
+            details: { dispatched: false } } });
+        continue;
+      }
       let attempt = 0;
       let lastError;
       while (attempt < 8) {
         const request = childRequestId(profile, attempt);
         const prior = store.commandFind(request, principal);
-        if (prior?.status === 'completed') {
+        if (fromFiles && !autoConnect && !prior && profile.browserId && !connected(profile.browserId)) {
+          profiles.push({ profileId: profile.id, status: 'pending', attempts: 0, requestId: request,
+            result: { verification: { live: 'pending', reason: 'OFFLINE_PROFILE_SKIPPED' } } });
+          break;
+        }
+        if (!fromFiles && prior?.status === 'completed') {
           profiles.push({ profileId: profile.id, status: 'completed', attempts: attempt + 1, result: prior.result });
           lastError = undefined;
           break;
@@ -415,7 +470,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           const update = await call('update', {
             ...args, profileId: profile.id, requestId: request,
             verificationTimeoutMs: args.verificationTimeoutMs ?? 5000,
-          }, { ...context, principal });
+          }, { ...context, principal,
+            fileScope: selected.filter(item => groupKey(item) === groupKey(profile)).map(item => item.directory).sort() });
           const result = await reconnectPending(profile, update, attempt);
           profiles.push({ profileId: profile.id, status: 'completed', attempts: attempt + 1, result });
           lastError = undefined;
@@ -428,6 +484,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         }
       }
       if (lastError) {
+        if (fromFiles && lastError.code === 'MACOS_SESSION_LOCKED') lockedGroups.add(groupKey(profile));
         profiles.push({ profileId: profile.id, status: outcomeUnknown(lastError) ? 'unknown' : 'failed', attempts: Math.min(attempt + 1, 8),
           requestId: childRequestId(profile, Math.min(attempt, 7)), error: {
             code: lastError.code || 'NATIVE_EXECUTOR_ERROR', message: lastError.message,
@@ -437,7 +494,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     }
     return {
       action: 'fleet_update', requestId, profiles,
-      complete: profiles.length === selected.length && profiles.every(profile => profile.status === 'completed'),
+      complete: profiles.length === selected.length && profiles.every(profile =>
+        profile.status === 'completed' && (!fromFiles || profile.result?.verification?.live === 'verified'
+          || (profile.result?.verification?.live === 'unbound' && profile.result?.native.reloadEvidence))),
       connected: profiles.filter(profile => profile.result?.verification?.live === 'verified').map(profile => profile.profileId),
       pending: profiles.filter(profile => profile.result?.verification?.live === 'pending').map(profile => profile.profileId),
       failed: profiles.filter(profile => profile.status === 'failed').map(profile => profile.profileId),
@@ -454,7 +513,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (typeof requestId !== 'string' || !requestId || requestId.length > 256) fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 256 characters.');
     if (action === 'status') {
       if (!args.requestId) fail('REQUEST_ID_REQUIRED', 'status requires the original requestId.');
-      return nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs, recoverStale: args.recoverStale === true });
+      return nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs, verificationTimeoutMs: args.verificationTimeoutMs, recoverStale: args.recoverStale === true });
     }
     if (action === 'probe') {
       const result = await runWorker(profile, requestFor(profile, 'probe', namespace(principal, requestId)),
@@ -465,7 +524,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
-    const payload = requestFor(profile, action, namespace(principal, requestId), {
+    const fromFiles = action === 'update' && fileUpdateRequested(args);
+    const payload = requestFor(profile, fromFiles ? 'update_files' : action, namespace(principal, requestId), {
+      ...(fromFiles ? { fileScope: context.fileScope ?? [profile.directory] } : {}),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
     });
@@ -487,13 +548,14 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
         { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
     }
+    const browserIds = affected(profile, payload.fileScope);
     const execute = async () => {
       if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
       if (context.signal?.aborted) fail('ABORTED', 'Cancelled before native dispatch.', { dispatched: false });
       const prior = store.commandFind(requestId, principal);
       if (prior) {
         if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior.commandId });
-        if (prior.status === 'completed') return prior.result;
+        if (prior.status === 'completed') return refreshFileResult(profile, prior, args.verificationTimeoutMs ?? 1);
         if (prior.status === 'unknown' || prior.status === 'sent') {
           const status = await nativeStatus(profile, requestId, principal, context);
           if (status.status === 'completed') return status.result;
@@ -504,13 +566,13 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         }
         priorError(prior);
       }
-      const browserIds = affected(profile);
       const foreignLeases = browserIds.flatMap(browserId => store.list(browserId).filter(lease => !store.owned(browserId, lease.tabId, principal)));
-      if (foreignLeases.length && !args.force) fail('PROFILE_IN_USE', 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for the requested browser restart.',
+      if (foreignLeases.length && !args.force) fail('PROFILE_IN_USE', 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.',
         { affectedBrowserIds: browserIds, leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false });
       const commandId = randomUUID();
+      const previousBootId = fromFiles && args.extensionId === bridgeExtensionId ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
-        operation: 'extensions.native.' + action, taskId: context.taskId, connectionEpoch: 'native' });
+        operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
       let lateReceipt;
       const onTerminal = receipt => {
         lateReceipt = receipt;
@@ -518,7 +580,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       };
       try {
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
-        const verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000);
+        if (fromFiles && !validFileReceipt(native, args.extensionId))
+          fail('OUTCOME_UNKNOWN', 'The native worker did not return a file-update reload receipt.', { outcomeUnknown: true, actionMayHaveOccurred: true });
+        const verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000, previousBootId);
         const result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native, verification };
         store.commandFinish(commandId, result);
         return result;
@@ -539,7 +603,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     flights.set(flightKey, entry);
     // Only the response is subject to the caller deadline. The gate stays held
     // until native completion, including after transport loss.
-    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], async () => {
+    void profileOperation([...browserIds, 'native:' + groupKey(profile)], async () => {
       entry.started = true;
       try { response.resolve(await execute()); }
       catch (error) { response.reject(error); }

@@ -1,0 +1,87 @@
+// Chrome accepts an ordinary file URL when routing external opens to a profile.
+// Only a newly allocated tab with the operation's unique marker can be owned.
+function run(argv) {
+  const action = argv[0], chrome = Application('com.google.Chrome'), system = Application('System Events');
+  if (!chrome.running()) throw Error('Google Chrome is not running.');
+  const process = system.applicationProcesses.byName('Google Chrome');
+  if (!process.exists()) throw Error('No Chrome GUI process is running.');
+  const pid = Number(process.unixId());
+
+  function ids(w) { return w.tabs.id().map(Number); }
+  function owned(h) {
+    const w = chrome.windows().find(item => Number(item.id()) === h.windowId);
+    const t = w && w.tabs().find(item => Number(item.id()) === h.tabId);
+    return t && Number(w.id()) === h.windowId && Number(t.id()) === h.tabId ? { w, t } : null;
+  }
+  function focused(h) {
+    const windows = chrome.windows();
+    return windows.length && process.frontmost() && Number(windows[0].id()) === h.windowId &&
+      Number(windows[0].activeTab().id()) === h.tabId;
+  }
+  function close(h, urls) {
+    const item = owned(h);
+    if (!item || !urls.includes(item.t.url())) return;
+    const restore = focused(h);
+    item.t.close();
+    if (!restore) return;
+    const previous = chrome.windows().find(w => Number(w.id()) === h.old.windowId);
+    if (previous) {
+      const position = ids(previous).indexOf(h.old.tabId);
+      if (position >= 0) { previous.activeTabIndex = position + 1; previous.index = 1; }
+    }
+    if (h.old.application && h.old.application !== 'com.google.Chrome') {
+      const foreground = system.applicationProcesses.whose({frontmost:true})[0].bundleIdentifier();
+      if (foreground === 'com.google.Chrome') Application(h.old.application).activate();
+    }
+  }
+
+  if (action === 'capture') {
+    if (pid !== Number(argv[1])) throw Error('The Chrome GUI process differs from the bound profile owner.');
+    const wins = chrome.windows(), prior = wins[0];
+    const old = { windowId: prior ? Number(prior.id()) : null, tabId: prior ? Number(prior.activeTab().id()) : null,
+      application: system.applicationProcesses.whose({frontmost:true})[0].bundleIdentifier() };
+    return JSON.stringify({pid, old, previousTabIds: [].concat.apply([], wins.map(ids))});
+  }
+
+  const h = JSON.parse(argv[1]);
+  if (pid !== h.pid) throw Error('The Chrome process changed during profile selection.');
+  if (action === 'attach' || action === 'cancel') {
+    const existing = new Set(h.previousTabIds);
+    const deadline = Date.now() + (action === 'attach' ? 6000 : 0);
+    do {
+      const matches = [];
+      for (const w of chrome.windows()) {
+        const windowId = Number(w.id());
+        const newIds = ids(w).filter(id => !existing.has(id));
+        if (!newIds.length) continue;
+        for (const t of w.tabs()) {
+          const tabId = Number(t.id());
+          if (newIds.indexOf(tabId) < 0) continue;
+          if ([h.marker, h.check].includes(t.url())) matches.push({ pid, windowId, tabId, old: h.old, check: h.check, marker: h.marker });
+        }
+      }
+      if (matches.length === 1) {
+        const tab = matches[0];
+        if (action === 'cancel') { close(tab, [h.marker, h.check]); return '{}'; }
+        const item = owned(tab);
+        if (!item || item.t.url() !== h.marker) throw Error('The temporary marker tab changed.');
+        item.w.activeTabIndex = ids(item.w).indexOf(tab.tabId) + 1; item.w.index = 1;
+        chrome.activate();
+        if (Number(item.t.id()) !== tab.tabId || item.t.url() !== h.marker) throw Error('The temporary marker tab changed.');
+        item.t.url = h.check;
+        return JSON.stringify(tab);
+      }
+      if (matches.length > 1) throw Error('Chrome opened duplicate temporary markers.');
+      if (action === 'attach') delay(.08);
+    } while (Date.now() < deadline);
+    if (action === 'cancel') return '{}';
+    throw Error('Chrome did not open an identifiable new tab for the profile.');
+  }
+  const detail = 'chrome://extensions/?id=' + argv[2];
+  if (action === 'close') { close(h, [h.marker, h.check, detail]); return '{}'; }
+  const item = owned(h);
+  if (action !== 'detail' || !item || !focused(h) || item.t.url() !== h.check)
+    throw Error('The verified Chrome tab lost focus.');
+  item.t.url = detail;
+  return '{}';
+}
