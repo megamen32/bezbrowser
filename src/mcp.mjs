@@ -12,6 +12,10 @@ const TaskIdParams = z.object({ taskId: z.string().min(1) });
 const AnyResult = z.record(z.string(), z.unknown());
 const ajv = new Ajv({ allErrors: true, strict: false });
 
+// Durable task records must not keep a typed password.
+const redactSensitive = args => args && typeof args === 'object' && 'password' in args
+  ? { ...args, password: '[redacted]' } : args;
+
 export function taskEligible(tool) {
   if (tool.taskSupport === 'forbidden') return false;
   if (tool.taskSupport === 'optional' || tool.taskSupport === 'required') return true;
@@ -70,7 +74,7 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
       }
       const useTask = eligible && (era === 'modern' ? taskCapability(context) : legacyTaskRequested);
       if (useTask) {
-        const task = tasks.create({ owner: principal, request: { name, arguments: args },
+        const task = tasks.create({ owner: principal, request: { name, arguments: redactSensitive(args) },
           ...(legacyTaskRequested && request.params.task?.ttl !== undefined ? { ttlMs: request.params.task.ttl } : {}) });
         void tasks.run(task.taskId, principal, async execution => {
           const result = await service.callTool(name, args, { ...execution, principal, sessionHint });

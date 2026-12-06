@@ -102,6 +102,7 @@ export async function runStdio({ url, token, clientId = randomUUID(), sessionId 
     } finally { if (key !== undefined) pending.delete(key); }
   }
 
+  let toolChain = Promise.resolve();
   const stop = () => {
     if (closing) return;
     closing = true;
@@ -122,7 +123,12 @@ export async function runStdio({ url, token, clientId = randomUUID(), sessionId 
         if (!message || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
           write(rpcError(message?.id, -32600, 'Expected a JSON-RPC request or notification')); return;
         }
-        const job = forward(message);
+        // Tool calls piped on one stdin run in the order they were written, so a
+        // claim, type and key sequence behaves like a script. Other requests
+        // (cancellation, task polling) are never queued behind a tool call.
+        const job = message.method === 'tools/call'
+          ? (toolChain = toolChain.then(() => forward(message), () => forward(message)))
+          : forward(message);
         jobs.add(job);
         void job.finally(() => jobs.delete(job));
       });

@@ -9,12 +9,12 @@ const sessionIdProperty = { type: 'string', minLength: 1, maxLength: 256,
   description: 'Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session’s live tabs.' };
 const leaseProperties = { ...browserProperty,
   tabId: { type: 'integer', minimum: 0, description: 'Exact tab ID returned by browser_tabs.' },
-  leaseId: { type: 'string', description: 'Opaque lease returned by browser_tab_claim or browser_tabs create.' },
+  leaseId: { type: 'string', description: 'Optional. Omit it: your own live lease on this tab is used, or an unleased tab is claimed for you. Supply it only to act on a lease you hold explicitly.' },
   requestId: { type: 'string', description: 'Optional stable idempotency key. Reusing it does not replay an uncertain command.' },
   timeoutMs: { type: 'integer', minimum: 1, description: 'Execution deadline in milliseconds.' },
 };
 const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
-const tabSchema = (properties = {}, required = []) => schema({ ...leaseProperties, ...properties }, ['tabId', 'leaseId', ...required]);
+const tabSchema = (properties = {}, required = []) => schema({ ...leaseProperties, ...properties }, ['tabId', ...required]);
 const tool = (name, description, inputSchema, readOnly = false) => ({ name, description, inputSchema,
   annotations: { readOnlyHint: readOnly, openWorldHint: true, idempotentHint: readOnly } });
 
@@ -50,12 +50,21 @@ const definitions = [
   tool('browser_click', 'Click a CSS selector or viewport coordinates in the owned tab.', tabSchema({
     selector: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, button: { type: 'string', enum: ['left','right','middle'], default: 'left' },
   })),
-  tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. Does not use the shared clipboard.', tabSchema({
+  tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. submit:true presses Enter afterwards. Does not use the shared clipboard.', tabSchema({
     text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
+    submit: { type: 'boolean', default: false, description: 'Press Enter in the same element after typing.' },
   }, ['text'])),
-  tool('browser_key', 'Dispatch a keyboard key to the owned tab.', tabSchema({
-    key: { type: 'string' }, code: { type: 'string' }, modifiers: { type: 'integer', minimum: 0 },
+  tool('browser_key', 'Dispatch a keyboard key (Enter, Tab, Escape, ctrl+a, ...) to the owned tab, optionally focusing a CSS selector first.', tabSchema({
+    key: { type: 'string' }, selector: { type: 'string', description: 'Focus this element before the key.' },
+    code: { type: 'string' }, modifiers: { type: 'integer', minimum: 0 },
   }, ['key'])),
+  tool('browser_login', 'Fill a login form without the password passing through you. Default: Chrome fills the password it already saved for this site (trusted click on the field, then the saved-account suggestion). If Chrome has none, ask the human with gptadmin secret_request and pass password as {"$secret":"<secret_ref>"}: the hub substitutes it, and it is never returned or stored. Returns only whether the fields hold a value.', tabSchema({
+    username: { type: 'string', description: 'Login to type into the username field. Omit to keep what Chrome or the page filled.' },
+    password: { type: 'string', description: 'Only as {"$secret":"<secret_ref>"} through the gptadmin hub. Omit to use the password Chrome saved.' },
+    usernameSelector: { type: 'string', description: 'CSS selector of the username field. Default: the text/email field before the password field in its form.' },
+    passwordSelector: { type: 'string', description: 'CSS selector of the password field. Default: the first visible input[type=password].' },
+    submit: { type: 'boolean', default: false, description: 'Press Enter in the password field once it is filled.' },
+  })),
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
@@ -103,6 +112,90 @@ function tabSession(args, context, requestId) {
   const sessionId = args.sessionId ?? hash([principal, context.sessionHint || requestId]).slice(0, 32);
   return { sessionId, sessionGroup: { id: hash([principal, sessionId]),
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
+}
+
+const focusExpression = selector => `(() => {
+  const el = document.querySelector(${JSON.stringify(selector)});
+  if (!el) throw new Error('Selector did not match an element');
+  el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); el.focus();
+  return true;
+})()`;
+
+// Login fields are tagged so later steps address them by a stable selector.
+// The page reports only whether a field holds a value, never the value.
+const USER_FIELD = '[data-bezbrowser-login="user"]';
+const PASS_FIELD = '[data-bezbrowser-login="pass"]';
+const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() => {
+  for (const el of document.querySelectorAll('[data-bezbrowser-login]')) el.removeAttribute('data-bezbrowser-login');
+  const visible = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  const pick = (selector, fallback) => selector === null ? fallback() : document.querySelector(selector);
+  const pass = pick(${JSON.stringify(passwordSelector ?? null)},
+    () => [...document.querySelectorAll('input[type=password]')].find(visible) ?? null);
+  const user = pick(${JSON.stringify(usernameSelector ?? null)}, () => {
+    const scope = pass?.form ?? document;
+    const fields = [...scope.querySelectorAll('input')].filter(el => visible(el)
+      && ['text', 'email', 'tel'].includes(el.type) && !el.readOnly && !el.disabled);
+    const before = pass ? fields.filter(el => el.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING) : fields;
+    return before.at(-1) ?? null;
+  });
+  if (!pass && !user) throw new Error('No login field found on this page');
+  user?.setAttribute('data-bezbrowser-login', 'user');
+  pass?.setAttribute('data-bezbrowser-login', 'pass');
+  return true;
+})()`;
+const LOGIN_STATE = `(() => {
+  const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
+  const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
+  return { username: state(document.querySelector('${USER_FIELD}')), password: state(document.querySelector('${PASS_FIELD}')) };
+})()`;
+const PAUSE = ms => ({ expression: `new Promise(resolve => setTimeout(() => resolve(true), ${ms}))`, awaitPromise: true });
+const evaluated = response => response?.result?.value;
+const fieldFilled = field => field?.filled === true;
+
+// Fills a login form. A supplied password (resolved by the hub from a secret_ref)
+// is typed and never echoed; otherwise Chrome's saved-password suggestion is used.
+// Enter is pressed on a suggestion only when Chrome previews it in the field, so a
+// missing suggestion cannot submit an empty form.
+async function login(step, args) {
+  const state = async () => evaluated(await step('evaluate', { expression: LOGIN_STATE, awaitPromise: false })) ?? {};
+  await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
+  let current = await state();
+  if (args.username !== undefined && current.username)
+    await step('type', { selector: USER_FIELD, text: args.username, clear: true });
+  let source = 'page';
+  if (args.password !== undefined) {
+    if (!current.password) fail('LOGIN_FIELD_MISSING', 'No password field on this page. Fill the username first and submit, then call again on the password page.');
+    await step('type', { selector: PASS_FIELD, text: args.password, clear: true });
+    source = 'supplied';
+  } else {
+    const target = current.username && args.username === undefined ? USER_FIELD : current.password ? PASS_FIELD : USER_FIELD;
+    // A trusted click releases a value Chrome already autofilled and opens its account list.
+    await step('click', { selector: target });
+    await step('evaluate', PAUSE(300));
+    current = await state();
+    const wanted = current.password ?? current.username;
+    if (!fieldFilled(wanted)) {
+      await step('key', { key: 'ArrowDown' });
+      await step('evaluate', PAUSE(300));
+      const preview = await state();
+      const previewed = (preview.password ?? preview.username)?.autofill === true;
+      await step('key', { key: previewed ? 'Enter' : 'Escape' });
+      await step('evaluate', PAUSE(200));
+    }
+    current = await state();
+    source = fieldFilled(current.password ?? current.username) ? 'chrome' : 'none';
+  }
+  current = await state();
+  const ready = current.password ? fieldFilled(current.password) : fieldFilled(current.username);
+  let submitted = false;
+  if (args.submit && ready) {
+    await step('evaluate', { expression: focusExpression(current.password ? PASS_FIELD : USER_FIELD), awaitPromise: false });
+    await step('key', { key: 'Enter' });
+    submitted = true;
+  }
+  return { usernameFilled: current.username ? fieldFilled(current.username) : null,
+    passwordFilled: current.password ? fieldFilled(current.password) : null, source, submitted,
+    ...(source === 'none' ? { next: 'Chrome has no saved password for this site. Call gptadmin secret_request({label}), give the human its input_url, then call browser_login again with password:{"$secret":"<secret_ref>"}.' } : {}) };
 }
 
 export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 60000, extensionProfiles = [], bridge: suppliedBridge }) {
@@ -198,18 +291,41 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     try { return await work; } finally { if (inFlight.get(flightKey) === work) inFlight.delete(flightKey); }
   }
 
-  async function withLease(connection, args, context, operation, operationArgs) {
+  // A tab action needs a lease. An explicit leaseId is checked as before; without one,
+  // the caller's own live lease is used, or an unleased tab is claimed for the caller.
+  function leaseFor(connection, args, context) {
+    const principal = caller(context);
+    const explicit = typeof args.leaseId === 'string' && args.leaseId ? args.leaseId : undefined;
+    const leaseId = explicit ?? store.owned(connection.browserId, args.tabId, principal)?.leaseId;
+    if (leaseId) return store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId, principal });
+    const lease = store.acquire({ browserId: connection.browserId, tabId: args.tabId, principal });
+    publishLease(connection, lease, tabSession(args, context, context.requestId ?? randomUUID()));
+    return lease;
+  }
+
+  // Runs one or more leased operations as a single queued tab action. Every step
+  // gets its own idempotency key derived from the caller's requestId.
+  async function withLeaseSteps(connection, args, context, steps) {
     if (!Number.isSafeInteger(args.tabId)) fail('INVALID_TAB', 'An explicit integer tabId is required.');
-    if (typeof args.leaseId !== 'string' || !args.leaseId) fail('LEASE_REQUIRED', 'Claim the tab and supply its leaseId.');
     const profileBarrier = profileGates.get(connection.browserId) ?? Promise.resolve();
     return enqueue(`${connection.browserId}:tab:${args.tabId}`, async () => {
       await profileBarrier.catch(() => {});
       if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect its tabs and claim again.');
-      const lease = store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId: args.leaseId, principal: caller(context) });
-      return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId, ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}) }, context, lease,
-        { requestId: args.requestId ?? context.requestId });
+      const lease = leaseFor(connection, args, context);
+      const baseId = args.requestId ?? context.requestId;
+      let index = 0;
+      const step = (operation, operationArgs) => {
+        const requestId = baseId === undefined ? undefined : index ? `${baseId}:${index}` : baseId;
+        index++;
+        return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId, ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}) },
+          context, lease, { requestId: requestId ?? randomUUID() });
+      };
+      return steps(step);
     });
   }
+
+  const withLease = (connection, args, context, operation, operationArgs) =>
+    withLeaseSteps(connection, args, context, step => step(operation, operationArgs));
 
   async function callTool(name, input = {}, context = {}) {
     const args = { ...input };
@@ -343,10 +459,20 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = await withLease(connection, args, context, 'evaluate', { expression, awaitPromise: false });
       return result.result.value;
     }
+    if (name === 'browser_key' && args.selector !== undefined) return withLeaseSteps(connection, args, context, async step => {
+      await step('evaluate', { expression: focusExpression(args.selector), awaitPromise: false });
+      return step('key', { key: args.key, ...(args.code !== undefined ? { code: args.code } : {}), ...(args.modifiers !== undefined ? { modifiers: args.modifiers } : {}) });
+    });
+    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
+      const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
+      await step('key', { key: 'Enter' });
+      return { ...typed, submitted: true };
+    });
+    if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };
     const operation = operations[name]; if (!operation) fail('UNKNOWN_TOOL', name);
-    const operationArgs = { ...args }; for (const k of ['browserId','leaseId','requestId','timeoutMs']) delete operationArgs[k];
+    const operationArgs = { ...args }; for (const k of ['browserId','leaseId','requestId','timeoutMs','submit']) delete operationArgs[k];
     const result = await withLease(connection, args, context, operation, operationArgs);
     if (operation === 'screenshot') {
       if (result.image) return result;
