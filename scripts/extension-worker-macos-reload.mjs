@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { agentDesktopNavigate, isAgentDesktopMissing, runAgentDesktopStep } from './agent-desktop-macos.mjs';
+import { isAgentDesktopMissing, runAgentDesktopStep } from './agent-desktop-macos.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -94,12 +94,7 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
 }
 
 async function navigate(tab, url) {
-  try {
-    return await agentDesktopNavigate(tab.pid, url);
-  } catch (error) {
-    if (!isAgentDesktopMissing(error)) throw error;
-    return jxa('navigate', [JSON.stringify(tab), url]);
-  }
+  return jxa('navigate', [JSON.stringify(tab), url]);
 }
 
 async function openOwnedTab(binding, check) {
