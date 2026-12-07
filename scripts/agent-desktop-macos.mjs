@@ -36,7 +36,8 @@ function unknown(message) {
 }
 
 export function agentDesktopArguments(command, windowId, args = []) {
-  return [command, ...(windowId ? ['--window-id', windowId] : []), '--headed', ...args];
+  const target = windowId === 'focused' ? ['--surface', 'focused'] : windowId ? ['--window-id', windowId] : [];
+  return [command, ...target, '--headed', ...args];
 }
 
 const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -160,9 +161,8 @@ async function windowForPid(pid) {
   const windows = await callAgentDesktop('list-windows');
   const candidates = windows.filter(window => window.pid === pid && window.accessible === true);
   const focused = candidates.find(window => window.is_focused === true);
-  const selected = focused ?? (candidates.length === 1 ? candidates[0] : undefined);
-  if (!selected) throw unavailable('agent-desktop could not identify the bound accessible Chrome window.');
-  return selected.id;
+  if (!focused && candidates.length !== 1) throw unavailable('agent-desktop could not identify the bound accessible Chrome window.');
+  return 'focused';
 }
 
 async function findMatches(windowId, options) {

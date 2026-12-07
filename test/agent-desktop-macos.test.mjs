@@ -6,6 +6,7 @@ test('builds a direct agent-desktop argv and Aqua LaunchAgent plist', () => {
   const executable = '/Users/user/.local/share/agent-desktop/node_modules/agent-desktop/bin/agent-desktop';
   const args = agentDesktopArguments('find', 'window-7', ['--role', 'button', '--first']);
   assert.deepEqual(args, ['find', '--window-id', 'window-7', '--headed', '--role', 'button', '--first']);
+  assert.deepEqual(agentDesktopArguments('find', 'focused'), ['find', '--surface', 'focused', '--headed']);
 
   const plist = agentDesktopPlist({
     label: 'com.bezrabotnyi.bezbrowser.agent-desktop.test',
