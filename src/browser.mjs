@@ -52,7 +52,7 @@ const definitions = [
   })),
   tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. submit:true presses Enter afterwards. Does not use the shared clipboard.', tabSchema({
     text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
-    submit: { type: 'boolean', default: false, description: 'Press Enter in the same element after typing.' },
+    submit: { type: 'boolean', default: false, description: 'Submit after typing: the form\'s submit button, else Enter.' },
   }, ['text'])),
   tool('browser_key', 'Dispatch a keyboard key (Enter, Tab, Escape, ctrl+a, ...) to the owned tab, optionally focusing a CSS selector first.', tabSchema({
     key: { type: 'string' }, selector: { type: 'string', description: 'Focus this element before the key.' },
@@ -63,7 +63,7 @@ const definitions = [
     password: { type: 'string', description: 'Only as {"$secret":"<secret_ref>"} through the gptadmin hub. Omit to use the password Chrome saved.' },
     usernameSelector: { type: 'string', description: 'CSS selector of the username field. Default: the text/email field before the password field in its form.' },
     passwordSelector: { type: 'string', description: 'CSS selector of the password field. Default: the first visible input[type=password].' },
-    submit: { type: 'boolean', default: false, description: 'Press Enter in the password field once it is filled.' },
+    submit: { type: 'boolean', default: false, description: 'Submit the form once filled.' },
   })),
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
@@ -143,13 +143,38 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() =
   pass?.setAttribute('data-bezbrowser-login', 'pass');
   return true;
 })()`;
+const evaluated = response => response?.result?.value;
 const LOGIN_STATE = `(() => {
   const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
   const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
   return { username: state(document.querySelector('${USER_FIELD}')), password: state(document.querySelector('${PASS_FIELD}')) };
 })()`;
+// Chrome's CDP Enter keyDown carries no text, so it never triggers implicit form
+// submission. A field inside a form is submitted with a trusted click on its submit
+// button (or requestSubmit); a field outside a form gets Enter, which editors handle.
+const SUBMIT_FIELD = '[data-bezbrowser-submit]';
+const submitLocateExpression = fieldSelector => `(() => {
+  for (const el of document.querySelectorAll('[data-bezbrowser-submit]')) el.removeAttribute('data-bezbrowser-submit');
+  const field = ${fieldSelector === null ? 'document.activeElement' : `document.querySelector(${JSON.stringify(fieldSelector)})`};
+  const form = field?.form ?? field?.closest?.('form');
+  if (!form) return 'key';
+  const button = [...form.querySelectorAll('button:not([type]), button[type=submit], input[type=submit], input[type=image]')]
+    .find(el => !el.disabled && el.getClientRects().length > 0);
+  if (button) { button.setAttribute('data-bezbrowser-submit', ''); return 'click'; }
+  form.requestSubmit();
+  return 'form';
+})()`;
+async function submit(step, fieldSelector = null) {
+  const how = evaluated(await step('evaluate', { expression: submitLocateExpression(fieldSelector), awaitPromise: false }));
+  if (how === 'click') await step('click', { selector: SUBMIT_FIELD });
+  else if (how === 'key') {
+    if (fieldSelector !== null) await step('evaluate', { expression: focusExpression(fieldSelector), awaitPromise: false });
+    await step('key', { key: 'Enter' });
+  }
+  return how;
+}
+
 const PAUSE = ms => ({ expression: `new Promise(resolve => setTimeout(() => resolve(true), ${ms}))`, awaitPromise: true });
-const evaluated = response => response?.result?.value;
 const fieldFilled = field => field?.filled === true;
 
 // Fills a login form. A supplied password (resolved by the hub from a secret_ref)
@@ -189,8 +214,7 @@ async function login(step, args) {
   const ready = current.password ? fieldFilled(current.password) : fieldFilled(current.username);
   let submitted = false;
   if (args.submit && ready) {
-    await step('evaluate', { expression: focusExpression(current.password ? PASS_FIELD : USER_FIELD), awaitPromise: false });
-    await step('key', { key: 'Enter' });
+    await submit(step, current.password ? PASS_FIELD : USER_FIELD);
     submitted = true;
   }
   return { usernameFilled: current.username ? fieldFilled(current.username) : null,
@@ -465,8 +489,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
       const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
-      await step('key', { key: 'Enter' });
-      return { ...typed, submitted: true };
+      return { ...typed, submitted: await submit(step, args.selector ?? null) };
     });
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',

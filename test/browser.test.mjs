@@ -280,7 +280,11 @@ test('tab actions without leaseId reuse the caller lease or claim an unleased ta
 
 test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
   const seen=[];
-  const f=await fixture(t, async frame=>{ seen.push(frame); return frame.operation==='type' ? {typed:true,characters:2} : {result:{value:true}}; });
+  let submitMode='key';
+  const f=await fixture(t, async frame=>{ seen.push(frame);
+    if (frame.operation==='type') return {typed:true,characters:2};
+    if (frame.operation==='evaluate' && /data-bezbrowser-submit/.test(frame.args.expression)) return {result:{value:submitMode}};
+    return {result:{value:true}}; });
   await f.service.callTool('browser_key',{tabId:1,key:'Enter',selector:'#q'},{principal:'a',requestId:'k1'});
   assert.deepEqual(seen.map(x=>x.operation),['evaluate','key']);
   assert.match(seen[0].args.expression,/#q/);
@@ -288,9 +292,14 @@ test('browser_key focuses a selector and browser_type submit presses Enter in on
   assert.equal(seen[1].args.selector,undefined);
   seen.length=0;
   const typed=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t1'});
-  assert.deepEqual(seen.map(x=>x.operation),['type','key']);
+  assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','evaluate','key']);
   assert.equal(seen[0].args.submit,undefined);
-  assert.equal(typed.submitted,true);
+  assert.equal(typed.submitted,'key');
+  seen.length=0; submitMode='click';
+  const clicked=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t2'});
+  assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','click']);
+  assert.equal(seen[2].args.selector,'[data-bezbrowser-submit]');
+  assert.equal(clicked.submitted,'click');
 });
 
 test('browser_login uses a Chrome suggestion only when Chrome previews it', async t => {
