@@ -157,11 +157,6 @@ async function callAgentDesktop(command, args = [], windowId) {
 }
 
 async function windowForPid(pid) {
-  try {
-    await execute('/usr/bin/open', ['-a', app], { timeout: 5000, maxBuffer: 64 * 1024 });
-  } catch (error) {
-    throw unavailable(`Google Chrome could not be brought on screen: ${error.message}`);
-  }
   const windows = await callAgentDesktop('list-windows');
   const candidates = windows.filter(window => window.pid === pid && window.accessible === true);
   const focused = candidates.find(window => window.is_focused === true);
