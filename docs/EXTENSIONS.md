@@ -130,7 +130,7 @@ The executor is a trusted command with literal argv from server configuration. I
 
 For an executor on the same computer, use its absolute Node executable as command and the absolute extension-worker.mjs path as the first argument. This does not require another daemon.
 
-On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
+On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. When the worker uses agent-desktop, it starts the agent-desktop binary itself as `ProgramArguments[0]` in a second unique Aqua job so macOS evaluates the granted responsible process. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
 
 Probe checks the actual hostname, UID, profile ownership and canonical paths. Mutation requests require the configured expectedHost and expectedUid to match. Each profile has its own binding. Profiles sharing one Chrome user-data directory share a restart boundary.
 

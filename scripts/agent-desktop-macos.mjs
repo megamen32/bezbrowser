@@ -1,7 +1,9 @@
-import { access } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
@@ -33,8 +35,26 @@ function unknown(message) {
   return error;
 }
 
-function argumentsFor(command, windowId, args = []) {
+export function agentDesktopArguments(command, windowId, args = []) {
   return [command, ...(windowId ? ['--window-id', windowId] : []), '--headed', ...args];
+}
+
+const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
+
+export function agentDesktopPlist({ label, executable, args, outputPath, errorPath }) {
+  const argv = [executable, ...args];
+  return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+    '<plist version="1.0"><dict>' +
+    '<key>Label</key><string>' + xml(label) + '</string>' +
+    '<key>ProgramArguments</key><array>' + argv.map(argument => '<string>' + xml(argument) + '</string>').join('') + '</array>' +
+    '<key>RunAtLoad</key><true/>' +
+    '<key>LimitLoadToSessionType</key><string>Aqua</string>' +
+    '<key>ProcessType</key><string>Interactive</string>' +
+    '<key>StandardOutPath</key><string>' + xml(outputPath) + '</string>' +
+    '<key>StandardErrorPath</key><string>' + xml(errorPath) + '</string>' +
+    '</dict></plist>\n';
 }
 
 async function findExecutable() {
@@ -51,30 +71,89 @@ async function findExecutable() {
   return 'agent-desktop';
 }
 
-async function callAgentDesktop(command, args = [], windowId) {
-  const executable = await findExecutable();
+async function fileText(filename) {
+  try { return await readFile(filename, 'utf8'); }
+  catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+}
+
+function parseAgentDesktopOutput(text) {
+  if (!text.trim()) return undefined;
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+async function callAgentDesktopDirect(executable, args, command) {
   try {
-    const { stdout } = await execute(executable, argumentsFor(command, windowId, args), {
+    const { stdout } = await execute(executable, args, {
       timeout: command === 'wait' ? 10000 : 15000,
       maxBuffer: 1024 * 1024,
     });
-    const result = JSON.parse(stdout);
-    if (result.ok !== true) {
-      const delivery = result.error?.disposition?.delivery;
-      throw delivery === 'dispatched'
-        ? unknown(result.error?.message || `agent-desktop ${command} may have acted.`)
-        : unavailable(result.error?.message || `agent-desktop ${command} failed.`, { agentDesktop: result.error });
-    }
-    return result.data;
+    return JSON.parse(stdout);
   } catch (error) {
     if (error.code === 'ENOENT') {
       error[ nativeMissing ] = true;
       throw error;
     }
-    if (error.details) throw error;
     if (error instanceof SyntaxError) throw unavailable(`agent-desktop ${command} returned invalid JSON.`);
     throw unavailable(`agent-desktop ${command} failed: ${error.message}`);
   }
+}
+
+async function callAgentDesktopAqua(executable, args, command) {
+  const uid = process.getuid?.();
+  if (!Number.isSafeInteger(uid)) throw unavailable('macOS GUI session user could not be identified.');
+  const domain = `gui/${uid}`;
+  const label = `com.bezrabotnyi.bezbrowser.agent-desktop.${randomUUID()}`;
+  const target = `${domain}/${label}`;
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'bezbrowser-agent-desktop-'));
+  const outputPath = path.join(directory, 'stdout.json');
+  const errorPath = path.join(directory, 'stderr.log');
+  const plistPath = path.join(directory, 'job.plist');
+  let dispatched = false;
+  let retain = false;
+  try {
+    await writeFile(outputPath, '', { mode: 0o600 });
+    await writeFile(errorPath, '', { mode: 0o600 });
+    await writeFile(plistPath, agentDesktopPlist({ label, executable, args, outputPath, errorPath }), { mode: 0o600 });
+    await execute('/bin/launchctl', ['bootout', target], { timeout: 5000, maxBuffer: 128 * 1024 }).catch(() => {});
+    try {
+      await execute('/bin/launchctl', ['bootstrap', domain, plistPath], { timeout: 15000, maxBuffer: 128 * 1024 });
+      dispatched = true;
+    } catch (error) {
+      const response = parseAgentDesktopOutput(await fileText(outputPath));
+      if (response) return response;
+      throw unavailable(`agent-desktop ${command} could not enter the Aqua session: ${error.message}`);
+    }
+
+    const deadline = Date.now() + (command === 'wait' ? 10000 : 15000);
+    while (Date.now() < deadline) {
+      const response = parseAgentDesktopOutput(await fileText(outputPath));
+      if (response) return response;
+      await delay(20);
+    }
+    retain = true;
+    throw unknown(`agent-desktop ${command} did not return a terminal response.`, {
+      agentDesktopOutputPath: outputPath,
+      actionMayHaveOccurred: dispatched,
+    });
+  } finally {
+    await execute('/bin/launchctl', ['bootout', target], { timeout: 5000, maxBuffer: 128 * 1024 }).catch(() => {});
+    if (!retain) await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function callAgentDesktop(command, args = [], windowId) {
+  const executable = await findExecutable();
+  const argv = agentDesktopArguments(command, windowId, args);
+  const result = process.platform === 'darwin'
+    ? await callAgentDesktopAqua(executable, argv, command)
+    : await callAgentDesktopDirect(executable, argv, command);
+  if (result.ok !== true) {
+    const delivery = result.error?.disposition?.delivery;
+    throw delivery === 'dispatched'
+      ? unknown(result.error?.message || `agent-desktop ${command} may have acted.`)
+      : unavailable(result.error?.message || `agent-desktop ${command} failed.`, { agentDesktop: result.error });
+  }
+  return result.data;
 }
 
 async function windowForPid(pid) {
