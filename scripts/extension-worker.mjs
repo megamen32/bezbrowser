@@ -209,7 +209,9 @@ async function status(request, binding) {
   if (!journal) return { status: 'unknown', requestId: request.requestId, profile: binding.identity,
     error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.' } };
   const observed = await inspectJournal(journal);
-  if (request.recoverStale === true && observed.status === 'unknown') {
+  const recoverable = observed.status === 'unknown' ||
+    (observed.status === 'failed' && observed.error?.code === 'OUTCOME_UNKNOWN');
+  if (request.recoverStale === true && recoverable) {
     const recovered = await recoverStaleOperation(locations, journal);
     if (recovered) return { status: 'failed', recoveredStale: true, requestId: recovered.requestId,
       profile: binding.identity, phase: recovered.phase, journalPath: recovered.journalPath,
@@ -225,7 +227,9 @@ async function recoverStaleOperation(locations, journal) {
     return undefined;
   if (await processStillMatches(journal.owner)) return undefined;
   const current = await readJson(locations.journalPath, null);
-  if (!current || current.requestId !== journal.requestId || current.status !== 'running') return undefined;
+  const recoverable = current?.status === 'running' ||
+    (current?.status === 'failed' && current.error?.code === 'OUTCOME_UNKNOWN');
+  if (!current || current.requestId !== journal.requestId || !recoverable) return undefined;
   if (!staleRecoveryPhases.has(current.phase) || current.shutdownStarted || current.registrationCommitted || current.launchAttempted)
     return undefined;
   const error = { code: 'PROFILE_OPERATION_RECOVERED', message: 'Recovered a stale native operation before target mutation. The operation was not replayed.',
