@@ -1,11 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentDesktopArguments, agentDesktopPlist, developerModeState } from '../scripts/agent-desktop-macos.mjs';
-
-test('uses documented agent-desktop checkbox state filters', () => {
-  assert.equal(developerModeState(false), 'checked=false');
-  assert.equal(developerModeState(true), 'checked=true');
-});
+import { agentDesktopArguments, agentDesktopPlist } from '../scripts/agent-desktop-macos.mjs';
 
 test('builds a direct agent-desktop argv and Aqua LaunchAgent plist', () => {
   const executable = '/Users/user/.local/share/agent-desktop/node_modules/agent-desktop/bin/agent-desktop';

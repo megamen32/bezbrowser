@@ -39,10 +39,6 @@ export function agentDesktopArguments(command, windowId, args = []) {
   return [command, ...(windowId ? ['--window-id', windowId] : []), '--headed', ...args];
 }
 
-export function developerModeState(checked) {
-  return `checked=${checked}`;
-}
-
 const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
 
@@ -229,10 +225,9 @@ async function navigate(pid, url) {
 }
 
 async function ensureDeveloperMode(windowId) {
-  const off = await findExactOneOf(windowId, { role: 'checkbox', values: labels.developer, state: developerModeState(false), first: true });
-  if (off.length) await click(windowId, off, 'Developer mode toggle');
-  const on = await findExactOneOf(windowId, { role: 'checkbox', values: labels.developer, state: developerModeState(true), first: true });
-  if (!on.length) throw unavailable('agent-desktop could not confirm Chrome Developer mode.');
+  const toggle = await findExactOneOf(windowId, { role: 'checkbox', values: labels.developer, first: true });
+  if (!toggle.length) throw unavailable('agent-desktop could not find Chrome Developer mode.');
+  await callAgentDesktop('check', [refOf(toggle, 'Developer mode toggle')], windowId);
 }
 
 async function chooseFolder(windowId, directory) {
