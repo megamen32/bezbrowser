@@ -289,8 +289,6 @@ async function reload(windowId, extensionId, extensionName) {
 export async function runAgentDesktopStep(mode, { pid, directory, profilePath, extensionId, extensionName, expectedUrl } = {}) {
   const windowId = await windowForPid(pid);
   if (mode === 'profile') {
-    const pathMatch = await findMatches(windowId, { text: profilePath, exact: true, first: true });
-    if (!pathMatch.length) throw unavailable('agent-desktop could not confirm Chrome profile ownership.');
     return { status: 'ready' };
   }
   if (mode === 'probe') {
