@@ -109,13 +109,14 @@ test('fleet_update automatically connects a profile whose native update has no l
     if (request.action === 'connect') bridge.connections.set('b2', { browserId: 'b2', epoch: 'connected' });
     return { ...nativeResult, action: request.action };
   }, profiles, bridge);
-  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
+  const result = await manager.call('fleet_update', { profile: '*', extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
   assert.equal(result.complete, true);
   assert.deepEqual(result.connected.sort(), ['fixture', 'offline']);
   const reconnect = result.profiles.find(item => item.profileId === 'offline').result.reconnect;
   assert.equal(reconnect.status, 'completed');
   assert.match(reconnect.requestId, /^fleet-auto-connect:offline:connect$/);
   assert.deepEqual(calls.map(item => item.action), ['update', 'update', 'bootstrap', 'connect']);
+  assert.deepEqual(calls.map(item => item.profileId), ['fixture', 'offline', 'offline', 'offline']);
 });
 
 test('fleet_update can collect native receipts without opening offline profiles', async t => {
@@ -279,6 +280,56 @@ test('connected uninstall uses chrome.management and verifies live absence', asy
   assert.equal(result.extensionId, extensionId);
   assert.equal(result.enabled, false);
   assert.deepEqual(operations, ['extensions.uninstall', 'extensions.get']);
+});
+
+test('connected enable, disable and uninstall use one durable request and bridge dispatch', async t => {
+  const bridge = new Bridge(['b']);
+  const operations = [];
+  bridge.command = async ({ operation, args }) => {
+    operations.push({ operation, args });
+    if (operation === 'extensions.get') {
+      if (args.extensionId === extensionId && operations.some(item => item.operation === 'extensions.uninstall'))
+        throw new Error('No extension with this ID');
+      return { extension: { id: extensionId, version: '1.0', enabled: true } };
+    }
+    if (operation === 'extensions.enable') return { extensionId, version: '1.0', enabled: args.enabled };
+    return { extensionId, version: '1.0', uninstalled: true };
+  };
+  const { manager, store } = managerFixture(t, async () => {
+    throw new Error('The macOS confirmation helper is not needed on Linux.');
+  }, [profile({ browserId: 'b' })], bridge);
+  for (const [action, expected] of [['enable', true], ['disable', false]]) {
+    const args = { action, extensionId, requestId: `connected-${action}` };
+    const [first, second] = await Promise.all([manager.call(action, args, { principal: 'alice' }), manager.call(action, args, { principal: 'alice' })]);
+    assert.deepEqual(first, second);
+    assert.equal(first.enabled, expected);
+    assert.equal(operations.filter(item => item.operation === 'extensions.enable').length, action === 'enable' ? 1 : 2);
+    const replay = await manager.call(action, args, { principal: 'alice' });
+    assert.deepEqual(replay, first);
+  }
+  const uninstallArgs = { extensionId, requestId: 'connected-uninstall' };
+  const [removed, replayed] = await Promise.all([
+    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
+    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
+  ]);
+  assert.deepEqual(removed, replayed);
+  assert.equal(operations.filter(item => item.operation === 'extensions.uninstall').length, 1);
+  assert.equal(store.commandFind('connected-enable', 'alice').status, 'completed');
+  assert.equal(store.commandFind('connected-disable', 'alice').status, 'completed');
+  assert.equal(store.commandFind('connected-uninstall', 'alice').status, 'completed');
+});
+
+test('a compact multi-profile retry reshapes a previously full stored result', async t => {
+  let calls = 0;
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'sibling', browserId: 'b1', directory: 'Profile 1' })];
+  const { manager } = managerFixture(t, async () => { calls++; return nativeResult; }, profiles, new Bridge(['b0', 'b1']));
+  await manager.call('install', { profileId: 'fixture', source: '/package', requestId: 'multi:fixture' });
+  const result = await manager.call('install', { profile: '*', source: '/package', requestId: 'multi' });
+  const fixtureReceipt = result.profiles.find(item => item.profile === 'Default');
+  assert.ok(fixtureReceipt);
+  assert.equal(fixtureReceipt.native, undefined);
+  assert.equal(typeof fixtureReceipt.ms, 'number');
+  assert.equal(calls, 2);
 });
 
 async function within(promise, timeoutMs = 3000) {

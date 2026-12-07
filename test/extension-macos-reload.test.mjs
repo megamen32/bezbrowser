@@ -22,6 +22,11 @@ function fixture({ onNative, onClose } = {}) {
       if (action === 'close') { closed.push(JSON.parse(args[0]).tabId); onClose?.(); }
       return {};
     },
+    async navigate(tab, url) {
+      assert.equal(tab.pid, 5);
+      assert.match(url, /^chrome:\/\/extensions\//);
+      steps.push('detail');
+    },
     async nativeStep(mode, tab) {
       steps.push(mode);
       if (mode === 'press') pressed.push(tab.tabId);

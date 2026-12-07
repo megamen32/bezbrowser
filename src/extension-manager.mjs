@@ -258,6 +258,12 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return { profileId: profile.id, commandId: prior.commandId, requestId, status: prior.status,
       ...(prior.status === 'completed' ? { result: prior.result } : { error: prior.error }) };
   }
+  function compactStoredResult(profile, result, createdAt) {
+    if (result && result.profile && Object.hasOwn(result, 'ms') && !result.native) {
+      return profileReceipt(profile, result, Date.now() - result.ms);
+    }
+    return profileReceipt(profile, result, createdAt ?? Date.now());
+  }
   async function refreshFileResult(profile, prior, waitMs) {
     const result = prior.result;
     if (result?.native?.action !== 'update_files' || !['pending', 'not_rechecked'].includes(result.verification?.live) ||
@@ -400,14 +406,14 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (!connection) fail('BROWSER_NOT_CONNECTED', 'The selected profile did not connect after opening.', { dispatched: false });
     return connection;
   }
-  async function manageConnected(action, args, profile, context) {
+  async function manageConnected(action, args, profile, context, requestHash) {
     const startedAt = Date.now();
     const requestId = args.requestId ?? context.requestId ?? randomUUID();
     const connection = await ensureConnected(profile, args.extensionId, context, requestId);
     const operation = action === 'uninstall' ? 'extensions.uninstall' : 'extensions.enable';
     const command = bridge.command({ browserId: connection.browserId, operation,
       args: { extensionId: args.extensionId, ...(operation === 'extensions.enable' ? { enabled: action === 'enable' } : {}) },
-      principal: context.principal || 'owner', requestId, timeoutMs: args.timeoutMs });
+      principal: context.principal || 'owner', requestId, requestHash, recordReceipt: false, timeoutMs: args.timeoutMs });
     let confirmationError;
     if (action === 'uninstall' && process.platform === 'darwin') {
       await delay(50);
@@ -425,12 +431,38 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     let remaining = false;
     if (action === 'uninstall') {
       remaining = await bridge.command({ browserId: connection.browserId, operation: 'extensions.get',
-        args: { extensionId: args.extensionId }, principal: context.principal || 'owner', requestId: requestId + ':verify', timeoutMs: args.timeoutMs })
+        args: { extensionId: args.extensionId }, principal: context.principal || 'owner', requestId: requestId + ':verify', recordReceipt: false, timeoutMs: args.timeoutMs })
         .then(() => true, error => /not found|does not exist|No extension/i.test(error?.message ?? '') ? false : true);
       if (remaining) fail('EXTENSION_VERIFY_MISMATCH', 'Chrome still reports the extension after uninstall.', { extensionId: args.extensionId });
     }
     if (confirmationError && action === 'uninstall' && remaining) throw confirmationError;
     return profileReceipt(profile, action === 'uninstall' ? { ...result, uninstalled: true, extensionId: args.extensionId } : result, startedAt);
+  }
+  async function connectedReadback(action, args, profile, prior, principal) {
+    const connection = connected(profile.browserId);
+    if (!connection) return { status: 'unknown' };
+    const requestId = `${prior.requestId}:readback`;
+    const requestHash = digest({ browserId: connection.browserId, action: 'readback', extensionId: args.extensionId });
+    try {
+      if (action === 'uninstall') {
+        const listed = await bridge.command({ browserId: connection.browserId, operation: 'extensions.list', args: {},
+          principal: 'native-verifier', requestId, requestHash, recordReceipt: false, timeoutMs: 10000 });
+        const extensions = Array.isArray(listed) ? listed : listed.extensions ?? listed.value;
+        if (!Array.isArray(extensions)) return { status: 'unknown' };
+        if (extensions.some(extension => extension.id === args.extensionId)) return { status: 'unknown' };
+        const result = profileReceipt(profile, { extensionId: args.extensionId, uninstalled: true }, Date.now());
+        store.commandReconcile(prior.commandId, principal, result);
+        return terminalStatus(profile, store.commandFind(prior.requestId, principal), prior.requestId);
+      }
+      const current = await bridge.command({ browserId: connection.browserId, operation: 'extensions.get',
+        args: { extensionId: args.extensionId }, principal: 'native-verifier', requestId, requestHash, recordReceipt: false, timeoutMs: 10000 });
+      const extension = current.extension ?? current;
+      const enabled = action === 'enable';
+      if (extension.id !== args.extensionId || extension.enabled !== enabled) return { status: 'unknown' };
+      const result = profileReceipt(profile, { extensionId: extension.id, version: extension.version, enabled }, Date.now());
+      store.commandReconcile(prior.commandId, principal, result);
+      return terminalStatus(profile, store.commandFind(prior.requestId, principal), prior.requestId);
+    } catch { return { status: 'unknown' }; }
   }
   async function multiCall(action, args, context, selected) {
     const requestId = args.requestId ?? context.requestId ?? randomUUID();
@@ -485,7 +517,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         const bootstrapRequestId = `${requestId}:bootstrap`;
         try {
           const synced = await call('bootstrap', {
-            ...args, profileId: profile.id, requestId: bootstrapRequestId,
+            ...args, profile: undefined, profileIds: undefined, browserId: undefined,
+            profileId: profile.id, requestId: bootstrapRequestId,
             verificationTimeoutMs: 1,
           }, { ...context, principal });
           bootstrap = { status: 'completed', requestId: bootstrapRequestId, result: synced };
@@ -498,7 +531,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       }
       try {
         const reconnect = await call('connect', {
-          ...args, profileId: profile.id, requestId,
+          ...args, profile: undefined, profileIds: undefined, browserId: undefined,
+          profileId: profile.id, requestId,
           verificationTimeoutMs: args.verificationTimeoutMs ?? 30000,
         }, { ...context, principal });
         return { ...result, reconnect: { status: 'completed', requestId, result: reconnect, ...(bootstrap ? { bootstrap } : {}) }, verification: reconnect.verification };
@@ -598,6 +632,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { signal: context.signal, timeoutMs: args.timeoutMs });
       return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
     }
+    let connectedMutation;
     if (['enable', 'disable'].includes(action) ||
         (action === 'uninstall' && args.lifecycle !== 'restart' && args.updateMode !== 'restart')) {
       if (!args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
@@ -606,15 +641,19 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         await call('connect', { profileId: profile.id, extensionId: args.extensionId,
           requestId: (args.requestId ?? randomUUID()) + ':connect', verificationTimeoutMs: 15000 }, context);
       }
-      return profileOperation([...(profile.browserId ? [profile.browserId] : []), 'native:' + groupKey(profile)],
-        () => manageConnected(action, args, profile, context));
+      const connectedPayload = requestFor(profile, action, namespace(principal, requestId), {
+        extensionId: args.extensionId,
+        ...(action === 'enable' || action === 'disable' ? { enabled: action === 'enable' } : {}),
+      });
+      connectedMutation = { requestHash: digest({ payload: connectedPayload, executor: profile.executor, force: args.force === true }),
+        payload: connectedPayload };
     }
-    if (!['install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
+    if (!connectedMutation && !['install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
-    const fromFiles = action === 'update' && fileUpdateRequested(args);
-    const payload = requestFor(profile, fromFiles ? 'update_files' : action, namespace(principal, requestId), {
+    const fromFiles = !connectedMutation && action === 'update' && fileUpdateRequested(args);
+    const payload = connectedMutation?.payload ?? requestFor(profile, fromFiles ? 'update_files' : action, namespace(principal, requestId), {
       ...(fromFiles ? { fileScope: context.fileScope ?? [profile.directory] } : {}),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
@@ -622,7 +661,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       ...(args.lifecycle ? { lifecycle: args.lifecycle } : {}),
       ...(args.updateMode ? { updateMode: args.updateMode } : {}),
     });
-    const requestHash = digest({ payload: { ...payload, browserConnected: undefined }, executor: profile.executor, force: args.force === true });
+    const requestHash = connectedMutation?.requestHash ?? digest({ payload: { ...payload, browserConnected: undefined }, executor: profile.executor, force: args.force === true });
     const flightKey = principal + '\0' + requestId;
     const flight = flights.get(flightKey);
     if (flight) {
@@ -634,8 +673,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (holds.has(flightKey)) {
       const prior = store.commandFind(requestId, principal);
       if (prior?.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior?.commandId });
-      const status = await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
-      if (status.status === 'completed') return status.result;
+      const status = connectedMutation
+        ? await connectedReadback(action, args, profile, prior, principal)
+        : await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
+      if (status.status === 'completed') return compactReceipt
+        ? compactStoredResult(profile, status.result, prior?.createdAt) : status.result;
       if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
       fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
         { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
@@ -647,10 +689,16 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const prior = store.commandFind(requestId, principal);
       if (prior) {
         if (prior.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior.commandId });
-        if (prior.status === 'completed') return refreshFileResult(profile, prior, args.verificationTimeoutMs ?? 1);
+        if (prior.status === 'completed') {
+          const result = connectedMutation ? prior.result : await refreshFileResult(profile, prior, args.verificationTimeoutMs ?? 1);
+          return compactReceipt ? compactStoredResult(profile, result, prior.createdAt) : result;
+        }
         if (prior.status === 'unknown' || prior.status === 'sent') {
-          const status = await nativeStatus(profile, requestId, principal, context);
-          if (status.status === 'completed') return status.result;
+          const status = connectedMutation
+            ? await connectedReadback(action, args, profile, prior, principal)
+            : await nativeStatus(profile, requestId, principal, context);
+          if (status.status === 'completed') return compactReceipt
+            ? compactStoredResult(profile, status.result, prior.createdAt) : status.result;
           if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
           retainHold(profile, prior);
           fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
@@ -672,6 +720,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       };
       try {
         const startedAt = Date.now();
+        if (connectedMutation) {
+          const result = await manageConnected(action, { ...args, requestId }, profile, context, requestHash);
+          store.commandFinish(commandId, result);
+          return result;
+        }
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
         if (fromFiles && !validFileReceipt(native, args.extensionId))
           fail('OUTCOME_UNKNOWN', 'The native worker did not return a file-update reload receipt.', { outcomeUnknown: true, actionMayHaveOccurred: true });

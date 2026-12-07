@@ -11,14 +11,15 @@ func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -
 }
 
 let args = CommandLine.arguments
-guard args.count == 11, ["profile", "probe", "press", "install", "store", "uninstall-confirm"].contains(args[1]),
+guard args.count == 12, ["profile", "probe", "press", "install", "store", "uninstall-confirm"].contains(args[1]),
       let pid = Int32(args[2]), let wid = Int(args[3]), let tid = Int(args[4]),
       args[7].range(of: "^[a-p]{32}$", options: .regularExpression) != nil,
       args[8].range(of: "^chrome://version/#bezbrowser-[a-f0-9-]+$", options: .regularExpression) != nil,
       AXIsProcessTrusted() else { finish("unavailable", "Chrome's native Accessibility interface is unavailable.") }
 let mode = args[1], profile = args[5], directory = args[6], extensionId = args[7]
 let expected = mode == "profile" ? args[8] : args[9]
-let executable = URL(fileURLWithPath: args[10]).resolvingSymlinksInPath()
+let extensionName = args[10] == "-" ? nil : args[10]
+let executable = URL(fileURLWithPath: args[11]).resolvingSymlinksInPath()
 guard let app = NSRunningApplication(processIdentifier: pid),
       app.bundleIdentifier == "com.google.Chrome",
       app.executableURL?.resolvingSymlinksInPath().path == executable.path else {
@@ -63,34 +64,39 @@ let completed = Set(["Reloaded", "Перезапущено.", "Перезагр�
 let failures = Set(["Failed to load extension", "Ошибка загрузки", "Не удалось загрузить расширение"])
 let developerLabels = ["developer mode", "режим разработчика"]
 let loadLabels = ["load unpacked", "загрузить распакованное", "загрузить распакованное расширение", "распаковать"]
-let storeLabels = ["add to chrome", "добавить в chrome", "добавить в chrome", "install", "установить"]
-let confirmLabels = ["add extension", "добавить расширение", "install extension", "установить расширение", "remove", "удалить", "uninstall"]
+let storeLabels = ["add to chrome", "добавить в chrome"]
+let confirmLabels = ["add extension", "добавить расширение", "remove", "удалить", "uninstall", "удалить расширение"]
 let skip = Set(["AXTabGroup", "AXToolbar", "AXMenuBar", "AXMenu", "AXTab", "AXPopUpButton"])
 let absPath = mode == "profile" ? profile : directory
 let pathForms = [absPath, (absPath as NSString).abbreviatingWithTildeInPath]
 func containsLabel(_ text: String, _ labels: [String]) -> Bool {
     let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return labels.contains { normalized == $0 || normalized.contains($0) }
+    return labels.contains(normalized)
+}
+func isTarget(_ text: String) -> Bool {
+    let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return normalized == extensionId.lowercased() || (extensionName != nil && normalized == extensionName!.lowercased())
 }
 
 func collect() -> Evidence {
     var e = Evidence(), seen = 0
-    func visit(_ el: AXUIElement, _ depth: Int, _ insideWebArea: Bool) {
+    func visit(_ el: AXUIElement, _ depth: Int, _ insideWebArea: Bool, _ insideTarget: Bool) {
         if depth > 45 || seen > 3500 { return }
         seen += 1
         let role = attr(el, "AXRole") as? String ?? ""
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
-        if web || mode == "uninstall-confirm" {
+        if web || mode == "uninstall-confirm" || mode == "store" {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let target = insideTarget || text.contains(where: isTarget)
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
                 if role == "AXLink" && text.contains(where: { value in pathForms.contains(where: {
                     value == $0 || value.hasSuffix(" " + $0) || value.hasSuffix(": " + $0)
                 }) }) { e.path = true }
-                if role == "AXButton" && text.contains(where: reloadLabels.contains) &&
+                if role == "AXButton" && target && text.contains(where: reloadLabels.contains) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.buttons.append(el) }
                 if role == "AXCheckBox" && text.contains(where: { containsLabel($0, developerLabels) }) {
                     e.developer.append(el)
@@ -98,17 +104,17 @@ func collect() -> Evidence {
                 }
                 if role == "AXButton" && text.contains(where: { containsLabel($0, loadLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.load.append(el) }
-                if role == "AXButton" && text.contains(where: { containsLabel($0, storeLabels) }) &&
+                if role == "AXButton" && target && text.contains(where: { containsLabel($0, storeLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
-                if role == "AXButton" && text.contains(where: { containsLabel($0, confirmLabels) }) &&
+                if role == "AXButton" && target && text.contains(where: { containsLabel($0, confirmLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.confirm.append(el) }
                 if text.contains(where: completed.contains) { e.succeeded = true }
                 if text.contains(where: failures.contains) { e.failed = true }
             }
         }
-        for child in attr(el, "AXChildren") as? [AXUIElement] ?? [] { visit(child, depth + 1, web) }
+        for child in attr(el, "AXChildren") as? [AXUIElement] ?? [] { visit(child, depth + 1, web, target) }
     }
-    if let window = attr(root, "AXFocusedWindow") { visit(window as! AXUIElement, 0, false) }
+    if let window = attr(root, "AXFocusedWindow") { visit(window as! AXUIElement, 0, false, false) }
     return e
 }
 

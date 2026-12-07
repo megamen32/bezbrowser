@@ -565,7 +565,7 @@ async function updateFiles(request, binding, locations, journal, save, previous,
   const receipt = await withMacExtensionReload(binding, request.extensionId, previous.path, reload =>
     promoteExtensionFiles({ prepared, target, extensionId: request.extensionId,
       checkWritableScope: () => proveFileScope(request, binding, locations, target, remembered),
-      reload, journal, save, signal }));
+      reload, journal, save, signal }), undefined, previous.name);
   await updateRegistry(locations, request.extensionId, { ...prepared, directory: target, extensionId: request.extensionId,
     identity: { ...prepared.identity, extensionId: request.extensionId }, managed: remembered?.path === target && remembered.managed === true },
     { ...request, source }, { version: prepared.manifest.version, enabled: true, installType: previous.installType });
@@ -582,17 +582,23 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (!request.browserConnected) await connectProfile(binding, journal, save);
   const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
   let parsed = parseExtensionSource(request.source);
+  let extensionName;
   if (parsed.kind === 'query') {
     const found = await searchExtensionSources({ query: parsed.value, signal });
     const exact = found.candidates.filter(candidate => candidate.name.trim().toLocaleLowerCase('en-US') === parsed.value.trim().toLocaleLowerCase('en-US'));
     assert(exact.length === 1, exact.length ? 'SOURCE_AMBIGUOUS' : 'SOURCE_NOT_FOUND',
       exact.length ? 'Choose the intended Chrome Web Store extension ID.' : 'No matching Chrome Web Store extension was found.');
     parsed = { kind: 'store', value: exact[0].url, extensionId: exact[0].extensionId };
+    extensionName = exact[0].name;
+  }
+  if (parsed.kind === 'store' && !extensionName) {
+    const found = await searchExtensionSources({ query: parsed.extensionId, signal });
+    extensionName = found.candidates.find(candidate => candidate.extensionId === parsed.extensionId)?.name;
   }
   journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
   if (parsed.kind === 'store') {
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
-    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, url, mode: 'store' });
+    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store' });
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
       extensionId: parsed.extensionId, enabled: true, installed: true, persistent: true,
       installType: 'normal', ui, journalPath: locations.journalPath };
@@ -606,7 +612,8 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (previous && previous.extensionId === prepared.extensionId)
     throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
   journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
-  const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, directory: prepared.directory, mode: 'unpacked' });
+  const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
+    directory: prepared.directory, mode: 'unpacked' });
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
     installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };
@@ -628,7 +635,7 @@ async function performMutation(request, binding, locations, journal, save, signa
     const { checkMacConsoleSession, confirmMacExtensionUninstall } = await import('./extension-worker-macos-reload.mjs');
     await checkMacConsoleSession(binding.identity.uid);
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
-      extensionId: request.extensionId, confirmation: await confirmMacExtensionUninstall(binding, request.extensionId),
+      extensionId: request.extensionId, confirmation: await confirmMacExtensionUninstall(binding, request.extensionId, undefined, previous?.name),
       journalPath: locations.journalPath };
   }
   if (request.action === 'bootstrap') {
