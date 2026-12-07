@@ -157,6 +157,10 @@ async function callAgentDesktop(command, args = [], windowId) {
   return result.data;
 }
 
+export async function runAquaExecutable(executable, args, command = 'command') {
+  return callAgentDesktopAqua(executable, args, command);
+}
+
 async function windowForPid(pid) {
   const windows = await callAgentDesktop('list-windows');
   const candidates = windows.filter(window => window.pid === pid && window.accessible === true);

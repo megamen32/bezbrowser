@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { isAgentDesktopMissing, runAgentDesktopStep } from './agent-desktop-macos.mjs';
+import { isAgentDesktopMissing, runAgentDesktopStep, runAquaExecutable } from './agent-desktop-macos.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -73,10 +73,7 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
     binding.profilePath, directory, extensionId, handle.check,
     expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
   try {
-    const { stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 22000, maxBuffer: 64 * 1024 });
-    let result;
-    try { result = JSON.parse(stdout); }
-    catch { throw failure('The native helper returned an incomplete receipt.', mode === 'press' && stderr.includes('AXPress dispatch')); }
+    const result = await runAquaExecutable('/usr/bin/swift', args, mode);
     if (result.status === 'ready' || result.status === 'reloaded') return result;
     if (result.status === 'failed') {
       const error = failure(result.reason ?? 'Chrome rejected loading the new extension package.');
@@ -87,10 +84,7 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
     throw failure(result.reason ?? 'Chrome did not confirm the requested extension reload.', result.dispatched === true);
   } catch (error) {
     if (error.details) throw error;
-    // The helper flushes the dispatch marker immediately before the native click.
-    // A kill after that marker must never be treated as an unattempted action.
-    throw failure('The native Chrome Accessibility helper could not complete.', error.stdout?.includes('AXPress dispatch') ||
-      error.stderr?.includes('AXPress dispatch'));
+    throw failure('The native Chrome Accessibility helper could not complete.', mode === 'press');
   }
 }
 
