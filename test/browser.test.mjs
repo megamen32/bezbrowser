@@ -264,3 +264,86 @@ test('a duplicate create after release cannot resurrect a lease or regroup its t
   assert.equal(created, 1);
   assert.deepEqual(f.service.store.list('test-browser'), []);
 });
+
+test('tab actions without leaseId reuse the caller lease or claim an unleased tab', async t => {
+  const seen=[];
+  const f=await fixture(t, async frame=>{ seen.push(frame); return {result:{value:true}}; });
+  await f.service.callTool('browser_evaluate',{tabId:1,expression:'1'},{principal:'a'});
+  const owned=f.service.store.owned('test-browser',1,'a');
+  assert.ok(owned, 'an unleased tab is claimed implicitly');
+  await f.service.callTool('browser_evaluate',{tabId:1,expression:'2'},{principal:'a'});
+  assert.equal(f.service.store.owned('test-browser',1,'a').leaseId, owned.leaseId, 'the same lease is reused');
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,expression:'3'},{principal:'b'}),{code:'TAB_LEASED'});
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:'wrong',expression:'4'},{principal:'a'}),{code:'LEASE_REQUIRED'});
+  assert.equal(seen.length,2);
+});
+
+test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
+  const seen=[];
+  let submitMode='key';
+  const f=await fixture(t, async frame=>{ seen.push(frame);
+    if (frame.operation==='type') return {typed:true,characters:2};
+    if (frame.operation==='evaluate' && /data-bezbrowser-submit/.test(frame.args.expression)) return {result:{value:submitMode}};
+    return {result:{value:true}}; });
+  await f.service.callTool('browser_key',{tabId:1,key:'Enter',selector:'#q'},{principal:'a',requestId:'k1'});
+  assert.deepEqual(seen.map(x=>x.operation),['evaluate','key']);
+  assert.match(seen[0].args.expression,/#q/);
+  assert.equal(seen[1].args.key,'Enter');
+  assert.equal(seen[1].args.selector,undefined);
+  seen.length=0;
+  const typed=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t1'});
+  assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','evaluate','key']);
+  assert.equal(seen[0].args.submit,undefined);
+  assert.equal(typed.submitted,'key');
+  seen.length=0; submitMode='click';
+  const clicked=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t2'});
+  assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','click']);
+  assert.equal(seen[2].args.selector,'[data-bezbrowser-submit]');
+  assert.equal(clicked.submitted,'click');
+});
+
+test('browser_login uses a Chrome suggestion only when Chrome previews it', async t => {
+  const seen=[]; let phase='empty';
+  const f=await fixture(t, async frame=>{
+    seen.push(frame.operation+(frame.args.key?':'+frame.args.key:''));
+    if (frame.operation==='key' && frame.args.key==='ArrowDown') phase='preview';
+    if (frame.operation==='key' && frame.args.key==='Enter' && phase==='preview') phase='filled';
+    if (frame.operation==='evaluate' && /autofill = el/.test(frame.args.expression)) {
+      const pass = phase==='empty' ? {filled:false,autofill:false} : phase==='preview' ? {filled:true,autofill:true} : {filled:true,autofill:true};
+      return {result:{value:{username:{filled:phase!=='empty',autofill:phase!=='empty'},password:pass}}};
+    }
+    return {result:{value:true}};
+  });
+  const result=await f.service.callTool('browser_login',{tabId:1,submit:true},{principal:'a',requestId:'l1'});
+  assert.equal(result.source,'chrome'); assert.equal(result.passwordFilled,true); assert.equal(result.submitted,true);
+  assert.ok(seen.includes('key:ArrowDown') && seen.includes('key:Enter') && seen.includes('click'));
+  assert.ok(!seen.includes('key:Escape'));
+});
+
+test('browser_login never presses Enter without a Chrome preview and asks for a secret', async t => {
+  const seen=[];
+  const f=await fixture(t, async frame=>{
+    seen.push(frame.operation+(frame.args.key?':'+frame.args.key:''));
+    if (frame.operation==='evaluate' && /autofill = el/.test(frame.args.expression))
+      return {result:{value:{username:{filled:false,autofill:false},password:{filled:false,autofill:false}}}};
+    return {result:{value:true}};
+  });
+  const result=await f.service.callTool('browser_login',{tabId:1,submit:true},{principal:'a',requestId:'l2'});
+  assert.equal(result.source,'none'); assert.equal(result.submitted,false);
+  assert.match(result.next,/secret_request/);
+  assert.ok(seen.includes('key:Escape')); assert.ok(!seen.includes('key:Enter'));
+});
+
+test('browser_login types a supplied password without echoing it', async t => {
+  const typed=[]; let filled=false;
+  const f=await fixture(t, async frame=>{
+    if (frame.operation==='type') { typed.push(frame.args); filled=true; return {typed:true,characters:frame.args.text.length}; }
+    if (frame.operation==='evaluate' && /autofill = el/.test(frame.args.expression))
+      return {result:{value:{username:{filled,autofill:false},password:{filled,autofill:false}}}};
+    return {result:{value:true}};
+  });
+  const result=await f.service.callTool('browser_login',{tabId:1,username:'me@example.com',password:'s3cr3t-value'},{principal:'a',requestId:'l3'});
+  assert.equal(result.source,'supplied'); assert.equal(result.passwordFilled,true);
+  assert.equal(typed.length,2); assert.equal(typed[1].text,'s3cr3t-value');
+  assert.ok(!JSON.stringify(result).includes('s3cr3t'));
+});
