@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError, fail } from './leases.mjs';
 import { extensionIdFromKey, parseExtensionSource } from './extension-sources.mjs';
+import { profileReceipt, resolveProfileTargets } from './extension-fast.mjs';
 import manifest from '../extension/manifest.json' with { type: 'json' };
 
 const bridgeExtensionId = extensionIdFromKey(manifest.key);
@@ -182,17 +183,34 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return native;
   };
   const groupKey = profile => digest({ host: profile.expectedHost, uid: profile.expectedUid, userDataDir: profile.userDataDir });
-  function select(args) {
-    let profile;
-    if (args.profileId !== undefined) profile = byId.get(args.profileId);
-    else if (args.browserId !== undefined) profile = configured.find(item => item.browserId === args.browserId);
-    else if (configured.length === 1) profile = configured[0];
-    if (!profile) fail(configured.length ? 'NATIVE_PROFILE_REQUIRED' : 'NATIVE_EXECUTOR_UNAVAILABLE',
-      configured.length ? 'Choose the exact native profileId from browser_profiles.' : 'This MCP has no native executor configured. Direct browser and installed-extension commands remain available.',
+  function selectMany(args) {
+    const selector = args.profile !== undefined ? args.profile :
+      args.profileIds !== undefined ? args.profileIds :
+        args.profileId !== undefined ? [args.profileId] :
+          args.browserId !== undefined ? [args.browserId] : undefined;
+    if (selector !== undefined) {
+      let selected;
+      try { selected = resolveProfileTargets(configured, selector); }
+      catch (error) {
+        fail('NATIVE_PROFILE_REQUIRED', error.message, { profileIds: configured.map(item => item.id), dispatched: false });
+      }
+      if (args.profileId !== undefined && selected.length === 1 && selected[0].id !== args.profileId)
+        fail('PROFILE_IDENTITY_MISMATCH', 'profileId and profile identify different profiles.', { dispatched: false });
+      if (args.browserId !== undefined && selected.length === 1 && selected[0].browserId !== args.browserId)
+        fail('PROFILE_IDENTITY_MISMATCH', 'browserId and profile identify different profiles.', { dispatched: false });
+      if (!selected.length) fail('NATIVE_PROFILE_REQUIRED', 'Choose a configured native profile.', { profileIds: configured.map(item => item.id), dispatched: false });
+      return selected;
+    }
+    if (configured.length === 1) return configured;
+    fail(configured.length ? 'NATIVE_PROFILE_REQUIRED' : 'NATIVE_EXECUTOR_UNAVAILABLE',
+      configured.length ? 'Choose a configured profile by profile, profileId, or browserId.' : 'This MCP has no native executor configured. Direct browser and installed-extension commands remain available.',
       { profileIds: configured.map(item => item.id), dispatched: false });
-    if (args.browserId !== undefined && profile.browserId !== args.browserId)
-      fail('PROFILE_IDENTITY_MISMATCH', 'profileId and browserId identify different profiles.', { dispatched: false });
-    return profile;
+  }
+  function select(args) {
+    const selected = selectMany(args);
+    if (selected.length !== 1) fail('NATIVE_PROFILE_REQUIRED', 'This operation requires one profile. Use one profile selector or a supported multi-profile action.',
+      { profileIds: selected.map(item => item.id), dispatched: false });
+    return selected[0];
   }
   function affected(profile, directories) {
     const group = groupKey(profile);
@@ -376,17 +394,73 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       reason: lastError?.code || (previousBootId && connected(profile.browserId)?.bootId === previousBootId
         ? 'EXTENSION_WORKER_NOT_RELOADED' : 'BROWSER_NOT_CONNECTED') };
   }
+  async function ensureConnected(profile, extensionId, context, requestId) {
+    if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding.', { dispatched: false });
+    const connection = connected(profile.browserId);
+    if (!connection) fail('BROWSER_NOT_CONNECTED', 'The selected profile did not connect after opening.', { dispatched: false });
+    return connection;
+  }
+  async function manageConnected(action, args, profile, context) {
+    const startedAt = Date.now();
+    const requestId = args.requestId ?? context.requestId ?? randomUUID();
+    const connection = await ensureConnected(profile, args.extensionId, context, requestId);
+    const operation = action === 'uninstall' ? 'extensions.uninstall' : 'extensions.enable';
+    const command = bridge.command({ browserId: connection.browserId, operation,
+      args: { extensionId: args.extensionId, ...(operation === 'extensions.enable' ? { enabled: action === 'enable' } : {}) },
+      principal: context.principal || 'owner', requestId, timeoutMs: args.timeoutMs });
+    let confirmationError;
+    if (action === 'uninstall' && process.platform === 'darwin') {
+      await delay(50);
+      try {
+        const request = requestFor(profile, 'confirm_uninstall', namespace(context.principal || 'owner', requestId), { extensionId: args.extensionId });
+        await runWorker(profile, request, { mutation: true, timeoutMs: Math.min(args.timeoutMs ?? 15000, 15000) });
+      } catch (error) { confirmationError = error; }
+    }
+    let result;
+    try { result = await command; }
+    catch (error) {
+      if (confirmationError) throw confirmationError;
+      throw error;
+    }
+    let remaining = false;
+    if (action === 'uninstall') {
+      remaining = await bridge.command({ browserId: connection.browserId, operation: 'extensions.get',
+        args: { extensionId: args.extensionId }, principal: context.principal || 'owner', requestId: requestId + ':verify', timeoutMs: args.timeoutMs })
+        .then(() => true, error => /not found|does not exist|No extension/i.test(error?.message ?? '') ? false : true);
+      if (remaining) fail('EXTENSION_VERIFY_MISMATCH', 'Chrome still reports the extension after uninstall.', { extensionId: args.extensionId });
+    }
+    if (confirmationError && action === 'uninstall' && remaining) throw confirmationError;
+    return profileReceipt(profile, action === 'uninstall' ? { ...result, uninstalled: true, extensionId: args.extensionId } : result, startedAt);
+  }
+  async function multiCall(action, args, context, selected) {
+    const requestId = args.requestId ?? context.requestId ?? randomUUID();
+    const profiles = [];
+    for (const profile of selected) {
+      const childRequestId = `${requestId}:${profile.id}`;
+      try {
+        const result = await call(action, { ...args, profile: undefined, profileIds: undefined,
+          profileId: profile.id, browserId: undefined, compactReceipt: true, requestId: childRequestId }, { ...context, requestId: childRequestId });
+        profiles.push({ ...result, status: 'completed' });
+      } catch (error) {
+        profiles.push({ profile: profile.name ?? profile.profileName ?? profile.directory ?? profile.id,
+          status: outcomeUnknown(error) ? 'unknown' : 'failed', error: { code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message } });
+      }
+    }
+    return { action, requestId, profiles, complete: profiles.every(item => item.status === 'completed') };
+  }
   async function fleetUpdate(args, context) {
     const principal = context.principal || 'owner';
     const requestId = args.requestId ?? context.requestId ?? randomUUID();
     if (typeof requestId !== 'string' || !requestId || requestId.length > 200)
       fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 200 characters.');
     if (!args.extensionId) fail('EXTENSION_REQUIRED', 'fleet_update requires an extensionId.');
-    if (args.profileIds !== undefined && !Array.isArray(args.profileIds))
-      fail('NATIVE_PROFILE_REQUIRED', 'profileIds must be an array of configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
-    const selected = args.profileIds === undefined ? configured : configured.filter(profile => args.profileIds.includes(profile.id));
-    if (args.profileIds !== undefined && selected.length !== args.profileIds.length)
-      fail('NATIVE_PROFILE_REQUIRED', 'profileIds must contain only configured native profile IDs.', { profileIds: configured.map(profile => profile.id) });
+    const selector = args.profile !== undefined ? args.profile : args.profileIds;
+    let selected;
+    if (selector === undefined) selected = configured;
+    else {
+      try { selected = resolveProfileTargets(configured, selector); }
+      catch (error) { fail('NATIVE_PROFILE_REQUIRED', error.message, { profileIds: configured.map(profile => profile.id) }); }
+    }
     if (!selected.length) fail('NATIVE_PROFILE_REQUIRED', 'fleet_update requires at least one configured native profile.', { profileIds: configured.map(profile => profile.id) });
     const fromFiles = fileUpdateRequested(args);
     const retryable = error => error?.details?.dispatched === false && !outcomeUnknown(error)
@@ -468,7 +542,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         }
         try {
           const update = await call('update', {
-            ...args, profileId: profile.id, requestId: request,
+            ...args, profile: undefined, profileIds: undefined, profileId: profile.id, requestId: request,
             verificationTimeoutMs: args.verificationTimeoutMs ?? 5000,
           }, { ...context, principal,
             fileScope: selected.filter(item => groupKey(item) === groupKey(profile)).map(item => item.directory).sort() });
@@ -507,7 +581,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   async function call(action, args, context = {}) {
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'fleet_update') return fleetUpdate(args, context);
-    const profile = select(args);
+    const compactReceipt = args.profile !== undefined || args.profileIds !== undefined || args.compactReceipt === true;
+    const selected = selectMany(args);
+    if (selected.length > 1) return multiCall(action, args, context, selected);
+    const profile = selected[0];
+    args = { ...args, profileId: profile.id, profile: undefined, profileIds: undefined, compactReceipt };
     const principal = context.principal || 'owner';
     const requestId = args.requestId ?? context.requestId ?? randomUUID();
     if (typeof requestId !== 'string' || !requestId || requestId.length > 256) fail('INVALID_REQUEST_ID', 'requestId must be a nonempty string of at most 256 characters.');
@@ -520,6 +598,17 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { signal: context.signal, timeoutMs: args.timeoutMs });
       return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
     }
+    if (['enable', 'disable'].includes(action) ||
+        (action === 'uninstall' && args.lifecycle !== 'restart' && args.updateMode !== 'restart')) {
+      if (!args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
+      if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding.', { dispatched: false });
+      if (!connected(profile.browserId)) {
+        await call('connect', { profileId: profile.id, extensionId: args.extensionId,
+          requestId: (args.requestId ?? randomUUID()) + ':connect', verificationTimeoutMs: 15000 }, context);
+      }
+      return profileOperation([...(profile.browserId ? [profile.browserId] : []), 'native:' + groupKey(profile)],
+        () => manageConnected(action, args, profile, context));
+    }
     if (!['install', 'update', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(action)) fail('INVALID_ACTION', 'Unsupported native extension action.');
     if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
     if (action === 'install' && args.source === undefined) fail('SOURCE_REQUIRED', 'install requires an unpacked path, package URL/path, Web Store ID/link, or query.', { dispatched: false });
@@ -529,8 +618,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       ...(fromFiles ? { fileScope: context.fileScope ?? [profile.directory] } : {}),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
+      ...(profile.browserId ? { browserConnected: Boolean(connected(profile.browserId)) } : {}),
+      ...(args.lifecycle ? { lifecycle: args.lifecycle } : {}),
+      ...(args.updateMode ? { updateMode: args.updateMode } : {}),
     });
-    const requestHash = digest({ payload, executor: profile.executor, force: args.force === true });
+    const requestHash = digest({ payload: { ...payload, browserConnected: undefined }, executor: profile.executor, force: args.force === true });
     const flightKey = principal + '\0' + requestId;
     const flight = flights.get(flightKey);
     if (flight) {
@@ -579,13 +671,14 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         if (!closing && holds.has(flightKey)) reconcileReceipt(profile, store.commandFind(requestId, principal), receipt);
       };
       try {
+        const startedAt = Date.now();
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
         if (fromFiles && !validFileReceipt(native, args.extensionId))
           fail('OUTCOME_UNKNOWN', 'The native worker did not return a file-update reload receipt.', { outcomeUnknown: true, actionMayHaveOccurred: true });
         const verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000, previousBootId);
         const result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native, verification };
         store.commandFinish(commandId, result);
-        return result;
+        return args.compactReceipt ? profileReceipt(profile, result, startedAt) : result;
       } catch (error) {
         const wrapped = workerError(error);
         wrapped.details = { ...wrapped.details, commandId, requestId, profileId: profile.id };

@@ -60,9 +60,10 @@ async function jxa(action, args) {
   return JSON.parse(stdout);
 }
 
-async function nativeStep(mode, handle, binding, extensionId, directory) {
+async function nativeStep(mode, handle, binding, extensionId, directory, expectedUrl) {
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
-    binding.profilePath, directory, extensionId, handle.check, binding.executable];
+    binding.profilePath, directory, extensionId, handle.check,
+    expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), binding.executable];
   try {
     const { stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 22000, maxBuffer: 64 * 1024 });
     let result;
@@ -178,4 +179,30 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
     throw operationError;
   }
   return cleanupWarning ? { ...result, uiCleanupWarning: cleanupWarning } : result;
+}
+
+export async function withMacExtensionInstall(binding, { extensionId, directory, url, mode }, api = native) {
+  eligible(binding, extensionId, directory ?? binding.profilePath);
+  let tab;
+  try {
+    const target = mode === 'store' ? url : 'chrome://extensions/';
+    tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
+    await api.nativeStep('profile', tab, binding, extensionId, directory ?? binding.profilePath);
+    await api.jxa('navigate', [JSON.stringify(tab), target]);
+    const receipt = await api.nativeStep(mode === 'store' ? 'store' : 'install', tab, binding,
+      extensionId, directory ?? binding.profilePath, target);
+    return { method: 'macOS-Chrome-extensions-UI', installScope: 'extension', ...receipt };
+  } finally {
+    if (tab) await api.jxa('close', [JSON.stringify(tab), extensionId]).catch(() => {});
+  }
+}
+
+export async function confirmMacExtensionUninstall(binding, extensionId, api = native) {
+  eligible(binding, extensionId, binding.profilePath);
+  const { profileProcessState } = await import('./install-native-profile-template.mjs');
+  const state = await profileProcessState(binding.profilePath, binding.browser);
+  if (state.processes.length !== 1) throw failure('The bound Chrome data directory must have one running browser process.');
+  const capture = await api.jxa('capture', [String(state.processes[0].pid)]);
+  const result = await api.nativeStep('uninstall-confirm', capture, binding, extensionId, binding.profilePath);
+  return { method: 'macOS-Chrome-native-confirmation', ...result };
 }

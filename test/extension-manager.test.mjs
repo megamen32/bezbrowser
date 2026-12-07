@@ -74,6 +74,15 @@ test('native install is idempotent per principal, including concurrent requests 
   await assert.rejects(manager.call('status', {}, { principal: 'alice' }), { code: 'REQUEST_ID_REQUIRED' });
 });
 
+test('one selector installs in every matching profile and returns compact receipts', async t => {
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'carevio', browserId: 'b4', directory: 'Profile 4', label: 'Carevio' })];
+  const { manager } = managerFixture(t, async () => nativeResult, profiles, new Bridge(['b0', 'b4']));
+  const result = await manager.call('install', { profile: '*', source: '/package', requestId: 'all' });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.profiles.map(item => item.profile), ['Default', 'Profile 4']);
+  assert.ok(result.profiles.every(item => item.extensionId === extensionId && Number.isInteger(item.ms)));
+});
+
 test('fleet_update fans out one durable update per configured profile and is idempotent', async t => {
   const calls = [];
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1' })];
@@ -255,17 +264,21 @@ test('real service gates unbound native profiles sharing one Chrome data directo
   await assert.rejects(service.callTool('browser_extensions', { action: 'list', profileId: 'fixture' }), { code: 'BROWSER_NOT_BOUND' });
 });
 
-test('native uninstall reports success only after live absence is observed', async t => {
+test('connected uninstall uses chrome.management and verifies live absence', async t => {
   const bridge = new Bridge(['b']);
-  let listCalls = 0;
-  bridge.command = async ({ operation }) => { assert.equal(operation, 'extensions.list'); listCalls++; return []; };
-  const { manager } = managerFixture(t, async (_profile, request) => {
-    assert.equal(request.action, 'uninstall'); return { ...nativeResult, action: 'uninstall', uninstalled: true };
+  const operations = [];
+  bridge.command = async ({ operation }) => {
+    operations.push(operation);
+    if (operation === 'extensions.get') throw new Error('No extension with this ID');
+    return { uninstalled: true, extensionId };
+  };
+  const { manager } = managerFixture(t, async () => {
+    throw new Error('The macOS confirmation helper is not needed on Linux.');
   }, [profile({ browserId: 'b' })], bridge);
   const result = await manager.call('uninstall', { extensionId, requestId: 'remove' });
-  assert.equal(result.verification.live, 'verified');
-  assert.equal(result.verification.absent, true);
-  assert.equal(listCalls, 1);
+  assert.equal(result.extensionId, extensionId);
+  assert.equal(result.enabled, false);
+  assert.deepEqual(operations, ['extensions.uninstall', 'extensions.get']);
 });
 
 async function within(promise, timeoutMs = 3000) {

@@ -1,5 +1,9 @@
 # bezbrowser: самостоятельный браузерный MCP
 
+## Fast browser extension management, 7 December 2026
+
+Task owner: Codex. Target: macOS Chrome extension install and management without browser restart, with selector-based one-call profile fan-out. Current evidence: focused selector, receipt, AX matching and manager tests pass. Next proof: deploy the candidate to Mac M1 and run the requested Profile 4 live lifecycle while recording Chrome PID and wall-clock timings.
+
 ## Принятое решение, 12 ноября 2026
 
 Пользователь поручил заменить браузерный транспорт собственным bezbrowser. Главная проверка результата: установленное расширение выполняет действия через chrome.debugger без повторного блокирующего разрешения remote debugging.

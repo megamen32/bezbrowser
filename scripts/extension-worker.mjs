@@ -18,8 +18,8 @@ const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 const idPattern = /^[a-p]{32}$/;
-const mutationActions = new Set(['install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall']);
-const actions = new Set(['probe', 'resolve', 'install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'status']);
+const mutationActions = new Set(['install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall']);
+const actions = new Set(['probe', 'resolve', 'install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall', 'status']);
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
 const assert = (condition, code, message) => { if (!condition) throw fail(code, message); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -574,6 +574,46 @@ async function updateFiles(request, binding, locations, journal, save, previous,
     reloadScope: 'extension', ...receipt, journalPath: locations.journalPath };
 }
 
+async function installFast(request, binding, locations, journal, save, previous, signal) {
+  assert(process.platform === 'darwin' && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
+    'Fast install currently requires a running macOS Google Chrome profile. Retry with lifecycle:"restart".');
+  const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
+  await checkMacConsoleSession(binding.identity.uid);
+  if (!request.browserConnected) await connectProfile(binding, journal, save);
+  const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
+  let parsed = parseExtensionSource(request.source);
+  if (parsed.kind === 'query') {
+    const found = await searchExtensionSources({ query: parsed.value, signal });
+    const exact = found.candidates.filter(candidate => candidate.name.trim().toLocaleLowerCase('en-US') === parsed.value.trim().toLocaleLowerCase('en-US'));
+    assert(exact.length === 1, exact.length ? 'SOURCE_AMBIGUOUS' : 'SOURCE_NOT_FOUND',
+      exact.length ? 'Choose the intended Chrome Web Store extension ID.' : 'No matching Chrome Web Store extension was found.');
+    parsed = { kind: 'store', value: exact[0].url, extensionId: exact[0].extensionId };
+  }
+  journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
+  if (parsed.kind === 'store') {
+    const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
+    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, url, mode: 'store' });
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: parsed.extensionId, enabled: true, installed: true, persistent: true,
+      installType: 'normal', ui, journalPath: locations.journalPath };
+  }
+  journal.phase = 'preparing-source'; await save();
+  const prepared = await prepare(request, binding, path.join(locations.operation, 'packages'), signal);
+  if (previous && previous.extensionId === prepared.extensionId && previous.version === prepared.manifest.version)
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
+      persistent: previous.persistent, installType: previous.installType, idempotentNoop: true, journalPath: locations.journalPath };
+  if (previous && previous.extensionId === prepared.extensionId)
+    throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
+  journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
+  const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, directory: prepared.directory, mode: 'unpacked' });
+  const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
+    extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
+    installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };
+  await updateRegistry(locations, prepared.extensionId, prepared, request, { version: prepared.manifest.version, enabled: true, installType: 'development' });
+  return result;
+}
+
 async function performMutation(request, binding, locations, journal, save, signal) {
   let previous, prepared, templatePath, pathPromotion, uninstallNative;
   const installs = request.action === 'install' || request.action === 'update';
@@ -583,6 +623,13 @@ async function performMutation(request, binding, locations, journal, save, signa
   if (request.action === 'update_files') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
     return updateFiles(request, binding, locations, journal, save, previous, signal);
+  }
+  if (request.action === 'confirm_uninstall') {
+    const { checkMacConsoleSession, confirmMacExtensionUninstall } = await import('./extension-worker-macos-reload.mjs');
+    await checkMacConsoleSession(binding.identity.uid);
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: request.extensionId, confirmation: await confirmMacExtensionUninstall(binding, request.extensionId),
+      journalPath: locations.journalPath };
   }
   if (request.action === 'bootstrap') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
@@ -605,6 +652,12 @@ async function performMutation(request, binding, locations, journal, save, signa
       journalPath: locations.journalPath };
   }
   if (installs) {
+    if (request.action === 'install' && request.lifecycle !== 'restart' && request.updateMode !== 'restart' &&
+        process.platform === 'darwin' && binding.browser.family === 'chrome')
+      return installFast(request, binding, locations, journal, save, previous, signal).catch(error => {
+        error.details = { ...error.details, next_action: 'lifecycle:"restart"' };
+        throw error;
+      });
     const effective = { ...request };
     const registry = await readJson(locations.registryPath, { extensions: {} });
     const remembered = previous ? registry.extensions[previous.extensionId] : undefined;
@@ -817,7 +870,7 @@ export async function runExtensionWorker(request, { signal } = {}) {
   try {
     assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
     if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-    if (['update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
+    if (['update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
     if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
       'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
     if (request.action === 'update_files' && request.fileScope !== undefined) assert(Array.isArray(request.fileScope) && request.fileScope.length > 0 && request.fileScope.every(value => validString(value) && path.basename(value) === value && value !== '..' && value !== '.'), 'INVALID_FILE_SCOPE', 'Use physical Chrome profile directory names in fileScope.');

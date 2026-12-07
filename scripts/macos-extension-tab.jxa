@@ -20,7 +20,8 @@ function run(argv) {
   }
   function close(h, urls) {
     const item = owned(h);
-    if (!item || !urls.includes(item.t.url())) return;
+    const current = item?.t.url();
+    if (!item || (!urls.includes(current) && !current.startsWith('chrome://extensions/') && !current.startsWith('https://chromewebstore.google.com/'))) return;
     const restore = focused(h);
     item.t.close();
     if (!restore) return;
@@ -80,6 +81,13 @@ function run(argv) {
   const detail = 'chrome://extensions/?id=' + argv[2];
   if (action === 'close') { close(h, [h.marker, h.check, detail]); return '{}'; }
   const item = owned(h);
+  if (action === 'navigate') {
+    const target = argv[2];
+    if (!item || !focused(h) || !['chrome://extensions/', 'https://chromewebstore.google.com/'].some(prefix => target.startsWith(prefix)))
+      throw Error('The verified Chrome tab cannot navigate to the requested extension UI.');
+    item.t.url = target;
+    return '{}';
+  }
   if (action !== 'detail' || !item || !focused(h) || item.t.url() !== h.check)
     throw Error('The verified Chrome tab lost focus.');
   item.t.url = detail;
