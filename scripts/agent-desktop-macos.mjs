@@ -165,8 +165,9 @@ async function windowForPid(pid) {
   const windows = await callAgentDesktop('list-windows');
   const candidates = windows.filter(window => window.pid === pid && window.accessible === true);
   const focused = candidates.find(window => window.is_focused === true);
-  if (!focused && candidates.length !== 1) throw unavailable('agent-desktop could not identify the bound accessible Chrome window.');
-  return 'focused';
+  const selected = focused ?? (candidates.length === 1 ? candidates[0] : undefined);
+  if (!selected) throw unavailable('agent-desktop could not identify the bound accessible Chrome window.');
+  return selected.id;
 }
 
 async function findMatches(windowId, options) {
