@@ -99,7 +99,7 @@ async function callAgentDesktopDirect(executable, args, command) {
   }
 }
 
-async function callAgentDesktopAqua(executable, args, command) {
+async function callAgentDesktopAqua(executable, args, command, timeoutMs) {
   const uid = process.getuid?.();
   if (!Number.isSafeInteger(uid)) throw unavailable('macOS GUI session user could not be identified.');
   const domain = `gui/${uid}`;
@@ -125,7 +125,7 @@ async function callAgentDesktopAqua(executable, args, command) {
       throw unavailable(`agent-desktop ${command} could not enter the Aqua session: ${error.message}`);
     }
 
-    const deadline = Date.now() + (command === 'wait' ? 10000 : 15000);
+    const deadline = Date.now() + (timeoutMs ?? (command === 'wait' ? 10000 : 15000));
     while (Date.now() < deadline) {
       const response = parseAgentDesktopOutput(await fileText(outputPath));
       if (response) return response;
@@ -157,8 +157,8 @@ async function callAgentDesktop(command, args = [], windowId) {
   return result.data;
 }
 
-export async function runAquaExecutable(executable, args, command = 'command') {
-  return callAgentDesktopAqua(executable, args, command);
+export async function runAquaExecutable(executable, args, command = 'command', timeoutMs = 45000) {
+  return callAgentDesktopAqua(executable, args, command, timeoutMs);
 }
 
 async function windowForPid(pid) {
