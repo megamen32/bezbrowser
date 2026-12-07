@@ -66,7 +66,8 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
     return await runAgentDesktopStep(mode, { pid: handle.pid, directory, profilePath: binding.profilePath,
       extensionId, extensionName, expectedUrl });
   } catch (error) {
-    if (!isAgentDesktopMissing(error)) throw error;
+    const safeNativeFallback = error?.code === 'EXTENSION_RELOAD_UNAVAILABLE' && error.details?.dispatched === false;
+    if (!isAgentDesktopMissing(error) && !safeNativeFallback) throw error;
   }
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
     binding.profilePath, directory, extensionId, handle.check,
