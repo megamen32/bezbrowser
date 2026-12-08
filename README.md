@@ -100,3 +100,17 @@ The following tools use the same tabId / leaseId (and optional browserId) as exi
 - `browser_selection({tabId, leaseId})` — selected text (up to 16384 characters), including focused text inputs and textareas, excluding passwords.
 
 The selector tools return the element's viewport rectangle and whether it intersects the viewport. They target the main document; use the existing evaluate/CDP tools for frame-specific or shadow DOM targets. A CSS selector can be obtained with the existing browser evaluation tool. The highlight is a temporary Web Animation with no permanent inline style changes. The extension does not need updating.
+
+### Embedded WebMCP adapter
+
+`src/browser-tools.mjs` is the shared source of the native browser MCP
+tool definitions. `src/webmcp-page.mjs` generates a dependency-free browser
+bundle for an existing webpage viewer. Its driver handles the viewer's
+session and tabs; the adapter registers the compatible browser tools with
+`document.modelContext` when available. It does not require Chrome extension
+privileges or expose native profile, lease or arbitrary evaluation commands.
+The local driver uses DOM events, not trusted CDP input; sites requiring
+trusted keyboard/pointer events still need the native executor.
+
+Build the bundle with:
+`node --input-type=module -e 'import {buildPageBundle} from "./src/webmcp-page.mjs";process.stdout.write(buildPageBundle())'`
