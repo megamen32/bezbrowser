@@ -62,18 +62,10 @@ async function jxa(action, args) {
 }
 
 async function nativeStep(mode, handle, binding, extensionId, directory, expectedUrl, extensionName) {
-  try {
-    return await runAgentDesktopStep(mode, { pid: handle.pid, directory, profilePath: binding.profilePath,
-      extensionId, extensionName, expectedUrl });
-  } catch (error) {
-    const safeNativeFallback = error?.code === 'EXTENSION_RELOAD_UNAVAILABLE' && error.details?.dispatched === false;
-    if (!isAgentDesktopMissing(error) && !safeNativeFallback) throw error;
-  }
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
     binding.profilePath, directory, extensionId, handle.check,
     expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
-  try {
-    const result = await runAquaExecutable('/usr/bin/swift', args, mode);
+  const accept = result => {
     if (result.status === 'ready' || result.status === 'reloaded') return result;
     if (result.status === 'failed') {
       const error = failure(result.reason ?? 'Chrome rejected loading the new extension package.');
@@ -81,10 +73,23 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
       error.details = { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true };
       throw error;
     }
-    throw failure(result.reason ?? 'Chrome did not confirm the requested extension reload.', result.dispatched === true);
+    throw failure(result.reason ?? 'Chrome did not confirm the requested extension action.', result.dispatched === true);
+  };
+  let aquaError;
+  try {
+    return accept(await runAquaExecutable('/usr/bin/swift', args, mode));
   } catch (error) {
-    if (error.details) throw error;
-    throw failure('The native Chrome Accessibility helper could not complete.', mode === 'press');
+    if (error.details?.dispatched) throw error;
+    aquaError = error;
+  }
+  try {
+    return await runAgentDesktopStep(mode, { pid: handle.pid, directory, profilePath: binding.profilePath,
+      extensionId, extensionName, expectedUrl });
+  } catch (error) {
+    const safeAgentDesktopFallback = isAgentDesktopMissing(error) ||
+      (error?.code === 'EXTENSION_RELOAD_UNAVAILABLE' && error.details?.dispatched === false);
+    if (!safeAgentDesktopFallback) throw error;
+    throw aquaError ?? error;
   }
 }
 
