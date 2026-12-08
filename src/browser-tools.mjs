@@ -24,6 +24,7 @@ export const definitions = [
   tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
     ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
     sessionId: sessionIdProperty, owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000, default: 300000 }, force: { type: 'boolean', default: false },
+    timeoutMs: { type: 'integer', minimum: 1, description: 'Total waiting deadline, including profile admission and tab verification.' },
   }, ['tabId'])),
   tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
   tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),

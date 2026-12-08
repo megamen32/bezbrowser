@@ -175,18 +175,52 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
 
   function caller(context) { return context?.principal || 'owner'; }
 
-  function profileOperation(browserIds, run, { waitForTabs = true, gate: nativeGate } = {}) {
+  function profileOperation(browserIds, run, { waitForTabs = true, gate: nativeGate, timeoutMs, signal } = {}) {
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1))
+      fail('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.', { dispatched: false });
+    if (signal?.aborted) fail('ABORTED', 'Cancelled before profile admission.', { dispatched: false });
     const ids = [...new Set(Array.isArray(browserIds) ? browserIds : [browserIds])];
     const waits = waitForTabs ? [...queues.entries()].filter(([key]) => ids.some(id => key.startsWith(id + ':tab:'))).map(([,work]) => work) : [];
-    for (const id of ids) if (profileGates.has(id)) waits.push(profileGates.get(id).promise);
-    const work = Promise.allSettled(waits).then(run);
-    const gate = { promise: work, browserIds: ids.filter(id => !id.startsWith('native:')), gate: nativeGate };
+    const barriers = ids.map(id => profileGates.get(id)).filter(Boolean);
+    const blockingGate = barriers.find(gate => gate.gate)?.gate;
+    waits.push(...barriers.map(gate => gate.promise));
+    let admitted = false, expired;
+    const work = Promise.allSettled(waits).then(() => {
+      if (expired) throw expired;
+      admitted = true;
+      return run();
+    });
+    const gate = { promise: work, browserIds: ids.filter(id => !id.startsWith('native:')), gate: nativeGate ?? blockingGate };
     for (const id of ids) profileGates.set(id, gate);
     work.finally(() => {
       for (const id of ids) if (profileGates.get(id) === gate) profileGates.delete(id);
     }).catch(() => {});
-    return work;
+    if (timeoutMs === undefined && !signal) return work;
+    let timer, abort;
+    const wait = new Promise((resolve, reject) => {
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          if (admitted) return;
+          expired = new BrowserError('PROFILE_BUSY', 'The profile remained busy before the command deadline.', {
+            dispatched: false, browserId: ids[0], ...(blockingGate ?? {}),
+          });
+          reject(expired);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      abort = () => {
+        if (admitted) return;
+        expired = new BrowserError('ABORTED', 'Cancelled before profile admission.', { dispatched: false, browserId: ids[0] });
+        reject(expired);
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+    return Promise.race([work, wait]).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+    });
   }
+
   const extensions = createExtensionManager({ profiles: extensionProfiles, store, bridge, profileOperation });
 
   async function dispatch(connection, operation, args, context, lease, options = {}) {
@@ -317,16 +351,32 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (name === 'browser_extensions' && args.action === 'uninstall'
       && extensions.descriptors().profiles.some(profile => profile.browserId === connection.browserId))
       return extensions.call('uninstall', { ...args, browserId: connection.browserId }, context);
-    if (name === 'browser_tab_claim') return profileOperation(connection.browserId, async () => {
-      // Verify this ID exists in the connected profile; never resolve an active/first tab.
-      const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, signal: context.signal, principal: caller(context) });
-      const list = Array.isArray(tabs) ? tabs : tabs.tabs;
-      if (!Array.isArray(list) || !list.some(tab => (tab.tabId ?? tab.id) === args.tabId)) fail('TAB_NOT_FOUND', 'The requested tab is not in this connected browser.', { tabId: args.tabId });
-      if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
-      const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
-      const session = tabSession(args, context, context.requestId ?? randomUUID());
-      return { ...lease, sessionId: publishLease(connection, lease, session) };
-    }, { waitForTabs: false });
+    if (name === 'browser_tab_claim') {
+      const timeoutMs = args.timeoutMs ?? requestTimeoutMs;
+      const deadline = Date.now() + timeoutMs;
+      return profileOperation(connection.browserId, async () => {
+        // Verify this ID exists in the connected profile; never resolve an active/first tab.
+        const remaining = deadline - Date.now();
+        if (remaining < 1) fail('PROFILE_BUSY', 'The claim deadline expired before dispatch.', {
+          dispatched: false, browserId: connection.browserId, tabId: args.tabId,
+        });
+        const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {},
+          signal: context.signal, principal: caller(context), timeoutMs: remaining });
+        const list = Array.isArray(tabs) ? tabs : tabs.tabs;
+        if (!Array.isArray(list) || !list.some(tab => (tab.tabId ?? tab.id) === args.tabId)) fail('TAB_NOT_FOUND', 'The requested tab is not in this connected browser.', { tabId: args.tabId });
+        if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
+        if (context.signal?.aborted) fail('ABORTED', 'Cancelled before acquiring the tab lease.', {
+          dispatched: false, browserId: connection.browserId, tabId: args.tabId,
+        });
+        if (Date.now() >= deadline) fail('PROFILE_BUSY', 'The claim deadline expired before acquiring the tab lease.', {
+          dispatched: false, browserId: connection.browserId, tabId: args.tabId,
+        });
+        const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
+        const session = tabSession(args, context, context.requestId ?? randomUUID());
+        return { ...lease, sessionId: publishLease(connection, lease, session) };
+      }, { waitForTabs: false, timeoutMs, signal: context.signal });
+    }
+
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
       tabSessions.get(connection.browserId)?.delete(lease.tabId);

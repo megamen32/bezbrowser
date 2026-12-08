@@ -200,7 +200,7 @@ async function inspectJournal(journal) {
   if (await processStillMatches(journal.owner) || await processStillMatches(journal.commandOwner)) return { ...journal, status: 'running' };
   return { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
     message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
-    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || journal.phase === 'reloading-extension', phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
+    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase), phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
 }
 
 async function status(request, binding) {
@@ -583,6 +583,10 @@ async function installFast(request, binding, locations, journal, save, previous,
     'Fast install currently requires a running macOS Google Chrome profile. Retry with lifecycle:"restart".');
   const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
   await checkMacConsoleSession(binding.identity.uid);
+  const beforeInstall = async () => {
+    journal.phase = 'installing-extension';
+    await save();
+  };
   if (!request.browserConnected) await connectProfile(binding, journal, save);
   const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
   let parsed = parseExtensionSource(request.source);
@@ -602,7 +606,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
   if (parsed.kind === 'store') {
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
-    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store' });
+    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
       extensionId: parsed.extensionId, enabled: true, installed: true, persistent: true,
       installType: 'normal', ui, journalPath: locations.journalPath };
@@ -617,7 +621,7 @@ async function installFast(request, binding, locations, journal, save, previous,
     throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
   journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
   const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
-    directory: prepared.directory, mode: 'unpacked' });
+    directory: prepared.directory, mode: 'unpacked', beforeInstall });
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
     installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };
@@ -871,7 +875,7 @@ async function mutate(request, binding, signal) {
     }
     journal.status = uncertain ? 'unknown' : 'failed'; journal.finishedAt = now();
     journal.error = errorResult(error); journal.error.details = { ...journal.error.details, journalPath: locations.journalPath,
-      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || journal.phase === 'reloading-extension' } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
+      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase) } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
     await save();
     throw fail(journal.error.code, journal.error.message, journal.error.details);
   } finally { if (locked && ['completed', 'failed'].includes(journal.status)) await releaseLock(locations, journal); }

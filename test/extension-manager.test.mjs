@@ -399,7 +399,7 @@ test('a real native child outliving its deadline keeps every sibling profile gat
   assert.equal(service.store.commandFind('deadline-gate', 'alice').result.recovered, true);
 });
 
-test('native profile gates are bounded, visible, and release leased tab commands', { timeout: 10000 }, async t => {
+test('native profile gates bound leased calls and claims without late dispatch', { timeout: 10000 }, async t => {
   const work = mkdtempSync(join(tmpdir(), 'bez-native-gate-')), started = join(work, 'started'), release = join(work, 'release'), terminal = join(work, 'terminal');
   const script = String.raw`
     const fs = require('node:fs');
@@ -417,6 +417,12 @@ test('native profile gates are bounded, visible, and release leased tab commands
     });`;
   const executor = { command: process.execPath, args: ['-e', script, started, release, terminal] };
   const bridge = new Bridge(['b1', 'b2']);
+  const claimDispatches = [];
+  const command = bridge.command.bind(bridge);
+  bridge.command = request => {
+    if (request.operation === 'tabs.list' && request.browserId === 'b1') claimDispatches.push(request);
+    return command(request);
+  };
   const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge,
     extensionProfiles: [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })] });
   t.after(async () => {
@@ -441,11 +447,50 @@ test('native profile gates are bounded, visible, and release leased tab commands
   assert.equal(busy.details.dispatched, false);
   assert.equal(busy.details.commandId, receipt.commandId);
   assert.equal(busy.details.operation, 'extensions.native.install');
+  const claimBusy = await within(service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 40 }, { principal: 'bob' })
+    .then(() => null, error => error), 500);
+  assert.equal(claimBusy.code, 'PROFILE_BUSY');
+  assert.equal(claimBusy.details.dispatched, false);
+  assert.equal(claimBusy.details.commandId, receipt.commandId);
+  assert.equal(service.store.list('b1').length, 0);
+  const controller = new AbortController();
+  const cancelled = service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 500 }, { principal: 'bob', signal: controller.signal })
+    .then(() => null, error => error);
+  controller.abort();
+  const aborted = await within(cancelled, 500);
+  assert.equal(aborted.code, 'ABORTED');
+  assert.equal(aborted.details.dispatched, false);
   writeFileSync(release, 'finish');
   await native;
+  await delay(20);
+  assert.equal(claimDispatches.length, 0, 'expired claims must not dispatch when the native gate releases');
+  assert.equal(service.store.list('b1').length, 0, 'expired claims must not acquire a late lease');
+  const nextClaim = await within(service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 500 }, { principal: 'bob' }));
+  assert.ok(nextClaim.leaseId);
   const next = await within(service.callTool('browser_evaluate',
     { browserId: 'b2', tabId: 1, leaseId: lease.leaseId, expression: '43', timeoutMs: 500 }, { principal: 'alice' }));
   assert.deepEqual(next, { ok: true });
+});
+
+test('claims recheck tab verification before acquiring a lease', async t => {
+  for (const reason of ['deadline', 'abort']) await t.test(reason, async t => {
+    const bridge = new Bridge(['b1']), controller = new AbortController();
+    bridge.command = async () => {
+      if (reason === 'deadline') await delay(30);
+      else controller.abort();
+      return [{ tabId: 1 }];
+    };
+    const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge });
+    t.after(() => service.close());
+    await assert.rejects(service.callTool('browser_tab_claim',
+      { browserId: 'b1', tabId: 1, timeoutMs: reason === 'deadline' ? 10 : 1000 },
+      { principal: 'alice', signal: controller.signal }), error =>
+      error.code === (reason === 'deadline' ? 'PROFILE_BUSY' : 'ABORTED') && error.details.dispatched === false);
+    assert.equal(service.store.list('b1').length, 0);
+  });
 });
 
 test('SQLite restart restores an uncertain native gate and status bypasses it without replay or false unlock', { timeout: 10000 }, async t => {

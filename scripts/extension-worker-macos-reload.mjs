@@ -194,7 +194,7 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
   return cleanupWarning ? { ...result, uiCleanupWarning: cleanupWarning } : result;
 }
 
-export async function withMacExtensionInstall(binding, { extensionId, extensionName, directory, url, mode }, api = native) {
+export async function withMacExtensionInstall(binding, { extensionId, extensionName, directory, url, mode, beforeInstall }, api = native) {
   eligible(binding, extensionId, directory ?? binding.profilePath);
   let tab;
   try {
@@ -202,6 +202,7 @@ export async function withMacExtensionInstall(binding, { extensionId, extensionN
     tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
     await api.nativeStep('profile', tab, binding, extensionId, directory ?? binding.profilePath, undefined, extensionName);
     await api.navigate(tab, target);
+    await beforeInstall?.();
     const receipt = await api.nativeStep(mode === 'store' ? 'store' : 'install', tab, binding,
       extensionId, directory ?? binding.profilePath, target, extensionName);
     return { method: 'macOS-Chrome-extensions-UI', installScope: 'extension', ...receipt };
