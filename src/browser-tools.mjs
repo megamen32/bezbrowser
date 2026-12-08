@@ -1,0 +1,97 @@
+const browserProperty = { browserId: { type: 'string', description: 'Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.' } };
+const sessionIdProperty = { type: 'string', minLength: 1, maxLength: 256,
+  description: 'Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session’s live tabs.' };
+const leaseProperties = { ...browserProperty,
+  tabId: { type: 'integer', minimum: 0, description: 'Exact tab ID returned by browser_tabs.' },
+  leaseId: { type: 'string', description: 'Optional. Omit it: your own live lease on this tab is used, or an unleased tab is claimed for you. Supply it only to act on a lease you hold explicitly.' },
+  requestId: { type: 'string', description: 'Optional stable idempotency key. Reusing it does not replay an uncertain command.' },
+  timeoutMs: { type: 'integer', minimum: 1, description: 'Execution deadline in milliseconds.' },
+};
+const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const tabSchema = (properties = {}, required = []) => schema({ ...leaseProperties, ...properties }, ['tabId', ...required]);
+const tool = (name, description, inputSchema, readOnly = false) => ({ name, description, inputSchema,
+  annotations: { readOnlyHint: readOnly, openWorldHint: true, idempotentHint: readOnly } });
+
+export const definitions = [
+  tool('browser_status', 'List connected bezbrowser extensions and current leases. Does not connect through Chrome autoConnect.', schema(), true),
+  tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
+    ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },
+    url: { type: 'string' }, active: { type: 'boolean', default: false }, windowId: { type: 'integer' },
+    sessionId: sessionIdProperty,
+    owner: { type: 'string', description: 'Optional human-readable agent/run label for the tab group and lease.' },
+    update: { type: 'object', additionalProperties: true }, ttlMs: { type: 'integer', minimum: 1000 },
+  })),
+  tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
+    ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
+    sessionId: sessionIdProperty, owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000, default: 300000 }, force: { type: 'boolean', default: false },
+  }, ['tabId'])),
+  tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
+  tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
+  tool('browser_highlight', 'Temporarily highlight a CSS selector in the owned tab main document without scrolling or clicking.', tabSchema({
+    selector: { type: 'string', minLength: 1 }, durationMs: { type: 'integer', minimum: 100, maximum: 10000, default: 3000 },
+  }, ['selector'])),
+  tool('browser_scroll', 'Scroll a CSS selector in the owned tab main document into view without clicking or focusing it.', tabSchema({
+    selector: { type: 'string', minLength: 1 },
+  }, ['selector'])),
+  tool('browser_selection', 'Read the selected text in the owned tab main document, including focused text inputs and textareas (excluding passwords).', tabSchema(), true),
+  tool('browser_screenshot', 'Capture the owned tab through CDP, including background tabs.', tabSchema({
+    format: { type: 'string', enum: ['png', 'jpeg', 'webp'], default: 'png' }, quality: { type: 'integer', minimum: 0, maximum: 100 }, fullPage: { type: 'boolean' },
+  }), true),
+  tool('browser_navigate', 'Navigate the owned tab to an explicitly supplied URL.', tabSchema({ url: { type: 'string' } }, ['url'])),
+  tool('browser_evaluate', 'Evaluate JavaScript in the owned page through Runtime.evaluate. No product-level action denylist.', tabSchema({
+    expression: { type: 'string' }, awaitPromise: { type: 'boolean', default: true },
+  }, ['expression'])),
+  tool('browser_click', 'Click a CSS selector or viewport coordinates in the owned tab.', tabSchema({
+    selector: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, button: { type: 'string', enum: ['left','right','middle'], default: 'left' },
+  })),
+  tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. submit:true presses Enter afterwards. Does not use the shared clipboard.', tabSchema({
+    text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
+    submit: { type: 'boolean', default: false, description: 'Submit after typing: the form\'s submit button, else Enter.' },
+  }, ['text'])),
+  tool('browser_key', 'Dispatch a keyboard key (Enter, Tab, Escape, ctrl+a, ...) to the owned tab, optionally focusing a CSS selector first.', tabSchema({
+    key: { type: 'string' }, selector: { type: 'string', description: 'Focus this element before the key.' },
+    code: { type: 'string' }, modifiers: { type: 'integer', minimum: 0 },
+  }, ['key'])),
+  tool('browser_login', 'Fill a login form without the password passing through you. Default: Chrome fills the password it already saved for this site (trusted click on the field, then the saved-account suggestion). If Chrome has none, ask the human with gptadmin secret_request and pass password as {"$secret":"<secret_ref>"}: the hub substitutes it, and it is never returned or stored. Returns only whether the fields hold a value.', tabSchema({
+    username: { type: 'string', description: 'Login to type into the username field. Omit to keep what Chrome or the page filled.' },
+    password: { type: 'string', description: 'Only as {"$secret":"<secret_ref>"} through the gptadmin hub. Omit to use the password Chrome saved.' },
+    usernameSelector: { type: 'string', description: 'CSS selector of the username field. Default: the text/email field before the password field in its form.' },
+    passwordSelector: { type: 'string', description: 'CSS selector of the password field. Default: the first visible input[type=password].' },
+    submit: { type: 'boolean', default: false, description: 'Submit the form once filled.' },
+  })),
+  tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
+    method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
+  }, ['method'])),
+  tool('browser_extensions', 'Manage extensions in one exact profile. list/get/enable/disable use the extension directly. Local file updates reload the installed unpacked extension on supported macOS Chrome profiles. Install, restart-mode updates, reload and unattended uninstall use the native browser lifecycle. Without that executor uninstall returns the native Chrome confirmation requirement. status reads the original native requestId. Chrome platform errors are returned without a product action denylist.', schema({
+    ...browserProperty, profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
+    action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
+    extensionId: { type: 'string' },
+    profileIds: { type: 'array', items: { type: 'string' }, description: 'Optional exact subset for fleet_update. Omit to update every configured native profile.' },
+    updateMode: { type: 'string', enum: ['files', 'restart'], description: 'For update/fleet_update, a local file or directory defaults to files and reloads only the target extension. Use restart to select the full browser lifecycle.' },
+    autoConnect: { type: 'boolean', default: true, description: 'For fleet_update, open profiles whose update finished without a live browser connection and re-check the extension.' },
+    verificationTimeoutMs: { type: 'integer', minimum: 1, description: 'How long live extension verification may wait. fleet_update defaults to a short update check before auto-connect.' },
+    source: { oneOf: [{ type: 'string', minLength: 1 }, schema({ query: { type: 'string', minLength: 1 } }, ['query'])],
+      description: 'Unpacked directory or CRX/ZIP file on the browser host, HTTPS package URL, Chrome Web Store URL/ID, or a query that must resolve to one verified match.' },
+    force: { type: 'boolean', default: false, description: 'Allow the requested native operation despite other agents owning leases in affected profiles.' },
+    requestId: { type: 'string', maxLength: 256, description: 'Stable native operation key; required when action is status.' },
+    recoverStale: { type: 'boolean', default: false, description: 'For status, recover an owner-dead pre-mutation native receipt after checking its durable phase and lock.' },
+    timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
+  }, ['action'])),
+  tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
+    ...browserProperty, profileId: { type: 'string' },
+    action: { type: 'string', enum: ['list','probe'], default: 'list' }, timeoutMs: { type: 'integer', minimum: 1 },
+  }), true),
+  tool('browser_extension_search', 'Find Chrome Web Store extension candidates by name. Returns verified IDs and URLs; does not choose an ambiguous name or require a local browser executor.', schema({
+    query: { type: 'string', minLength: 1 }, limit: { type: 'integer', minimum: 1, maximum: 20 },
+  }, ['query']), true),
+  tool('browser_command_status', 'Read a durable execution receipt. An unknown outcome is never automatically replayed.', schema({ commandId: { type: 'string' } }, ['commandId']), true),
+  tool('list_pages', 'List browser tabs. Compatibility alias for browser_tabs list.', schema(browserProperty), true),
+  tool('new_page', 'Create a tab and return its exclusive lease. Compatibility alias for browser_tabs create.', schema({
+    ...browserProperty, url: { type: 'string' }, active: { type: 'boolean', default: false }, owner: { type: 'string' }, sessionId: sessionIdProperty,
+  })),
+  tool('close_page', 'Close the explicitly owned tab.', tabSchema()),
+  tool('navigate_page', 'Navigate the explicitly owned tab.', tabSchema({ url: { type: 'string' } }, ['url'])),
+  tool('take_snapshot', 'Read the explicitly owned tab accessibility tree.', tabSchema(), true),
+  tool('take_screenshot', 'Capture the explicitly owned tab.', tabSchema({ format: { type: 'string', enum: ['png','jpeg','webp'] }, fullPage: { type: 'boolean' } }), true),
+  tool('evaluate_script', 'Evaluate a JavaScript expression in the explicitly owned tab.', tabSchema({ expression: { type: 'string' }, awaitPromise: { type: 'boolean' } }, ['expression'])),
+];
