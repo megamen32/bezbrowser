@@ -330,7 +330,9 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const profile = configured.find(item => prior.browserId === (item.browserId ?? 'profile:' + item.id));
     if (!profile) continue;
     const hold = retainHold(profile, prior);
-    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], () => hold.promise).catch(() => {});
+    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], () => hold.promise, { gate: {
+      commandId: prior.commandId, operation: prior.operation, profileId: profile.id, since: prior.createdAt,
+    } }).catch(() => {});
   }
   async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
     if (!profile.browserId) return { nativeReceipt: true, live: 'unbound', reason: 'No browserId is bound to this native profile.' };
@@ -549,6 +551,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
     }
     const browserIds = affected(profile, payload.fileScope);
+    const gate = { operation: 'extensions.native.' + payload.action, profileId: profile.id, since: Date.now() };
     const execute = async () => {
       if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
       if (context.signal?.aborted) fail('ABORTED', 'Cancelled before native dispatch.', { dispatched: false });
@@ -570,9 +573,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       if (foreignLeases.length && !args.force) fail('PROFILE_IN_USE', 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.',
         { affectedBrowserIds: browserIds, leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false });
       const commandId = randomUUID();
+      gate.commandId = commandId;
       const previousBootId = fromFiles && args.extensionId === bridgeExtensionId ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
         operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
+      gate.since = store.commandFind(requestId, principal).createdAt;
       let lateReceipt;
       const onTerminal = receipt => {
         lateReceipt = receipt;
@@ -611,7 +616,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         const hold = holds.get(flightKey);
         if (hold) await hold.promise;
       }
-    }).catch(response.reject);
+    }, { gate }).catch(response.reject);
     try { return await response.promise; }
     finally { if (flights.get(flightKey) === entry) flights.delete(flightKey); }
   }

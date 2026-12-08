@@ -335,6 +335,55 @@ test('a real native child outliving its deadline keeps every sibling profile gat
   assert.equal(service.store.commandFind('deadline-gate', 'alice').result.recovered, true);
 });
 
+test('native profile gates are bounded, visible, and release leased tab commands', { timeout: 10000 }, async t => {
+  const work = mkdtempSync(join(tmpdir(), 'bez-native-gate-')), started = join(work, 'started'), release = join(work, 'release'), terminal = join(work, 'terminal');
+  const script = String.raw`
+    const fs = require('node:fs');
+    let input = ''; process.stdin.on('data', chunk => input += chunk);
+    process.stdin.on('end', () => {
+      const [started, release, terminal] = process.argv.slice(1);
+      fs.writeFileSync(started, 'started');
+      const interval = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        clearInterval(interval);
+        fs.writeFileSync(terminal, 'complete');
+        process.stdout.write(JSON.stringify({ ok: true, result: { done: true } }));
+        process.exit(0);
+      }, 10);
+    });`;
+  const executor = { command: process.execPath, args: ['-e', script, started, release, terminal] };
+  const bridge = new Bridge(['b1', 'b2']);
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge,
+    extensionProfiles: [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })] });
+  t.after(async () => {
+    try { writeFileSync(release, 'cleanup'); await waitUntil(() => existsSync(terminal)); }
+    finally { await service.close(); rmSync(work, { recursive: true, force: true }); }
+  });
+  const lease = await service.callTool('browser_tab_claim', { browserId: 'b2', tabId: 1 }, { principal: 'alice' });
+  const native = service.callTool('browser_extensions',
+    { action: 'install', profileId: 'fixture', source: '/package', requestId: 'profile-gate', timeoutMs: 1000 }, { principal: 'alice' });
+  await waitUntil(() => existsSync(started));
+  const receipt = service.store.commandFind('profile-gate', 'alice');
+  const status = await service.callTool('browser_status');
+  const gate = status.profileGates.find(item => item.commandId === receipt.commandId);
+  assert.deepEqual(gate.browserIds, ['b1', 'b2']);
+  assert.equal(gate.operation, 'extensions.native.install');
+  assert.equal(gate.profileId, 'fixture');
+  assert.equal(gate.since, receipt.createdAt);
+  const busy = await within(service.callTool('browser_evaluate',
+    { browserId: 'b2', tabId: 1, leaseId: lease.leaseId, expression: '42', timeoutMs: 40 }, { principal: 'alice' })
+    .then(() => null, error => error), 500);
+  assert.equal(busy.code, 'PROFILE_BUSY');
+  assert.equal(busy.details.dispatched, false);
+  assert.equal(busy.details.commandId, receipt.commandId);
+  assert.equal(busy.details.operation, 'extensions.native.install');
+  writeFileSync(release, 'finish');
+  await native;
+  const next = await within(service.callTool('browser_evaluate',
+    { browserId: 'b2', tabId: 1, leaseId: lease.leaseId, expression: '43', timeoutMs: 500 }, { principal: 'alice' }));
+  assert.deepEqual(next, { ok: true });
+});
+
 test('SQLite restart restores an uncertain native gate and status bypasses it without replay or false unlock', { timeout: 10000 }, async t => {
   const work = dir(t), journal = join(work, 'worker-status.json'), mutations = join(work, 'mutations');
   const script = String.raw`

@@ -270,14 +270,15 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
 
   function caller(context) { return context?.principal || 'owner'; }
 
-  function profileOperation(browserIds, run, { waitForTabs = true } = {}) {
+  function profileOperation(browserIds, run, { waitForTabs = true, gate: nativeGate } = {}) {
     const ids = [...new Set(Array.isArray(browserIds) ? browserIds : [browserIds])];
     const waits = waitForTabs ? [...queues.entries()].filter(([key]) => ids.some(id => key.startsWith(id + ':tab:'))).map(([,work]) => work) : [];
-    for (const id of ids) if (profileGates.has(id)) waits.push(profileGates.get(id));
+    for (const id of ids) if (profileGates.has(id)) waits.push(profileGates.get(id).promise);
     const work = Promise.allSettled(waits).then(run);
-    for (const id of ids) profileGates.set(id, work);
+    const gate = { promise: work, browserIds: ids.filter(id => !id.startsWith('native:')), gate: nativeGate };
+    for (const id of ids) profileGates.set(id, gate);
     work.finally(() => {
-      for (const id of ids) if (profileGates.get(id) === work) profileGates.delete(id);
+      for (const id of ids) if (profileGates.get(id) === gate) profileGates.delete(id);
     }).catch(() => {});
     return work;
   }
@@ -331,21 +332,45 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // gets its own idempotency key derived from the caller's requestId.
   async function withLeaseSteps(connection, args, context, steps) {
     if (!Number.isSafeInteger(args.tabId)) fail('INVALID_TAB', 'An explicit integer tabId is required.');
-    const profileBarrier = profileGates.get(connection.browserId) ?? Promise.resolve();
-    return enqueue(`${connection.browserId}:tab:${args.tabId}`, async () => {
-      await profileBarrier.catch(() => {});
+    const timeoutMs = args.timeoutMs ?? requestTimeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
+      fail('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.', { dispatched: false });
+    const profileGate = profileGates.get(connection.browserId);
+    const deadline = Date.now() + timeoutMs;
+    let admitted = false;
+    let expired;
+    const busy = () => new BrowserError('PROFILE_BUSY', 'The profile or tab queue remained busy before the command deadline.', {
+      dispatched: false, browserId: connection.browserId, tabId: args.tabId, ...(profileGate?.gate ?? {})
+    });
+    const work = enqueue(`${connection.browserId}:tab:${args.tabId}`, async () => {
+      await (profileGate?.promise ?? Promise.resolve()).catch(() => {});
+      if (expired) throw expired;
+      admitted = true;
       if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected while this command was queued. Inspect its tabs and claim again.');
       const lease = leaseFor(connection, args, context);
       const baseId = args.requestId ?? context.requestId;
       let index = 0;
       const step = (operation, operationArgs) => {
+        const remaining = deadline - Date.now();
+        if (remaining < 1) throw busy();
         const requestId = baseId === undefined ? undefined : index ? `${baseId}:${index}` : baseId;
         index++;
-        return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId, ...(args.timeoutMs ? { timeoutMs: args.timeoutMs } : {}) },
-          context, lease, { requestId: requestId ?? randomUUID() });
+        return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId },
+          context, lease, { requestId: requestId ?? randomUUID(), timeoutMs: remaining });
       };
       return steps(step);
     });
+    let timer;
+    const wait = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (admitted) return;
+        expired = busy();
+        reject(expired);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    try { return await Promise.race([work, wait]); }
+    finally { clearTimeout(timer); }
   }
 
   const withLease = (connection, args, context, operation, operationArgs) =>
@@ -361,7 +386,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     name = aliases[name] || name;
     if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
     if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1,
-      browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0 };
+      browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
+      profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
     if (name === 'browser_command_status') {
       const result = store.commandGet(args.commandId, caller(context)); delete result.principal; delete result.requestHash; return result;
     }
