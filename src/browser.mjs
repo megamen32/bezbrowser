@@ -277,10 +277,10 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     if (name === 'browser_extension_search') return searchExtensionSources({ query: args.query, limit: args.limit, signal: context.signal });
     if (name === 'browser_extensions') {
-      if (['install', 'update', 'reload', 'connect', 'bootstrap', 'status', 'fleet_update'].includes(args.action)) return extensions.call(args.action, args, context);
-      if (args.action === 'uninstall' && (args.profileId !== undefined
-        || (args.browserId !== undefined && extensions.descriptors().profiles.some(profile => profile.browserId === args.browserId))))
-        return extensions.call('uninstall', args, context);
+      const nativeTarget = args.profile !== undefined || args.profileId !== undefined || args.profileIds !== undefined ||
+        (args.browserId !== undefined && extensions.descriptors().profiles.some(profile => profile.browserId === args.browserId));
+      if (['install', 'update', 'reload', 'connect', 'bootstrap', 'status', 'fleet_update'].includes(args.action) ||
+          (nativeTarget && ['enable', 'disable', 'uninstall'].includes(args.action))) return extensions.call(args.action, args, context);
       if (args.profileId !== undefined) {
         const profile = extensions.select(args);
         if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding. Native operations remain available.');

@@ -15,6 +15,7 @@ The extension does not require a local bezbrowser server or a second extension. 
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
 | browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
 | browser_extensions install/update | Optional native executor | Install a package or update an existing unpacked extension from a local source |
+| browser_extensions enable/disable/uninstall | Browser extension plus optional native executor | Manage the extension in a connected profile, opening an offline configured profile first |
 | browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
 | browser_extensions bootstrap | Optional native executor | Atomically refresh the packaged bootstrap in an already registered extension without restarting Chrome |
 | browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
@@ -42,6 +43,8 @@ With the macOS session unlocked and ordinary Google Chrome running, pass the bro
 `native.changed` compares package contents even when the manifest version stays the same. The receipt includes SHA-256 fingerprints and Chrome's reload confirmation. When updating bezbrowser itself, live verification also checks the authenticated background worker's boot ID. `verification.live="pending"` means this last check has yet to succeed. Read `status` with the original child request ID after it reconnects to verify without reapplying files. The file path never falls back to restarting Chrome. To choose the previous browser-wide method explicitly, pass `"updateMode":"restart"`. Updates from the Web Store and HTTPS sources keep the previous lifecycle.
 
 For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. A locked Mac returns `MACOS_SESSION_LOCKED`. Remaining profiles in the same group are skipped for that call. Unlock the Mac and use a fresh request ID to retry.
+
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. Local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Web Store sources open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
@@ -127,7 +130,7 @@ The executor is a trusted command with literal argv from server configuration. I
 
 For an executor on the same computer, use its absolute Node executable as command and the absolute extension-worker.mjs path as the first argument. This does not require another daemon.
 
-On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
+On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. When the worker uses agent-desktop, it starts the agent-desktop binary itself as `ProgramArguments[0]` in a second unique Aqua job so macOS evaluates the granted responsible process. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
 
 Probe checks the actual hostname, UID, profile ownership and canonical paths. Mutation requests require the configured expectedHost and expectedUid to match. Each profile has its own binding. Profiles sharing one Chrome user-data directory share a restart boundary.
 
@@ -135,7 +138,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-Native install/update/reload/uninstall can restart the whole Chrome process for the selected user-data directory. reload reports reloadScope:"browser"; it is not represented as an isolated extension-only reload.
+The legacy browser-wide lifecycle is selected only by `lifecycle:"restart"` or `updateMode:"restart"`. Fast macOS install and management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 

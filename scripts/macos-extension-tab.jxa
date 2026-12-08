@@ -18,9 +18,17 @@ function run(argv) {
     return windows.length && process.frontmost() && Number(windows[0].id()) === h.windowId &&
       Number(windows[0].activeTab().id()) === h.tabId;
   }
+  function raiseChromeWindow() {
+    const windows = typeof process.windows === 'function' ? process.windows() : [];
+    if (!windows.length) return;
+    process.frontmost = true;
+    const raise = windows[0].actions().find(action => String(action.name()) === 'AXRaise');
+    if (raise) raise.perform();
+  }
   function close(h, urls) {
     const item = owned(h);
-    if (!item || !urls.includes(item.t.url())) return;
+    const current = item?.t.url();
+    if (!item || (!urls.includes(current) && !current.startsWith('chrome://extensions/') && !current.startsWith('https://chromewebstore.google.com/'))) return;
     const restore = focused(h);
     item.t.close();
     if (!restore) return;
@@ -66,7 +74,8 @@ function run(argv) {
         const item = owned(tab);
         if (!item || item.t.url() !== h.marker) throw Error('The temporary marker tab changed.');
         item.w.activeTabIndex = ids(item.w).indexOf(tab.tabId) + 1; item.w.index = 1;
-        chrome.activate();
+        chrome.activate(); raiseChromeWindow();
+        if (!focused(tab)) throw Error('Chrome did not focus the owned temporary tab.');
         if (Number(item.t.id()) !== tab.tabId || item.t.url() !== h.marker) throw Error('The temporary marker tab changed.');
         item.t.url = h.check;
         return JSON.stringify(tab);
@@ -80,6 +89,13 @@ function run(argv) {
   const detail = 'chrome://extensions/?id=' + argv[2];
   if (action === 'close') { close(h, [h.marker, h.check, detail]); return '{}'; }
   const item = owned(h);
+  if (action === 'navigate') {
+    const target = argv[2];
+    if (!item || !focused(h) || !['chrome://extensions/', 'https://chromewebstore.google.com/'].some(prefix => target.startsWith(prefix)))
+      throw Error('The verified Chrome tab cannot navigate to the requested extension UI.');
+    item.t.url = target;
+    return '{}';
+  }
   if (action !== 'detail' || !item || !focused(h) || item.t.url() !== h.check)
     throw Error('The verified Chrome tab lost focus.');
   item.t.url = detail;

@@ -5,6 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { isAgentDesktopMissing, runAgentDesktopStep, runAquaExecutable } from './agent-desktop-macos.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -60,14 +61,11 @@ async function jxa(action, args) {
   return JSON.parse(stdout);
 }
 
-async function nativeStep(mode, handle, binding, extensionId, directory) {
+async function nativeStep(mode, handle, binding, extensionId, directory, expectedUrl, extensionName) {
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
-    binding.profilePath, directory, extensionId, handle.check, binding.executable];
-  try {
-    const { stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 22000, maxBuffer: 64 * 1024 });
-    let result;
-    try { result = JSON.parse(stdout); }
-    catch { throw failure('The native helper returned an incomplete receipt.', mode === 'press' && stderr.includes('AXPress dispatch')); }
+    binding.profilePath, directory, extensionId, handle.check,
+    expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
+  const accept = result => {
     if (result.status === 'ready' || result.status === 'reloaded') return result;
     if (result.status === 'failed') {
       const error = failure(result.reason ?? 'Chrome rejected loading the new extension package.');
@@ -75,14 +73,28 @@ async function nativeStep(mode, handle, binding, extensionId, directory) {
       error.details = { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true };
       throw error;
     }
-    throw failure(result.reason ?? 'Chrome did not confirm the requested extension reload.', result.dispatched === true);
+    throw failure(result.reason ?? 'Chrome did not confirm the requested extension action.', result.dispatched === true);
+  };
+  let aquaError;
+  try {
+    return accept(await runAquaExecutable('/usr/bin/swift', args, mode));
   } catch (error) {
-    if (error.details) throw error;
-    // The helper flushes the dispatch marker immediately before the native click.
-    // A kill after that marker must never be treated as an unattempted action.
-    throw failure('The native Chrome Accessibility helper could not complete.', error.stdout?.includes('AXPress dispatch') ||
-      error.stderr?.includes('AXPress dispatch'));
+    if (error.details?.dispatched) throw error;
+    aquaError = error;
   }
+  try {
+    return await runAgentDesktopStep(mode, { pid: handle.pid, directory, profilePath: binding.profilePath,
+      extensionId, extensionName, expectedUrl });
+  } catch (error) {
+    const safeAgentDesktopFallback = isAgentDesktopMissing(error) ||
+      (error?.code === 'EXTENSION_RELOAD_UNAVAILABLE' && error.details?.dispatched === false);
+    if (!safeAgentDesktopFallback) throw error;
+    throw aquaError ?? error;
+  }
+}
+
+async function navigate(tab, url) {
+  return jxa('navigate', [JSON.stringify(tab), url]);
 }
 
 async function openOwnedTab(binding, check) {
@@ -109,11 +121,11 @@ async function openOwnedTab(binding, check) {
   }
 }
 
-const native = { openOwnedTab, jxa, nativeStep };
+const native = { openOwnedTab, jxa, nativeStep, navigate };
 
 // The same verified native tab stays open across the file transaction. Chrome's
 // PID, tab, window, active URL, unpacked directory and button are reread at press.
-export async function withMacExtensionReload(binding, extensionId, directory, work, api = native) {
+export async function withMacExtensionReload(binding, extensionId, directory, work, api = native, extensionName) {
   eligible(binding, extensionId, directory);
   let tab, lastAttempt, cleanupWarning;
 
@@ -130,9 +142,10 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
       tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
       if (![tab.pid, tab.windowId, tab.tabId].every(value => Number.isSafeInteger(value) && value > 0))
         throw failure('Chrome did not identify the temporary tab and owning process.');
-      await api.nativeStep('profile', tab, binding, extensionId, directory);
-      await api.jxa('detail', [JSON.stringify(tab), extensionId]);
-      const probe = await api.nativeStep('probe', tab, binding, extensionId, directory);
+      await api.nativeStep('profile', tab, binding, extensionId, directory, undefined, extensionName);
+      await api.navigate(tab, 'chrome://extensions/?id=' + extensionId);
+      const probe = await api.nativeStep('probe', tab, binding, extensionId, directory,
+        'chrome://extensions/?id=' + extensionId, extensionName);
       if (probe.status !== 'ready') throw failure('Chrome did not confirm the Reload control.');
     } catch (error) {
       if (error.details) throw error;
@@ -153,7 +166,8 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
       lastAttempt = 'initial';
     }
     try {
-      const result = await api.nativeStep('press', tab, binding, extensionId, directory);
+      const result = await api.nativeStep('press', tab, binding, extensionId, directory,
+        'chrome://extensions/?id=' + extensionId, extensionName);
       if (result.status !== 'reloaded') throw failure('Chrome did not confirm the reload.', true);
     } catch (error) {
       if (lastAttempt === 'initial' && error.code === 'EXTENSION_RELOAD_FAILED' && error.details?.outcomeUnknown === false)
@@ -178,4 +192,31 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
     throw operationError;
   }
   return cleanupWarning ? { ...result, uiCleanupWarning: cleanupWarning } : result;
+}
+
+export async function withMacExtensionInstall(binding, { extensionId, extensionName, directory, url, mode }, api = native) {
+  eligible(binding, extensionId, directory ?? binding.profilePath);
+  let tab;
+  try {
+    const target = mode === 'store' ? url : 'chrome://extensions/';
+    tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
+    await api.nativeStep('profile', tab, binding, extensionId, directory ?? binding.profilePath, undefined, extensionName);
+    await api.navigate(tab, target);
+    const receipt = await api.nativeStep(mode === 'store' ? 'store' : 'install', tab, binding,
+      extensionId, directory ?? binding.profilePath, target, extensionName);
+    return { method: 'macOS-Chrome-extensions-UI', installScope: 'extension', ...receipt };
+  } finally {
+    if (tab) await api.jxa('close', [JSON.stringify(tab), extensionId]).catch(() => {});
+  }
+}
+
+export async function confirmMacExtensionUninstall(binding, extensionId, api = native, extensionName) {
+  eligible(binding, extensionId, binding.profilePath);
+  const { profileProcessState } = await import('./install-native-profile-template.mjs');
+  const state = await profileProcessState(binding.profilePath, binding.browser);
+  if (state.processes.length !== 1) throw failure('The bound Chrome data directory must have one running browser process.');
+  const capture = await api.jxa('capture', [String(state.processes[0].pid)]);
+  const result = await api.nativeStep('uninstall-confirm', capture, binding, extensionId, binding.profilePath,
+    undefined, extensionName);
+  return { method: 'macOS-Chrome-native-confirmation', ...result };
 }

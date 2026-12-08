@@ -1,8 +1,8 @@
 # bezbrowser
 
-Управление расширениями доступно в том же MCP: `browser_extensions` устанавливает, обновляет, перезагружает, включает, отключает и удаляет расширения. Прямое WSS-подключение не требует локального bezbrowser-сервера; разовый native executor нужен для установки, обновления, перезапуска и удаления без диалога Chrome. См. [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+`browser_extensions` installs, enables, disables, updates and uninstalls Chrome extensions through one MCP call. On macOS Chrome, install uses the open profile's extension UI without restarting Chrome or closing user tabs. Select a profile by name, directory, profile ID, browser ID, `*`, or an array of selectors. Each selected profile returns `{profile, extensionId, version, enabled, ms}`. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 
-В основном Google Chrome на macOS команда `browser_extensions` с `action=update` принимает локальную папку, ZIP или CRX и перезагружает выбранное распакованное расширение. Для нескольких профилей используйте `action=fleet_update`. Пример вызова и проверка результата приведены в [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+Local directories, ZIPs, CRXs and Web Store IDs or URLs use the fast macOS path. The legacy full-browser lifecycle is used only with `lifecycle:"restart"` or `updateMode:"restart"`. Enable, disable and uninstall first connect an offline configured profile. Uninstall confirms Chrome's native dialog through the existing macOS Accessibility helper.
 
 Собственный браузерный транспорт: установленное расширение Chrome подключается к самостоятельному `bezbrowser-server-mcp`. Агент получает MCP tools и работает с конкретной вкладкой по lease.
 

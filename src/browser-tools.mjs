@@ -62,11 +62,12 @@ export const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'Manage extensions in one exact profile. list/get/enable/disable use the extension directly. Local file updates reload the installed unpacked extension on supported macOS Chrome profiles. Install, restart-mode updates, reload and unattended uninstall use the native browser lifecycle. Without that executor uninstall returns the native Chrome confirmation requirement. status reads the original native requestId. Chrome platform errors are returned without a product action denylist.', schema({
-    ...browserProperty, profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
+  tool('browser_extensions', 'Install, enable, disable or uninstall an extension in one or more Chrome profiles, then return per-profile state and elapsed time.', schema({
+    ...browserProperty, profile: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Profile name, directory, profileId, browserId, * or an array of selectors.' },
+    profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
     extensionId: { type: 'string' },
-    profileIds: { type: 'array', items: { type: 'string' }, description: 'Optional exact subset for fleet_update. Omit to update every configured native profile.' },
+    profileIds: { type: 'array', items: { type: 'string' }, description: 'Profile selectors for fleet_update or one-call multi-profile operations.' },
     updateMode: { type: 'string', enum: ['files', 'restart'], description: 'For update/fleet_update, a local file or directory defaults to files and reloads only the target extension. Use restart to select the full browser lifecycle.' },
     autoConnect: { type: 'boolean', default: true, description: 'For fleet_update, open profiles whose update finished without a live browser connection and re-check the extension.' },
     verificationTimeoutMs: { type: 'integer', minimum: 1, description: 'How long live extension verification may wait. fleet_update defaults to a short update check before auto-connect.' },
@@ -76,6 +77,7 @@ export const definitions = [
     requestId: { type: 'string', maxLength: 256, description: 'Stable native operation key; required when action is status.' },
     recoverStale: { type: 'boolean', default: false, description: 'For status, recover an owner-dead pre-mutation native receipt after checking its durable phase and lock.' },
     timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
+    lifecycle: { type: 'string', enum: ['restart'], description: 'Explicitly select the legacy full-browser restart lifecycle.' },
   }, ['action'])),
   tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
     ...browserProperty, profileId: { type: 'string' },
