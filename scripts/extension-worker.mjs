@@ -663,8 +663,7 @@ async function performMutation(request, binding, locations, journal, save, signa
       journalPath: locations.journalPath };
   }
   if (installs) {
-    if (request.action === 'install' && request.lifecycle !== 'restart' && request.updateMode !== 'restart' &&
-        process.platform === 'darwin' && binding.browser.family === 'chrome')
+    if (request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart')
       return installFast(request, binding, locations, journal, save, previous, signal).catch(error => {
         error.details = { ...error.details, next_action: 'lifecycle:"restart"' };
         throw error;
@@ -801,6 +800,7 @@ async function mutate(request, binding, signal) {
   const locations = stateLocations(request, binding);
   await privateDirectory(locations.operations);
   const requestHash = hash(stable({ action: request.action, source: request.source, extensionId: request.extensionId,
+    ...(request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart' ? { installLifecycle: 'ui' } : {}),
     ...(request.action === 'update_files' ? { fileScope: [...new Set(request.fileScope ?? [binding.identity.directory])].sort() } : {}),
     binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle }));
   let fresh = false;

@@ -68,7 +68,7 @@ const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'Install, enable, disable or uninstall an extension in one or more Chrome profiles, then return per-profile state and elapsed time.', schema({
+  tool('browser_extensions', 'Manage extensions across Chrome profiles with per-profile receipts, native restart by default for installs, and macOS UI install via lifecycle:"ui".', schema({
     ...browserProperty, profile: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Profile name, directory, profileId, browserId, * or an array of selectors.' },
     profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
@@ -83,7 +83,7 @@ const definitions = [
     requestId: { type: 'string', maxLength: 256, description: 'Stable native operation key; required when action is status.' },
     recoverStale: { type: 'boolean', default: false, description: 'For status, recover an owner-dead pre-mutation native receipt after checking its durable phase and lock.' },
     timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
-    lifecycle: { type: 'string', enum: ['restart'], description: 'Explicitly select the legacy full-browser restart lifecycle.' },
+    lifecycle: { type: 'string', enum: ['restart', 'ui'], description: 'Use ui to opt into macOS UI install, or restart to explicitly select the native restart lifecycle.' },
   }, ['action'])),
   tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
     ...browserProperty, profileId: { type: 'string' },

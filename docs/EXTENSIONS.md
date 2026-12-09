@@ -44,7 +44,7 @@ With the macOS session unlocked and ordinary Google Chrome running, pass the bro
 
 For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. A locked Mac returns `MACOS_SESSION_LOCKED`. Remaining profiles in the same group are skipped for that call. Unlock the Mac and use a fresh request ID to retry.
 
-Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. Local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Web Store sources open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. With `"lifecycle":"ui"`, local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Opted-in Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
@@ -138,7 +138,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-The legacy browser-wide lifecycle is selected only by `lifecycle:"restart"` or `updateMode:"restart"`. Fast macOS install and management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
+Install and ordinary update use the native browser restart lifecycle by default. Local file updates retain extension-only reload. Opt-in macOS UI install and default management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 
