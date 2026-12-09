@@ -91,7 +91,9 @@ test('failed requests are durable and idempotent, while changed arguments cannot
 
 test('macOS install uses the native lifecycle unless UI is explicitly selected', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
-  t.mock.property(process, 'platform', 'darwin');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+  t.after(() => Object.defineProperty(process, 'platform', platform));
   const previousGuiChild = process.env.BEZBROWSER_WORKER_GUI_CHILD;
   process.env.BEZBROWSER_WORKER_GUI_CHILD = '1';
   t.after(() => {
