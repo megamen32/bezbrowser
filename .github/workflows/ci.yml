@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-package:
+    name: Node 24 tests and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run full test suite
+        run: npm test
+
+      - name: Package and verify public source
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { mkdtemp, readFile } from 'node:fs/promises';
+          import path from 'node:path';
+          import { PUBLIC_PATHS, digest, extensionId, publicFiles, sourceDigest } from './scripts/lib/install-utils.mjs';
+
+          const artifact = path.join(process.env.RUNNER_TEMP, 'bezbrowser.tar.gz');
+          const receipt = JSON.parse(execFileSync(process.execPath,
+            ['scripts/package.mjs', '--output', artifact], { encoding: 'utf8' }));
+          const members = execFileSync('tar', ['-tzf', artifact], { encoding: 'utf8' }).trim().split('\n');
+          const excluded = new Set(['.git', '.agents', '.tmp', 'node_modules', 'bootstrap.json', '.env', '.DS_Store']);
+          for (const member of members) {
+            const parts = member.replace(/\/$/, '').split('/');
+            assert.equal(parts[0], 'bezbrowser', 'unexpected archive root');
+            assert(!parts.includes('..'), 'archive path escapes its root');
+            assert(!parts.some(part => excluded.has(part) || part.endsWith('.log')), 'private file in package');
+            if (parts.length > 1) assert(PUBLIC_PATHS.includes(parts[1]), 'file outside public paths');
+          }
+
+          const unpack = await mkdtemp(path.join(process.env.RUNNER_TEMP, 'bezbrowser-package-'));
+          execFileSync('tar', ['-xzf', artifact, '-C', unpack]);
+          const packagedRoot = path.join(unpack, 'bezbrowser');
+          const sourceFiles = await publicFiles(process.cwd());
+          const packagedFiles = await publicFiles(packagedRoot);
+          assert.deepEqual(packagedFiles.map(file => file.relative), sourceFiles.map(file => file.relative));
+          const sourceSha256 = await sourceDigest(process.cwd(), sourceFiles);
+          assert.equal(receipt.sourceSha256, sourceSha256);
+          assert.equal(await sourceDigest(packagedRoot, packagedFiles), sourceSha256);
+          assert.equal(receipt.sha256, digest(await readFile(artifact)));
+          assert.equal(receipt.credentials, 'excluded');
+          assert.equal(receipt.version, JSON.parse(await readFile('package.json', 'utf8')).version);
+          assert.equal(receipt.extensionId, extensionId(JSON.parse(await readFile('extension/manifest.json', 'utf8'))));
+          console.log(JSON.stringify({
+            ...receipt,
+            checkedOutCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+            verifiedPublicFiles: packagedFiles.length,
+          }, null, 2));
+          NODE
