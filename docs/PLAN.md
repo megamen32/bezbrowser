@@ -1,5 +1,18 @@
 # bezbrowser: самостоятельный браузерный MCP
 
+## Fast browser extension management, 7 December 2026
+
+Task owner: Codex. Target: macOS Chrome extension install and management without browser restart, with selector-based one-call profile fan-out. Current evidence: the SSH-triggered `agent-desktop` Accessibility denial is reproduced, the Aqua LaunchAgent boundary is covered by a focused test, and the full suite passes. Next proof: deploy the candidate to Mac M1 and run the requested Profile 4 live lifecycle while recording Chrome PID and wall-clock timings.
+
+## Execution record, 7 December 2026
+
+- RED reproduced on `dc6e16e`: concurrent connected `enable` calls with one principal and request ID sent two bridge commands, and the selector/retry fixtures exposed the nested-selector and compact-receipt regressions.
+- GREEN: the focused manager, macOS UI, and selector checks pass with 39 tests. The full suite passes with 209 tests and 6 environment-gated skips.
+- Implemented the durable connected-mutation ledger and query-only readback, target-scoped English/Russian AX labels for agent-desktop and Swift fallback, exact nested profile selectors, and compact receipts for completed retries.
+- RED for this follow-up: the live Mac M1 SSH invocation of the granted agent-desktop binary returned `PERM_DENIED` for `AXFrontmost` with `delivery: not_delivered`.
+- GREEN for this follow-up: every macOS agent-desktop call now runs the binary itself as `ProgramArguments[0]` in a unique Aqua LaunchAgent job. The plist/argv test and focused regression set pass, and the full suite passes with 210 tests and 6 environment-gated skips.
+- Next evidence: commit and push this branch, install the candidate beside the previous Mac M1 release, and run the single requested Profile 4 permission/live check.
+
 ## Принятое решение, 12 ноября 2026
 
 Пользователь поручил заменить браузерный транспорт собственным bezbrowser. Главная проверка результата: установленное расширение выполняет действия через chrome.debugger без повторного блокирующего разрешения remote debugging.

@@ -18,8 +18,8 @@ const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 const idPattern = /^[a-p]{32}$/;
-const mutationActions = new Set(['install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall']);
-const actions = new Set(['probe', 'resolve', 'install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'status']);
+const mutationActions = new Set(['install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall']);
+const actions = new Set(['probe', 'resolve', 'install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall', 'status']);
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
 const assert = (condition, code, message) => { if (!condition) throw fail(code, message); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -200,7 +200,7 @@ async function inspectJournal(journal) {
   if (await processStillMatches(journal.owner) || await processStillMatches(journal.commandOwner)) return { ...journal, status: 'running' };
   return { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
     message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
-    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || journal.phase === 'reloading-extension', phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
+    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase), phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
 }
 
 async function status(request, binding) {
@@ -209,7 +209,9 @@ async function status(request, binding) {
   if (!journal) return { status: 'unknown', requestId: request.requestId, profile: binding.identity,
     error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.' } };
   const observed = await inspectJournal(journal);
-  if (request.recoverStale === true && observed.status === 'unknown') {
+  const recoverable = observed.status === 'unknown' ||
+    (observed.status === 'failed' && observed.error?.code === 'OUTCOME_UNKNOWN');
+  if (request.recoverStale === true && recoverable) {
     const recovered = await recoverStaleOperation(locations, journal);
     if (recovered) return { status: 'failed', recoveredStale: true, requestId: recovered.requestId,
       profile: binding.identity, phase: recovered.phase, journalPath: recovered.journalPath,
@@ -225,7 +227,9 @@ async function recoverStaleOperation(locations, journal) {
     return undefined;
   if (await processStillMatches(journal.owner)) return undefined;
   const current = await readJson(locations.journalPath, null);
-  if (!current || current.requestId !== journal.requestId || current.status !== 'running') return undefined;
+  const recoverable = current?.status === 'running' ||
+    (current?.status === 'failed' && current.error?.code === 'OUTCOME_UNKNOWN');
+  if (!current || current.requestId !== journal.requestId || !recoverable) return undefined;
   if (!staleRecoveryPhases.has(current.phase) || current.shutdownStarted || current.registrationCommitted || current.launchAttempted)
     return undefined;
   const error = { code: 'PROFILE_OPERATION_RECOVERED', message: 'Recovered a stale native operation before target mutation. The operation was not replayed.',
@@ -565,13 +569,64 @@ async function updateFiles(request, binding, locations, journal, save, previous,
   const receipt = await withMacExtensionReload(binding, request.extensionId, previous.path, reload =>
     promoteExtensionFiles({ prepared, target, extensionId: request.extensionId,
       checkWritableScope: () => proveFileScope(request, binding, locations, target, remembered),
-      reload, journal, save, signal }));
+      reload, journal, save, signal }), undefined, previous.name);
   await updateRegistry(locations, request.extensionId, { ...prepared, directory: target, extensionId: request.extensionId,
     identity: { ...prepared.identity, extensionId: request.extensionId }, managed: remembered?.path === target && remembered.managed === true },
     { ...request, source }, { version: prepared.manifest.version, enabled: true, installType: previous.installType });
   return { action: request.action, requestId: request.requestId, profile: binding.identity, extensionId: request.extensionId,
     path: target, version: prepared.manifest.version, enabled: true, persistent: true, installType: previous.installType,
     reloadScope: 'extension', ...receipt, journalPath: locations.journalPath };
+}
+
+async function installFast(request, binding, locations, journal, save, previous, signal) {
+  assert(process.platform === 'darwin' && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
+    'Fast install currently requires a running macOS Google Chrome profile. Retry with lifecycle:"restart".');
+  const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
+  await checkMacConsoleSession(binding.identity.uid);
+  const beforeInstall = async () => {
+    journal.phase = 'installing-extension';
+    await save();
+  };
+  if (!request.browserConnected) await connectProfile(binding, journal, save);
+  const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
+  let parsed = parseExtensionSource(request.source);
+  let extensionName;
+  if (parsed.kind === 'query') {
+    const found = await searchExtensionSources({ query: parsed.value, signal });
+    const exact = found.candidates.filter(candidate => candidate.name.trim().toLocaleLowerCase('en-US') === parsed.value.trim().toLocaleLowerCase('en-US'));
+    assert(exact.length === 1, exact.length ? 'SOURCE_AMBIGUOUS' : 'SOURCE_NOT_FOUND',
+      exact.length ? 'Choose the intended Chrome Web Store extension ID.' : 'No matching Chrome Web Store extension was found.');
+    parsed = { kind: 'store', value: exact[0].url, extensionId: exact[0].extensionId };
+    extensionName = exact[0].name;
+  }
+  if (parsed.kind === 'store' && !extensionName) {
+    const found = await searchExtensionSources({ query: parsed.extensionId, signal });
+    extensionName = found.candidates.find(candidate => candidate.extensionId === parsed.extensionId)?.name;
+  }
+  journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
+  if (parsed.kind === 'store') {
+    const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
+    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: parsed.extensionId, enabled: true, installed: true, persistent: true,
+      installType: 'normal', ui, journalPath: locations.journalPath };
+  }
+  journal.phase = 'preparing-source'; await save();
+  const prepared = await prepare(request, binding, path.join(locations.operation, 'packages'), signal);
+  if (previous && previous.extensionId === prepared.extensionId && previous.version === prepared.manifest.version)
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
+      persistent: previous.persistent, installType: previous.installType, idempotentNoop: true, journalPath: locations.journalPath };
+  if (previous && previous.extensionId === prepared.extensionId)
+    throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
+  journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
+  const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
+    directory: prepared.directory, mode: 'unpacked', beforeInstall });
+  const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
+    extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
+    installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };
+  await updateRegistry(locations, prepared.extensionId, prepared, request, { version: prepared.manifest.version, enabled: true, installType: 'development' });
+  return result;
 }
 
 async function performMutation(request, binding, locations, journal, save, signal) {
@@ -583,6 +638,13 @@ async function performMutation(request, binding, locations, journal, save, signa
   if (request.action === 'update_files') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
     return updateFiles(request, binding, locations, journal, save, previous, signal);
+  }
+  if (request.action === 'confirm_uninstall') {
+    const { checkMacConsoleSession, confirmMacExtensionUninstall } = await import('./extension-worker-macos-reload.mjs');
+    await checkMacConsoleSession(binding.identity.uid);
+    return { action: request.action, requestId: request.requestId, profile: binding.identity,
+      extensionId: request.extensionId, confirmation: await confirmMacExtensionUninstall(binding, request.extensionId, undefined, previous?.name),
+      journalPath: locations.journalPath };
   }
   if (request.action === 'bootstrap') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
@@ -605,6 +667,12 @@ async function performMutation(request, binding, locations, journal, save, signa
       journalPath: locations.journalPath };
   }
   if (installs) {
+    if (request.action === 'install' && request.lifecycle !== 'restart' && request.updateMode !== 'restart' &&
+        process.platform === 'darwin' && binding.browser.family === 'chrome')
+      return installFast(request, binding, locations, journal, save, previous, signal).catch(error => {
+        error.details = { ...error.details, next_action: 'lifecycle:"restart"' };
+        throw error;
+      });
     const effective = { ...request };
     const registry = await readJson(locations.registryPath, { extensions: {} });
     const remembered = previous ? registry.extensions[previous.extensionId] : undefined;
@@ -807,7 +875,7 @@ async function mutate(request, binding, signal) {
     }
     journal.status = uncertain ? 'unknown' : 'failed'; journal.finishedAt = now();
     journal.error = errorResult(error); journal.error.details = { ...journal.error.details, journalPath: locations.journalPath,
-      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || journal.phase === 'reloading-extension' } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
+      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase) } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
     await save();
     throw fail(journal.error.code, journal.error.message, journal.error.details);
   } finally { if (locked && ['completed', 'failed'].includes(journal.status)) await releaseLock(locations, journal); }
@@ -817,7 +885,7 @@ export async function runExtensionWorker(request, { signal } = {}) {
   try {
     assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
     if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-    if (['update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
+    if (['update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
     if (mutationActions.has(request.action) || request.action === 'status') assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
       'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
     if (request.action === 'update_files' && request.fileScope !== undefined) assert(Array.isArray(request.fileScope) && request.fileScope.length > 0 && request.fileScope.every(value => validString(value) && path.basename(value) === value && value !== '..' && value !== '.'), 'INVALID_FILE_SCOPE', 'Use physical Chrome profile directory names in fileScope.');

@@ -74,6 +74,15 @@ test('native install is idempotent per principal, including concurrent requests 
   await assert.rejects(manager.call('status', {}, { principal: 'alice' }), { code: 'REQUEST_ID_REQUIRED' });
 });
 
+test('one selector installs in every matching profile and returns compact receipts', async t => {
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'carevio', browserId: 'b4', directory: 'Profile 4', label: 'Carevio' })];
+  const { manager } = managerFixture(t, async () => nativeResult, profiles, new Bridge(['b0', 'b4']));
+  const result = await manager.call('install', { profile: '*', source: '/package', requestId: 'all' });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.profiles.map(item => item.profile), ['Default', 'Profile 4']);
+  assert.ok(result.profiles.every(item => item.extensionId === extensionId && Number.isInteger(item.ms)));
+});
+
 test('fleet_update fans out one durable update per configured profile and is idempotent', async t => {
   const calls = [];
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1' })];
@@ -100,13 +109,14 @@ test('fleet_update automatically connects a profile whose native update has no l
     if (request.action === 'connect') bridge.connections.set('b2', { browserId: 'b2', epoch: 'connected' });
     return { ...nativeResult, action: request.action };
   }, profiles, bridge);
-  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
+  const result = await manager.call('fleet_update', { profile: '*', extensionId, updateMode: 'restart', source: '/package', requestId: 'fleet-auto-connect' }, { principal: 'alice' });
   assert.equal(result.complete, true);
   assert.deepEqual(result.connected.sort(), ['fixture', 'offline']);
   const reconnect = result.profiles.find(item => item.profileId === 'offline').result.reconnect;
   assert.equal(reconnect.status, 'completed');
   assert.match(reconnect.requestId, /^fleet-auto-connect:offline:connect$/);
   assert.deepEqual(calls.map(item => item.action), ['update', 'update', 'bootstrap', 'connect']);
+  assert.deepEqual(calls.map(item => item.profileId), ['fixture', 'offline', 'offline', 'offline']);
 });
 
 test('fleet_update can collect native receipts without opening offline profiles', async t => {
@@ -255,17 +265,71 @@ test('real service gates unbound native profiles sharing one Chrome data directo
   await assert.rejects(service.callTool('browser_extensions', { action: 'list', profileId: 'fixture' }), { code: 'BROWSER_NOT_BOUND' });
 });
 
-test('native uninstall reports success only after live absence is observed', async t => {
+test('connected uninstall uses chrome.management and verifies live absence', async t => {
   const bridge = new Bridge(['b']);
-  let listCalls = 0;
-  bridge.command = async ({ operation }) => { assert.equal(operation, 'extensions.list'); listCalls++; return []; };
-  const { manager } = managerFixture(t, async (_profile, request) => {
-    assert.equal(request.action, 'uninstall'); return { ...nativeResult, action: 'uninstall', uninstalled: true };
+  const operations = [];
+  bridge.command = async ({ operation }) => {
+    operations.push(operation);
+    if (operation === 'extensions.get') throw new Error('No extension with this ID');
+    return { uninstalled: true, extensionId };
+  };
+  const { manager } = managerFixture(t, async () => {
+    throw new Error('The macOS confirmation helper is not needed on Linux.');
   }, [profile({ browserId: 'b' })], bridge);
   const result = await manager.call('uninstall', { extensionId, requestId: 'remove' });
-  assert.equal(result.verification.live, 'verified');
-  assert.equal(result.verification.absent, true);
-  assert.equal(listCalls, 1);
+  assert.equal(result.extensionId, extensionId);
+  assert.equal(result.enabled, false);
+  assert.deepEqual(operations, ['extensions.uninstall', 'extensions.get']);
+});
+
+test('connected enable, disable and uninstall use one durable request and bridge dispatch', async t => {
+  const bridge = new Bridge(['b']);
+  const operations = [];
+  bridge.command = async ({ operation, args }) => {
+    operations.push({ operation, args });
+    if (operation === 'extensions.get') {
+      if (args.extensionId === extensionId && operations.some(item => item.operation === 'extensions.uninstall'))
+        throw new Error('No extension with this ID');
+      return { extension: { id: extensionId, version: '1.0', enabled: true } };
+    }
+    if (operation === 'extensions.enable') return { extensionId, version: '1.0', enabled: args.enabled };
+    return { extensionId, version: '1.0', uninstalled: true };
+  };
+  const { manager, store } = managerFixture(t, async () => {
+    throw new Error('The macOS confirmation helper is not needed on Linux.');
+  }, [profile({ browserId: 'b' })], bridge);
+  for (const [action, expected] of [['enable', true], ['disable', false]]) {
+    const args = { action, extensionId, requestId: `connected-${action}` };
+    const [first, second] = await Promise.all([manager.call(action, args, { principal: 'alice' }), manager.call(action, args, { principal: 'alice' })]);
+    assert.deepEqual(first, second);
+    assert.equal(first.enabled, expected);
+    assert.equal(operations.filter(item => item.operation === 'extensions.enable').length, action === 'enable' ? 1 : 2);
+    const replay = await manager.call(action, args, { principal: 'alice' });
+    assert.deepEqual(replay, first);
+  }
+  const uninstallArgs = { extensionId, requestId: 'connected-uninstall' };
+  const [removed, replayed] = await Promise.all([
+    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
+    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
+  ]);
+  assert.deepEqual(removed, replayed);
+  assert.equal(operations.filter(item => item.operation === 'extensions.uninstall').length, 1);
+  assert.equal(store.commandFind('connected-enable', 'alice').status, 'completed');
+  assert.equal(store.commandFind('connected-disable', 'alice').status, 'completed');
+  assert.equal(store.commandFind('connected-uninstall', 'alice').status, 'completed');
+});
+
+test('a compact multi-profile retry reshapes a previously full stored result', async t => {
+  let calls = 0;
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'sibling', browserId: 'b1', directory: 'Profile 1' })];
+  const { manager } = managerFixture(t, async () => { calls++; return nativeResult; }, profiles, new Bridge(['b0', 'b1']));
+  await manager.call('install', { profileId: 'fixture', source: '/package', requestId: 'multi:fixture' });
+  const result = await manager.call('install', { profile: '*', source: '/package', requestId: 'multi' });
+  const fixtureReceipt = result.profiles.find(item => item.profile === 'Default');
+  assert.ok(fixtureReceipt);
+  assert.equal(fixtureReceipt.native, undefined);
+  assert.equal(typeof fixtureReceipt.ms, 'number');
+  assert.equal(calls, 2);
 });
 
 async function within(promise, timeoutMs = 3000) {
@@ -333,6 +397,100 @@ test('a real native child outliving its deadline keeps every sibling profile gat
   assert.equal(lease.browserId, 'b2');
   assert.equal(service.store.commandFind('deadline-gate', 'alice').status, 'completed');
   assert.equal(service.store.commandFind('deadline-gate', 'alice').result.recovered, true);
+});
+
+test('native profile gates bound leased calls and claims without late dispatch', { timeout: 10000 }, async t => {
+  const work = mkdtempSync(join(tmpdir(), 'bez-native-gate-')), started = join(work, 'started'), release = join(work, 'release'), terminal = join(work, 'terminal');
+  const script = String.raw`
+    const fs = require('node:fs');
+    let input = ''; process.stdin.on('data', chunk => input += chunk);
+    process.stdin.on('end', () => {
+      const [started, release, terminal] = process.argv.slice(1);
+      fs.writeFileSync(started, 'started');
+      const interval = setInterval(() => {
+        if (!fs.existsSync(release)) return;
+        clearInterval(interval);
+        fs.writeFileSync(terminal, 'complete');
+        process.stdout.write(JSON.stringify({ ok: true, result: { done: true } }));
+        process.exit(0);
+      }, 10);
+    });`;
+  const executor = { command: process.execPath, args: ['-e', script, started, release, terminal] };
+  const bridge = new Bridge(['b1', 'b2']);
+  const claimDispatches = [];
+  const command = bridge.command.bind(bridge);
+  bridge.command = request => {
+    if (request.operation === 'tabs.list' && request.browserId === 'b1') claimDispatches.push(request);
+    return command(request);
+  };
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge,
+    extensionProfiles: [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })] });
+  t.after(async () => {
+    try { writeFileSync(release, 'cleanup'); await waitUntil(() => existsSync(terminal)); }
+    finally { await service.close(); rmSync(work, { recursive: true, force: true }); }
+  });
+  const lease = await service.callTool('browser_tab_claim', { browserId: 'b2', tabId: 1 }, { principal: 'alice' });
+  const native = service.callTool('browser_extensions',
+    { action: 'install', profileId: 'fixture', source: '/package', requestId: 'profile-gate', timeoutMs: 1000 }, { principal: 'alice' });
+  await waitUntil(() => existsSync(started));
+  const receipt = service.store.commandFind('profile-gate', 'alice');
+  const status = await service.callTool('browser_status');
+  const gate = status.profileGates.find(item => item.commandId === receipt.commandId);
+  assert.deepEqual(gate.browserIds, ['b1', 'b2']);
+  assert.equal(gate.operation, 'extensions.native.install');
+  assert.equal(gate.profileId, 'fixture');
+  assert.equal(gate.since, receipt.createdAt);
+  const busy = await within(service.callTool('browser_evaluate',
+    { browserId: 'b2', tabId: 1, leaseId: lease.leaseId, expression: '42', timeoutMs: 40 }, { principal: 'alice' })
+    .then(() => null, error => error), 500);
+  assert.equal(busy.code, 'PROFILE_BUSY');
+  assert.equal(busy.details.dispatched, false);
+  assert.equal(busy.details.commandId, receipt.commandId);
+  assert.equal(busy.details.operation, 'extensions.native.install');
+  const claimBusy = await within(service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 40 }, { principal: 'bob' })
+    .then(() => null, error => error), 500);
+  assert.equal(claimBusy.code, 'PROFILE_BUSY');
+  assert.equal(claimBusy.details.dispatched, false);
+  assert.equal(claimBusy.details.commandId, receipt.commandId);
+  assert.equal(service.store.list('b1').length, 0);
+  const controller = new AbortController();
+  const cancelled = service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 500 }, { principal: 'bob', signal: controller.signal })
+    .then(() => null, error => error);
+  controller.abort();
+  const aborted = await within(cancelled, 500);
+  assert.equal(aborted.code, 'ABORTED');
+  assert.equal(aborted.details.dispatched, false);
+  writeFileSync(release, 'finish');
+  await native;
+  await delay(20);
+  assert.equal(claimDispatches.length, 0, 'expired claims must not dispatch when the native gate releases');
+  assert.equal(service.store.list('b1').length, 0, 'expired claims must not acquire a late lease');
+  const nextClaim = await within(service.callTool('browser_tab_claim',
+    { browserId: 'b1', tabId: 1, timeoutMs: 500 }, { principal: 'bob' }));
+  assert.ok(nextClaim.leaseId);
+  const next = await within(service.callTool('browser_evaluate',
+    { browserId: 'b2', tabId: 1, leaseId: lease.leaseId, expression: '43', timeoutMs: 500 }, { principal: 'alice' }));
+  assert.deepEqual(next, { ok: true });
+});
+
+test('claims recheck tab verification before acquiring a lease', async t => {
+  for (const reason of ['deadline', 'abort']) await t.test(reason, async t => {
+    const bridge = new Bridge(['b1']), controller = new AbortController();
+    bridge.command = async () => {
+      if (reason === 'deadline') await delay(30);
+      else controller.abort();
+      return [{ tabId: 1 }];
+    };
+    const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge });
+    t.after(() => service.close());
+    await assert.rejects(service.callTool('browser_tab_claim',
+      { browserId: 'b1', tabId: 1, timeoutMs: reason === 'deadline' ? 10 : 1000 },
+      { principal: 'alice', signal: controller.signal }), error =>
+      error.code === (reason === 'deadline' ? 'PROFILE_BUSY' : 'ABORTED') && error.details.dispatched === false);
+    assert.equal(service.store.list('b1').length, 0);
+  });
 });
 
 test('SQLite restart restores an uncertain native gate and status bypasses it without replay or false unlock', { timeout: 10000 }, async t => {

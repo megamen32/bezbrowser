@@ -105,6 +105,63 @@ test('a lost executor becomes unknown and the same request never starts again', 
   assert.equal(await fs.readFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), 'utf8'), '{}');
 });
 
+test('explicit recovery closes a pre-mutation unknown receipt after the owner has exited', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const input = { ...f.request, action: 'install', requestId: 'recover-stale-failed', source: path.join(f.root, 'absent') };
+  await runExtensionWorker(input);
+  const initial = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId });
+  const journal = JSON.parse(await fs.readFile(initial.result.journalPath, 'utf8'));
+  journal.status = 'failed'; journal.phase = 'preparing-source'; journal.owner = { pid: 999999, fingerprint: '0'.repeat(64) };
+  journal.error = { code: 'OUTCOME_UNKNOWN', message: 'helper timeout', details: { outcomeUnknown: true, actionMayHaveOccurred: true } };
+  await fs.writeFile(initial.result.journalPath, JSON.stringify(journal));
+  const recovered = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId, recoverStale: true });
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(recovered.result.status, 'failed');
+  assert.equal(recovered.result.recoveredStale, true);
+  assert.equal(recovered.result.error.code, 'PROFILE_OPERATION_RECOVERED');
+  assert.equal(recovered.result.error.details.actionMayHaveOccurred, false);
+});
+
+test('an unknown install after its mutation boundary cannot be recovered as having no effect', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const input = { ...f.request, action: 'install', requestId: 'unknown-ui-install', source: path.join(f.root, 'absent') };
+  await runExtensionWorker(input);
+  const initial = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId });
+  const journal = JSON.parse(await fs.readFile(initial.result.journalPath, 'utf8'));
+  journal.status = 'failed'; journal.phase = 'installing-extension';
+  journal.owner = { pid: 999999, fingerprint: '0'.repeat(64) };
+  journal.error = { code: 'OUTCOME_UNKNOWN', message: 'install response lost',
+    details: { outcomeUnknown: true, actionMayHaveOccurred: true } };
+  const saved = JSON.stringify(journal);
+  await fs.writeFile(initial.result.journalPath, saved);
+  const result = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId, recoverStale: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.result.recoveredStale, undefined);
+  assert.equal(result.result.error.code, 'OUTCOME_UNKNOWN');
+  assert.equal(result.result.error.details.actionMayHaveOccurred, true);
+  assert.equal(await fs.readFile(initial.result.journalPath, 'utf8'), saved);
+});
+
+test('a lost worker after native install admission keeps possible effects unknown', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const input = { ...f.request, action: 'install', requestId: 'lost-ui-install', source: path.join(f.root, 'absent') };
+  await runExtensionWorker(input);
+  const initial = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId });
+  const journal = JSON.parse(await fs.readFile(initial.result.journalPath, 'utf8'));
+  journal.status = 'running'; journal.phase = 'installing-extension';
+  journal.owner = { pid: 999999, fingerprint: '0'.repeat(64) };
+  delete journal.error; delete journal.finishedAt;
+  const saved = JSON.stringify(journal);
+  await fs.writeFile(initial.result.journalPath, saved);
+  const result = await runExtensionWorker({ ...f.request, action: 'status', requestId: input.requestId, recoverStale: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.result.status, 'unknown');
+  assert.equal(result.result.recoveredStale, undefined);
+  assert.equal(result.result.error.code, 'OPERATION_OUTCOME_UNKNOWN');
+  assert.equal(result.result.error.details.actionMayHaveOccurred, true);
+  assert.equal(await fs.readFile(initial.result.journalPath, 'utf8'), saved);
+});
+
 test('an explicit disabled template must match the genuine native disabled record', () => {
   const extension = { id, path: '/installed-extension', version: '1.0.0', enabled: false, manifestSha256: 'a'.repeat(64) };
   const record = { location: 4, creation_flags: 38, path: extension.path, disable_reasons: [1] };

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, withMacExtensionInstall, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -21,6 +21,11 @@ function fixture({ onNative, onClose } = {}) {
       steps.push(action);
       if (action === 'close') { closed.push(JSON.parse(args[0]).tabId); onClose?.(); }
       return {};
+    },
+    async navigate(tab, url) {
+      assert.equal(tab.pid, 5);
+      assert.match(url, /^chrome:\/\/extensions\//);
+      steps.push('detail');
     },
     async nativeStep(mode, tab) {
       steps.push(mode);
@@ -164,4 +169,51 @@ test('only the confirmed lock of the bound active macOS console user prevents pr
   assert.equal(await checkMacConsoleSession(501, async () => [{ ...locked, kCGSSessionOnConsoleKey: false }]), 'unknown');
   assert.equal(await checkMacConsoleSession(501, async () => [{ ...locked, CGSSessionScreenIsLocked: 'true' }]), 'unknown');
   assert.equal(await checkMacConsoleSession(501, async () => { throw new Error('Property not available'); }), 'unknown');
+});
+
+
+test('a failed install profile check never reaches the install boundary', async () => {
+  const unknown = Object.assign(new Error('Profile helper timed out'), {
+    code: 'OUTCOME_UNKNOWN', details: { dispatched: true, outcomeUnknown: true },
+  });
+  const { api, steps, closed } = fixture({ onNative(mode) {
+    if (mode === 'profile') throw unknown;
+  } });
+  await assert.rejects(withMacExtensionInstall(binding, {
+    extensionId: id, directory, mode: 'unpacked', beforeInstall: assert.fail,
+  }, api), error => error === unknown);
+  assert.deepEqual(steps, ['open', 'profile', 'close']);
+  assert.deepEqual(closed, [7]);
+});
+
+test('install persists its mutation boundary before an unknown native result and never repeats it', async () => {
+  let phase = 'preparing-source';
+  const unknown = Object.assign(new Error('Install response was lost'), {
+    code: 'OUTCOME_UNKNOWN', details: { dispatched: true, outcomeUnknown: true },
+  });
+  const { api, steps, closed } = fixture({ onNative(mode) {
+    if (mode === 'install') {
+      assert.equal(phase, 'installing-extension');
+      throw unknown;
+    }
+  } });
+  await assert.rejects(withMacExtensionInstall(binding, {
+    extensionId: id, directory, mode: 'unpacked',
+    async beforeInstall() {
+      await Promise.resolve();
+      phase = 'installing-extension';
+      steps.push('journal');
+    },
+  }, api), error => error === unknown);
+  assert.deepEqual(steps, ['open', 'profile', 'detail', 'journal', 'install', 'close']);
+  assert.deepEqual(closed, [7]);
+});
+
+test('a failed install journal write prevents the native install', async () => {
+  const failed = new Error('Journal write failed');
+  const { api, steps } = fixture();
+  await assert.rejects(withMacExtensionInstall(binding, {
+    extensionId: id, directory, mode: 'unpacked', beforeInstall() { throw failed; },
+  }, api), error => error === failed);
+  assert.deepEqual(steps, ['open', 'profile', 'detail', 'close']);
 });

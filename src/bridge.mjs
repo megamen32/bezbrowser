@@ -169,7 +169,7 @@ export class BrowserBridge extends EventEmitter {
     this.send(c, { type: 'lease', epoch: c.epoch, lease, ...(sessionGroup ? { sessionGroup } : {}) });
   }
 
-  command({ browserId, operation, args = {}, lease, sessionGroup, signal, taskId, requestId, requestHash, principal = 'owner', timeoutMs }) {
+  command({ browserId, operation, args = {}, lease, sessionGroup, signal, taskId, requestId, requestHash, principal = 'owner', timeoutMs, recordReceipt = true }) {
     if (signal?.aborted) return Promise.reject(new BrowserError('ABORTED', 'Operation was cancelled before dispatch.', { dispatched: false }));
     const connection = this.resolve(browserId);
     const id = randomUUID(); const duration = timeoutMs ?? this.requestTimeoutMs;
@@ -188,13 +188,13 @@ export class BrowserBridge extends EventEmitter {
       const finish = (result, error) => {
         if (!this.pending.has(id)) return;
         this.pending.delete(id); clearTimeout(timer); signal?.removeEventListener('abort', abort);
-        try { this.onOutcome?.(id, result, error); }
+        try { if (recordReceipt) this.onOutcome?.(id, result, error); }
         catch (storeError) { error = new BrowserError('RECEIPT_WRITE_FAILED', 'Execution finished but its receipt could not be persisted.', { commandId: id, outcomeUnknown: true, cause: storeError.message }); }
         error ? reject(error) : resolve(result);
       };
       this.pending.set(id, { id, connection, operation, tabId: args.tabId, finish });
       try {
-        this.onCommand?.({ id, browserId: connection.browserId, connectionEpoch: connection.epoch,
+        if (recordReceipt) this.onCommand?.({ id, browserId: connection.browserId, connectionEpoch: connection.epoch,
           operation, tabId: args.tabId, taskId, requestId, requestHash, principal });
         timer = setTimeout(() => {
           try { this.send(connection, { type: 'cancel', id, epoch: connection.epoch }); } catch {}
