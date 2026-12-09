@@ -89,6 +89,27 @@ test('failed requests are durable and idempotent, while changed arguments cannot
   assert.equal(await fs.readFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), 'utf8'), '{}');
 });
 
+test('macOS install uses the native lifecycle unless UI is explicitly selected', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  t.mock.property(process, 'platform', 'darwin');
+  const previousGuiChild = process.env.BEZBROWSER_WORKER_GUI_CHILD;
+  process.env.BEZBROWSER_WORKER_GUI_CHILD = '1';
+  t.after(() => {
+    if (previousGuiChild === undefined) delete process.env.BEZBROWSER_WORKER_GUI_CHILD;
+    else process.env.BEZBROWSER_WORKER_GUI_CHILD = previousGuiChild;
+  });
+  const input = { ...f.request, action: 'install', browserConnected: true, source: path.join(f.root, 'missing-source') };
+  const native = await runExtensionWorker({ ...input, requestId: 'native-default' });
+  assert.equal(native.ok, false);
+  assert.equal(native.error.details.phase, 'preparing-source');
+  assert.equal(native.error.details.next_action, undefined);
+  const ui = await runExtensionWorker({ ...input, requestId: 'explicit-ui', lifecycle: 'ui' });
+  assert.equal(ui.ok, false);
+  assert.equal(ui.error.details.next_action, 'lifecycle:"restart"');
+  const changed = await runExtensionWorker({ ...input, requestId: 'native-default', lifecycle: 'ui' });
+  assert.equal(changed.error.code, 'IDEMPOTENCY_CONFLICT');
+});
+
 test('a lost executor becomes unknown and the same request never starts again', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   const input = { ...f.request, action: 'install', requestId: 'lost-executor', source: path.join(f.root, 'absent') };

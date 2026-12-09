@@ -1,8 +1,8 @@
 # bezbrowser
 
-`browser_extensions` installs, enables, disables, updates and uninstalls Chrome extensions through one MCP call. On macOS Chrome, install uses the open profile's extension UI without restarting Chrome or closing user tabs. Select a profile by name, directory, profile ID, browser ID, `*`, or an array of selectors. Each selected profile returns `{profile, extensionId, version, enabled, ms}`. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+`browser_extensions` installs, enables, disables, updates and uninstalls Chrome extensions through one MCP call. On macOS Chrome, explicit `lifecycle:"ui"` installs through the open profile's extension UI without restarting Chrome or closing user tabs. Select a profile by name, directory, profile ID, browser ID, `*`, or an array of selectors. Each selected profile returns `{profile, extensionId, version, enabled, ms}`. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
 
-Local directories, ZIPs, CRXs and Web Store IDs or URLs use the fast macOS path. The legacy full-browser lifecycle is used only with `lifecycle:"restart"` or `updateMode:"restart"`. Enable, disable and uninstall first connect an offline configured profile. Uninstall confirms Chrome's native dialog through the existing macOS Accessibility helper.
+Local directories, ZIPs, CRXs and Web Store IDs or URLs use the macOS UI install path only when explicitly selected with `lifecycle:"ui"`. Installs otherwise use the native restart lifecycle; local file updates retain extension-only reload. Enable, disable and uninstall first connect an offline configured profile. Uninstall confirms Chrome's native dialog through the existing macOS Accessibility helper.
 
 Собственный браузерный транспорт: установленное расширение Chrome подключается к самостоятельному `bezbrowser-server-mcp`. Агент получает MCP tools и работает с конкретной вкладкой по lease.
 
