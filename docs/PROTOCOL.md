@@ -20,6 +20,7 @@ Command: `{type:'command', id, epoch, operation, args, lease?, deadline?}`.
 Result: `{type:'result', id, epoch, result}` or `{type:'result', id, epoch, error:{code,message,details?}}`.
 Cancel: `{type:'cancel', id, epoch}`. Cancellation is cooperative.
 Event: `{type:'event', epoch, event, data}`. Debugger events use event=`cdp`, data includes tabId, method, params. Detach and tab closure are explicit events.
+After `welcome`, the server sends `{type:'scripts',epoch,revision,scripts:[...]}` with the enabled saved scripts selected for that browser profile. The extension caches the frame, replaces its `bz-*` `chrome.userScripts` registrations, then replies with event=`scripts.synced`, data=`{revision,userScripts}`. A page script emits event=`script`, data=`{script,name,data,url,tabId?,frameId?,ts}`; payloads larger than 64 KB are discarded by the extension.
 Never replay a command automatically after connection loss. An in-flight disconnect has unknown outcome. Replies use only their original socket and epoch.
 
 Lease fields: `{tabId, leaseId, fence, expiresAt}`. Extension keeps current highest fence per tab within the epoch. A control message `{type:'lease',epoch,lease,sessionGroup?}` updates it before sending commands. The initial claim includes its session group. Renewals may omit it and keep the original group. A revoked lease uses same fields with `expiresAt:0`. A command must match current leaseId/fence and unexpired lease at actual execution. Server validates durable lease before dispatch. Profile operations are server serialized.
@@ -42,6 +43,8 @@ Operations:
 - `extensions.get`: args={extensionId}; chrome.management.get.
 - `extensions.enable`: args={extensionId,enabled}; chrome.management.setEnabled.
 - `extensions.uninstall`: args={extensionId}; chrome.management.uninstall. Chrome may require its own confirmation, no extra custom prompt.
+
+The hello/status metadata includes `userScripts: "available"|"disabled"`. `disabled` means Chrome's **Allow User Scripts** extension toggle is off (or the API is unavailable). In that case saved scripts fall back only on tabs whose debugger bezbrowser has already attached for a lease; the fallback never attaches another tab.
 
 The extension options UI stores `serverUrl`, `deviceKey`, `browserLabel` in storage.local. Optional packaged bootstrap config may initialize these on first install; no private material is committed. A persistent native host can additionally supply config; it is not part of the working RPC data path.
 

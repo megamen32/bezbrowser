@@ -194,3 +194,10 @@ test('native rule failures block admission and policy.set can recover without a 
   await f.api.manage({action:'set',policy:{rules:[{origin:'https://denied.example',decision:'deny'}]}});
   await f.api.check(command());assert.equal(requestDecision(f.state.rules,'https://denied.example/'),'block');
 });
+
+test('origin restrictions block saved and one-time arbitrary scripts', async t => {
+  const f=fixture({policy:{rules:[{origin:'https://denied.example',decision:'deny'}]}});t.after(()=>f.api.dispose());
+  await f.api.settle();
+  for (const operation of ['evaluate', 'script.run'])
+    await assert.rejects(f.api.check(command(operation)), { code: 'POLICY_UNSCOPED_AUTOMATION' });
+});

@@ -1,6 +1,7 @@
 import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
   serializeError, hmacProof, verifyHmacProof } from './common.js';
 import { createExecutor } from './executor.js';
+import { createPageScripts } from './page-scripts.js';
 
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used. */
 export function createTransport({
@@ -27,6 +28,9 @@ export function createTransport({
   let lastError;
   let configurationWork = Promise.resolve();
   const connectedListeners = new Set();
+  const pageScripts = createPageScripts({ chrome,
+    send: packet => current?.authenticated && send(current, { type: 'event', epoch: current.epoch, ...packet }),
+    fallback: scripts => executor.syncScripts(scripts) });
 
   function isCurrent(context) { return desired && current === context && !context.closed; }
   function isAuthenticated(context) { return isCurrent(context) && context.authenticated; }
@@ -153,7 +157,7 @@ export function createTransport({
         `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
       send(context, { type: 'hello', protocol: PROTOCOL, browserId,
         browserLabel: config.browserLabel, bootId,
-        extensionVersion: chrome.runtime.getManifest().version, proof });
+        extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), proof });
       return;
     }
     if (message.type === 'welcome') {
@@ -186,6 +190,13 @@ export function createTransport({
     if (!context.authenticated) return protocolError(context, 'Команда получена до подтверждения сервера.');
     if (message.type === 'ping') return send(context, { type: 'pong', id: message.id });
     if (message.type === 'pong') return;
+    if (message.type === 'scripts') {
+      if (message.epoch !== context.epoch || !Number.isSafeInteger(message.revision) || !Array.isArray(message.scripts)) return protocolError(context);
+      await pageScripts.sync({ revision: message.revision, scripts: message.scripts });
+      send(context, { type: 'event', epoch: context.epoch, event: 'scripts.synced',
+        data: { revision: message.revision, scripts: message.scripts.map(({ name, revision }) => ({ name, revision })), userScripts: pageScripts.status() } });
+      return;
+    }
     if (message.type === 'lease') {
       if (message.epoch !== context.epoch) return;
       executor.updateLease(context.connection, message.lease, message.sessionGroup);
@@ -279,6 +290,7 @@ export function createTransport({
   }
   async function start() {
     desired = true;
+    await pageScripts.start();
     try { await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }); } catch { /* older Chrome */ }
     await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
     return reconfigure({ refreshBootstrap: true });
@@ -295,7 +307,7 @@ export function createTransport({
     if (current) closeContext(current);
     state = 'stopped';
   }
-  function dispose() { stop(); connectedListeners.clear(); executor.dispose(); }
+  function dispose() { stop(); connectedListeners.clear(); pageScripts.dispose(); executor.dispose(); }
 
   return { start, stop, reconfigure, reconnect, ensureConnected, getStatus, emitEvent, onConnected, dispose };
 }

@@ -119,6 +119,13 @@ async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://exampl
   return {service,frames,connect,get extension(){return extension;}};
 }
 
+test('one-time scripts use a lexical bezbrowser binding', async t => {
+  let args;
+  const f = await fixture(t, async frame => { if (frame.operation === 'script.run') args = frame.args; return { result: { value: 1 } }; });
+  await f.service.callTool('browser_script_run', { tabId: 1, code: 'bezbrowser.emit("ready", 1)' }, { principal: 'a' });
+  assert.deepEqual(args, { tabId: 1, code: 'bezbrowser.emit("ready", 1)', script: 'run-once' });
+});
+
 test('leases use durable generations and opaque tokens, and cannot be renewed after release', () => {
   const dir=mkdtempSync(join(tmpdir(),'bezbrowser-lease-')); let now=10000;
   const store=new LeaseStore(dir,{now:()=>now});
