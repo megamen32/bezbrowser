@@ -1,10 +1,18 @@
 # bezbrowser
 
-## Версия 0.4.3
+## Версия 0.4.4
 
-Добавлены публичные релизы и автоматические обновления по расписанию без GitHub-токенов на клиентских машинах. Обновление расширения подтверждается по реально исполняемому коду и ответу бокового чата. Поддерживаются центральный сервер и клиентские установки с сохранением browser ID и нативных квитанций.
+Версия объединяет сохранение владения вкладками при переподключении с публичными релизами и автоматическими обновлениями по расписанию без GitHub-токенов на клиентских машинах. Обновление расширения подтверждается по реально исполняемому коду и ответу бокового чата. Поддерживаются центральный сервер и клиентские установки с сохранением browser ID и нативных квитанций.
 
-Первый перевод профилей на общий адрес выполняется до включения расписания. После подтверждения центрального подключения старый локальный демон можно отключить штатной командой с сохранением данных для отката. Подробнее: [RELEASE-0.4.3](docs/RELEASE-0.4.3.md), [AUTO_UPDATE](docs/AUTO_UPDATE.md), [PUBLIC_RELEASES](docs/PUBLIC_RELEASES.md).
+Первый перевод профилей на общий адрес выполняется до включения расписания. После подтверждения центрального подключения старый локальный демон можно отключить штатной командой с сохранением данных для отката. Подробнее: [RELEASE-0.4.4](docs/RELEASE-0.4.4.md), [AUTO_UPDATE](docs/AUTO_UPDATE.md), [PUBLIC_RELEASES](docs/PUBLIC_RELEASES.md).
+
+### Durable tab leases
+
+Tab leases default to six hours (minimum one second). Set `leaseTtlMs` in the server config or `BEZBROWSER_LEASE_TTL_MS` in the environment, or supply `ttlMs` when claiming a tab. Config takes precedence over the environment; a per-claim value takes precedence over both.
+
+An idle owner can heartbeat by calling `browser_tab_claim` with the same `tabId` and `leaseId` before expiry. After losing its lease ID, the same authenticated principal can reclaim an unexpired tab by supplying the same non-empty `owner` label; this issues a new lease ID and fences the old one. `browser_tabs` list includes `leased` and `owner` on each tab to support discovery.
+
+Disconnects and server restarts do not themselves revoke leases. When a browser reconnects, leases for tabs absent from its live tab list or with a changed known origin are revoked. Legacy leases with an unknown origin are preserved. The extension does not currently expose a Chrome-lifetime identifier, so a restarted Chrome that reuses a tab ID at the same origin cannot be distinguished from the original tab.
 
 ## Версия 0.4.2
 
@@ -18,6 +26,7 @@
 
 | Документ | Что читать |
 | --- | --- |
+| [RELEASE-0.4.4](docs/RELEASE-0.4.4.md) | Сохранение leases, публичные обновления и центральный сервер |
 | [RELEASE-0.4.2](docs/RELEASE-0.4.2.md) | Исправление нативного установщика |
 | [VERIFICATION-0.4.2](docs/VERIFICATION-0.4.2.md) | Проверки pipe-транспорта и настоящего Chrome |
 | [RELEASE-0.4.1](docs/RELEASE-0.4.1.md) | Подписки и совместимость |

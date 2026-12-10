@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
+import { DatabaseSync } from 'node:sqlite';
 import { createBrowserService } from '../src/browser.mjs';
 import { LeaseStore } from '../src/leases.mjs';
 
@@ -74,7 +75,7 @@ test('dialog control bypasses the blocked tab action without allowing ordinary a
   assert.deepEqual(order,['evaluate','dialogs.get','dialogs.handle','navigate']);
 });
 
-async function fixture(t, handler) {
+async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'}]) {
   const stateDir = mkdtempSync(join(tmpdir(), 'bezbrowser-core-'));
   const service = createBrowserService({ stateDir, deviceKey: key, requestTimeoutMs: 3000 });
   const http = createServer(); service.bridge.attach(http); http.listen(0, '127.0.0.1'); await once(http, 'listening');
@@ -100,8 +101,12 @@ async function fixture(t, handler) {
         } else if (frame.type === 'command') {
           try {
             let result;
-            if (frame.operation === 'tabs.list') result = [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'}];
+            if (frame.operation === 'tabs.list') result = await tabList(frame);
             else result = await handler(frame, socket);
+            if (result instanceof Error) {
+              socket.send(JSON.stringify({type:'result',id:frame.id,epoch:frame.epoch,error:{code:'TEST_FAILURE',message:result.message}}));
+              return;
+            }
             if (result !== Symbol.for('no-response') && socket.readyState === WebSocket.OPEN)
               socket.send(JSON.stringify({type:'result',id:frame.id,epoch:frame.epoch,result}));
           } catch(error) { reject(error); }
@@ -136,6 +141,89 @@ test('leases use durable generations and opaque tokens, and cannot be renewed af
     const c=store.acquire({browserId:'b',tabId:1,principal:'a'});assert.ok(c.fence>revoked.fence);
     assert.ok(!Object.hasOwn(store.list()[0],'leaseId'));
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('default lease survives idle time, can heartbeat and be reclaimed by its owner label', () => {
+  const dir=mkdtempSync(join(tmpdir(),'bezbrowser-durable-')); let now=10000;
+  const store=new LeaseStore(dir,{now:()=>now});
+  try {
+    const a=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
+    now+=301000;
+    assert.equal(store.check({...a,principal:'p',renew:false}).leaseId,a.leaseId);
+    const heartbeat=store.acquire({browserId:'b',tabId:1,principal:'p',leaseId:a.leaseId});
+    assert.equal(heartbeat.leaseId,a.leaseId);
+    assert.ok(heartbeat.expiresAt>a.expiresAt);
+    assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'p',owner:'other'}),{code:'TAB_LEASED'});
+    assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'other',owner:'herder'}),{code:'TAB_LEASED'});
+    const reclaimed=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
+    assert.notEqual(reclaimed.leaseId,a.leaseId);
+    assert.equal(reclaimed.fence,a.fence+1);
+    assert.throws(()=>store.check({...a,principal:'p'}),{code:'LEASE_REQUIRED'});
+    assert.equal(store.acquire({browserId:'b',tabId:2,ttlMs:1000}).ttlMs,1000);
+    assert.throws(()=>store.acquire({browserId:'b',tabId:3,ttlMs:999}),{code:'INVALID_TTL'});
+  } finally {store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('reconnect reconciles live and missing tabs without dropping live leases', async t => {
+  const f=await fixture(t, async () => ({}));
+  const live=await f.service.callTool('browser_tab_claim',{tabId:1,owner:'herder'},{principal:'p'});
+  f.service.store.acquire({browserId:'test-browser',tabId:99,principal:'p',owner:'dead'});
+  await f.connect();
+  const result=await f.service.callTool('browser_tabs',{action:'list'},{principal:'p'});
+  assert.equal(result.tabs.find(tab=>tab.tabId===1).owner,'herder');
+  assert.equal(result.tabs.find(tab=>tab.tabId===1).leased,true);
+  assert.equal(result.tabs.find(tab=>tab.tabId===2).leased,false);
+  assert.equal(f.service.store.check({...live,principal:'p',renew:false}).leaseId,live.leaseId);
+  assert.equal(f.service.store.row('test-browser',99).expires_at,0);
+});
+
+test('reconciliation failure revokes only this browser leases and later calls proceed', async t => {
+  for (const failure of [new Error('list failed'), { tabs: 'invalid' }, [{tabId:1,url:'https://example.com'}, {}]]) {
+    let response;
+    const f = await fixture(t, async () => ({}), () => response ?? [{tabId:1,url:'https://example.com'}]);
+    await f.service.callTool('browser_tab_claim', {tabId:1}, {principal:'p'});
+    f.service.store.acquire({browserId:'other',tabId:1,principal:'p'});
+    response = failure;
+    await f.connect();
+    await f.service.callTool('browser_extensions', {action:'disable',extensionId:'test-extension'}, {principal:'p'});
+    assert.equal(f.service.store.owned('test-browser',1,'p'), null);
+    assert.ok(f.service.store.owned('other',1,'p'));
+  }
+});
+
+test('reconnect compares stored origins and preserves legacy unknown origins', async t => {
+  let tabs = [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'},{tabId:3,url:'about:blank'}];
+  const f = await fixture(t, async () => ({}), () => tabs);
+  for (const tabId of [1,2,3]) await f.service.callTool('browser_tab_claim',{tabId},{principal:'p'});
+  assert.equal(f.service.store.row('test-browser',1).origin,'https://example.com');
+  assert.equal(f.service.store.row('test-browser',3).origin,null);
+  tabs = [{tabId:1,url:'https://different.test/'},{tabId:2,url:'https://example.com/other'},{tabId:3,url:'https://different.test/'}];
+  await f.connect('restarted');
+  await f.service.callTool('browser_tabs',{action:'list'},{principal:'p'});
+  assert.equal(f.service.store.owned('test-browser',1,'p'),null);
+  assert.ok(f.service.store.owned('test-browser',2,'p'));
+  assert.ok(f.service.store.owned('test-browser',3,'p'));
+});
+
+test('lease origin migration preserves existing rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bezbrowser-origin-migration-'));
+  const db = new DatabaseSync(join(dir, 'browser.sqlite'));
+  db.exec(`CREATE TABLE leases (browser_id TEXT NOT NULL,tab_id INTEGER NOT NULL,lease_id TEXT NOT NULL,
+    fence INTEGER NOT NULL,principal TEXT NOT NULL,owner_label TEXT NOT NULL,expires_at INTEGER NOT NULL,
+    ttl_ms INTEGER NOT NULL,PRIMARY KEY(browser_id,tab_id));
+    INSERT INTO leases VALUES ('b',1,'token',1,'p','owner',9999999999999,1000);`);
+  db.close();
+  const store = new LeaseStore(dir);
+  try { assert.equal(store.row('b',1).origin,null); assert.ok(store.owned('b',1,'p')); }
+  finally { store.close(); rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('implicit and created leases record the observed tab origin', async t => {
+  const f = await fixture(t, async frame => frame.operation === 'tabs.create' ? {tabId:7,url:'https://created.test/path'} : {});
+  await f.service.callTool('browser_evaluate',{tabId:1,expression:'1'},{principal:'p'});
+  await f.service.callTool('browser_tabs',{action:'create'},{principal:'p'});
+  assert.equal(f.service.store.row('test-browser',1).origin,'https://example.com');
+  assert.equal(f.service.store.row('test-browser',7).origin,'https://created.test');
 });
 
 test('independent tabs execute concurrently and foreign leases are rejected', async t => {
@@ -173,7 +261,7 @@ test('lost response is durable unknown and never automatically replayed', async 
   const receipt=await f.service.callTool('browser_command_status',{commandId:captured.details.commandId},{principal:'a'});
   assert.equal(receipt.status,'unknown');assert.equal(actions,1);
   await f.connect();
-  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),{code:'LEASE_EXPIRED'});
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),{code:'OUTCOME_UNKNOWN'});
   assert.equal(actions,1);
 });
 

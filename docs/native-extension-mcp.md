@@ -80,7 +80,7 @@ Confirmation uses **the same native request ID** as file staging:
     "live": "verified",
     "extension": {"id": "gobhoocjlpfamhhjpnckaclmedbidoha"},
     "browserId": "exact-existing-browser-id",
-    "runtimeCodeVersion": "0.4.3",
+    "runtimeCodeVersion": "0.4.4",
     "previousBootId": "previous-worker-boot",
     "bootId": "verified-new-worker-boot",
     "epoch": "verified-current-epoch",

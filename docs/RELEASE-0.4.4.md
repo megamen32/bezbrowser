@@ -1,8 +1,37 @@
-# Bezbrowser 0.4.3
+# Bezbrowser 0.4.4
 
-This release adds public release downloads, scheduled updates, and verification
-that the new extension code is actually running. Existing saved page scripts
-and their event delivery remain part of the release.
+This release combines durable tab ownership with public release downloads,
+scheduled updates, and verification that the new extension code is actually
+running. Existing saved page scripts and their event delivery remain part of
+the release.
+
+## Durable tab ownership
+
+Tab leases default to six hours. The server config's `leaseTtlMs` takes
+precedence over `BEZBROWSER_LEASE_TTL_MS`; an explicit per-claim `ttlMs` takes
+precedence over both. The minimum accepted value is one second.
+
+Disconnecting the extension or restarting the server preserves unexpired
+leases. On reconnect, the server reads the live tab list and revokes leases
+for missing tabs or changed known origins. Legacy leases without an origin
+remain valid. A failed or invalid reconciliation revokes only that browser's
+leases. The SQLite origin migration preserves existing lease rows and command
+receipts; an already dispatched command still becomes unknown after a server
+restart and is never automatically replayed.
+
+The same authenticated principal can renew an unexpired lease with its exact
+lease ID. It can also reclaim an unexpired lease by its same non-empty owner
+label; reclamation issues a new token and fences older commands. Tab listings
+include `leased` and `owner` for each tab.
+
+Scheduled updates still wait while affected tab leases or profile gates are
+active. A durable lease can therefore defer an update while its owner is idle;
+owners should release leases they no longer need.
+
+The extension does not expose a Chrome-lifetime identity. A restarted Chrome
+that reuses a tab ID at the same origin can therefore still match a previous
+lease. Reconciliation does not prove that the physical tab survived a Chrome
+restart.
 
 ## Automatic updates
 
@@ -72,7 +101,8 @@ schedule, verify its central connection, its actual executing extension
 version, and retirement of any old local daemon. Native ownership, unmanaged
 installation, and operating-system Automation checks remain enforced.
 
-The source includes regression tests for stale executing code, reload and
-confirmation recovery, overlapping updater runs, shared extension directories,
-public download validation, and exact managed-service retirement. Real profile
-acceptance is recorded in the deployment report for each host.
+The source includes regression tests for lease persistence and reconciliation,
+owner fencing, stale executing code, reload and confirmation recovery,
+overlapping updater runs, shared extension directories, public download
+validation, and exact managed-service retirement. Real profile acceptance is
+recorded in the deployment report for each host.

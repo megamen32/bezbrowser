@@ -96,10 +96,10 @@ Authorization header or GitHub token. The channel manifest is:
 ```json
 {
   "schemaVersion": 1,
-  "version": "0.4.3",
+  "version": "0.4.4",
   "sourceDigest": "64-lowercase-hex-characters",
   "artifact": {
-    "url": "https://github.com/megamen32/bezbrowser/releases/download/v0.4.3/bezbrowser-0.4.3-source12.zip",
+    "url": "https://github.com/megamen32/bezbrowser/releases/download/v0.4.4/bezbrowser-0.4.4-source12.zip",
     "sha256": "64-lowercase-hex-characters",
     "bytes": 123456
   }
