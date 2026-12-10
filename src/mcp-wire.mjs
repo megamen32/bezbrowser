@@ -3,10 +3,11 @@ import {
 } from '@modelcontextprotocol/server';
 import { GetTaskResultV2Schema, CreateTaskResultV2Schema } from '@modelcontextprotocol/ext-tasks/core/v2';
 import { TaskV1Schema, CreateTaskResultV1Schema } from '@modelcontextprotocol/ext-tasks/core/v1';
+import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 
 export const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
 export const PROTOCOL_VERSION = '2026-07-28';
-export const SERVER_INFO = { name: 'bezbrowser-server-mcp', version: '0.4.2' };
+export const SERVER_INFO = { name: 'bezbrowser-server-mcp', version: RUNTIME_CODE_VERSION };
 
 export function taskCapability(context) {
   const entry = context?.mcpReq?.envelope?.[CLIENT_CAPABILITIES_META_KEY]?.extensions?.[TASKS_EXTENSION];
