@@ -53,8 +53,10 @@ export async function domFixture() {
       '--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--no-default-browser-check',
       '--no-proxy-server','--site-per-process','--remote-debugging-port=0',`--user-data-dir=${directory}`,'about:blank'],{ stdio:['ignore','ignore','pipe'] });
     let log='',endpoint;
+    // Allow a cold CI browser to launch; CDP and DOM deadlines remain separate.
+    const startupTimeoutMs=30000,startupStartedAt=Date.now();
     await new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(new Error(`Chrome did not start: ${log}`)),15000);
+      const timer=setTimeout(()=>reject(new Error(`Chrome did not start after ${Date.now()-startupStartedAt}ms (${chromeExecutable}; limit ${startupTimeoutMs}ms): ${log}`)),startupTimeoutMs);
       process.once('error',error=>{ clearTimeout(timer);reject(error); });
       process.stderr.on('data',data=>{ log=(log+data).slice(-20000);const match=/DevTools listening on (ws:\/\/[^\s]+)/.exec(log);if (match && !endpoint) { endpoint=match[1];clearTimeout(timer);resolve(); } });
       process.once('exit',code=>{ if (!endpoint) { clearTimeout(timer);reject(new Error(`Chrome exited ${code}: ${log}`)); } });

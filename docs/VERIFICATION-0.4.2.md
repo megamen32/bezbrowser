@@ -21,6 +21,8 @@
 
 Полный набор запущен на Node 24.22.3 с headless Chromium 158. Семь пропусков соответствуют сценариям с внешней/платформенной инфраструктурой, перечисленным в [VERIFICATION-0.4.1](VERIFICATION-0.4.1.md). Один из них — реальный native template — дополнительно проверен отдельным запуском на установленном Chrome 148; это не меняет счётчики локального test runner.
 
+В двух промежуточных CI-прогонах Chrome не успел объявить DevTools endpoint за 15 секунд; DOM assertions ещё не выполнялись. Ожидание первоначального запуска увеличено до ограниченных 30 секунд, а ошибка теперь включает выбранный executable и фактическое время. CDP/DOM deadlines, все assertions и cleanup сохранены; тест не пропускается и не повторяет запуск автоматически. Сообщения D-Bus в stderr не считаются установленной причиной задержки.
+
 ## Реальный Chrome 148
 
 Точная изменённая factory запущена из отдельной staging-копии, со своей временной user-data directory и private output. `Extensions.loadUnpacked` и последующий native reload успешно завершились. Получены stable extension ID `gobhoocjlpfamhhjpnckaclmedbidoha`, `location=4` и `creation_flags=38`: временный CDP installation flag снят.
