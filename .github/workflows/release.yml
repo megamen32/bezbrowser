@@ -1,0 +1,100 @@
+name: Public release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable version tag on main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-stable
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Require an exact stable tag on main
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const version = JSON.parse(readFileSync('package.json', 'utf8')).version;
+          assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+          assert.equal(process.env.RELEASE_TAG, `v${version}`);
+          const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+          assert.equal(git('rev-parse', 'HEAD'), git('rev-parse', `refs/tags/${process.env.RELEASE_TAG}^{commit}`));
+          execFileSync('git', ['merge-base', '--is-ancestor', 'HEAD', 'origin/main']);
+          NODE
+
+      - name: Install locked dependencies and test tagged source
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
+      - name: Build public archive and update manifest
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { mkdir, readFile, writeFile } from 'node:fs/promises';
+          import path from 'node:path';
+          import { publicFiles, sourceDigest } from './scripts/lib/install-utils.mjs';
+          const version = JSON.parse(await readFile('package.json', 'utf8')).version;
+          const digest = await sourceDigest(process.cwd(), await publicFiles(process.cwd()));
+          const output = path.resolve('dist', `bezbrowser-${version}-${digest.slice(0, 12)}.zip`);
+          await mkdir('dist', { recursive: true });
+          const receipt = JSON.parse(execFileSync(process.execPath, ['scripts/package-zip.mjs', '--output', output], { encoding: 'utf8' }));
+          await writeFile('dist/package-receipt.json', `${JSON.stringify(receipt, null, 2)}\n`, { flag: 'wx' });
+          const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          execFileSync(process.execPath, ['scripts/release-manifest.mjs', '--receipt', 'dist/package-receipt.json', '--repository', process.env.GH_REPO,
+            '--tag', process.env.RELEASE_TAG, '--commit', commit, '--output', 'dist/stable.json'], { stdio: 'inherit' });
+          await writeFile('dist/SHA256SUMS', `${receipt.sha256}  ${path.basename(output)}\n`, { flag: 'wx' });
+          await writeFile('dist/release-notes.md', `Bezbrowser ${version}\n\nSource: ${commit}\n\nPublic source SHA256: ${digest}\n\nThe archive includes source, documentation and the ready-to-load extension. Update clients download the public stable.json and archive without credentials. Runtime and MCP access still require authentication.\n`, { flag: 'wx' });
+          NODE
+
+      - name: Publish complete release without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp > "$RUNNER_TEMP/bezbrowser-releases.json"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import path from 'node:path';
+          import { assertStableAdvance } from './scripts/release-manifest.mjs';
+          const pages = JSON.parse(readFileSync(path.join(process.env.RUNNER_TEMP, 'bezbrowser-releases.json'), 'utf8'));
+          assert(Array.isArray(pages) && pages.every(Array.isArray), 'successful paginated release list required');
+          assertStableAdvance(JSON.parse(readFileSync('package.json', 'utf8')).version, pages.flat());
+          NODE
+          gh release create "$RELEASE_TAG" dist/bezbrowser-*.zip dist/stable.json dist/SHA256SUMS \
+            --verify-tag --draft --title "Bezbrowser $RELEASE_TAG" --notes-file dist/release-notes.md
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+          gh release view "$RELEASE_TAG" --json url,isDraft,tagName,assets

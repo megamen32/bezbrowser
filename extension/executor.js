@@ -9,6 +9,9 @@ import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
+// This literal belongs to the executing worker, never the mutable manifest on disk.
+export const RUNTIME_CODE_VERSION = '0.4.4';
+
 const TAB_OPERATIONS = new Set([
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
   'navigate', 'click', 'type', 'key', 'script.run',
@@ -602,7 +605,7 @@ export function createExecutor({ chrome, now = Date.now,
     let result;
     switch (command.operation) {
       case 'status':
-        result = { extensionVersion: chrome.runtime.getManifest().version,
+        result = { extensionId: chrome.runtime.id, runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version,
           protocol: 1, epoch: connection.epoch, attachedTabs: [...attached],
           activeLeases: [...connection.leases.values()].filter(lease => lease.expiresAt > now()).length };
         break;

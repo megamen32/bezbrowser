@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ import { startServer } from '../src/server.mjs';
 
 const deviceKey = 'a'.repeat(64);
 const bearerToken = 'b'.repeat(64);
+const releaseVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const modernMeta = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
   'io.modelcontextprotocol/clientCapabilities': { extensions: { 'io.modelcontextprotocol/tasks': {} } },
@@ -83,15 +84,19 @@ async function fixture(t) {
 test('real HTTP listener enforces bearer/Host/Origin and supports both SDK client eras', async t => {
   const f = await fixture(t);
   const health = await fetch(new URL('/health', f.url));
-  assert.equal((await health.json()).ok, true);
+  const healthBody = await health.json();
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.version, releaseVersion);
   const unauthorized = await fetch(f.url);
   assert.equal(unauthorized.status, 401);
   const badOrigin = await fetch(f.url, { headers: { authorization: `Bearer ${bearerToken}`, origin: 'https://attacker.example' } });
   assert.equal(badOrigin.status, 403);
   const legacy = await f.client('legacy');
+  assert.equal(legacy.getServerVersion().version, releaseVersion);
   assert.ok((await legacy.listTools()).tools.some(tool => tool.name === 'browser_tab_claim'));
   const status = await legacy.callTool({ name: 'browser_status', arguments: {} });
   assert.equal(status.isError, undefined);
+  assert.equal(status.structuredContent.runtimeCodeVersion, releaseVersion);
   const modern = await f.client('modern', { modern: true });
   assert.equal(modern.getNegotiatedProtocolVersion(), '2026-07-28');
   assert.equal((await modern.callTool({ name: 'browser_status', arguments: {} })).isError, undefined);

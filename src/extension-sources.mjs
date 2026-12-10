@@ -308,7 +308,7 @@ function zipName(bytes, flags) {
   if (!name || name.split('/').slice(0, -1).some(x => !x)) fail('INVALID_ZIP_PATH', 'Malformed archive entry path.');
   return name;
 }
-export function unpackZip(bytes, { limits: customLimits } = {}) {
+export function unpackZip(bytes, { limits: customLimits, includeMode = false } = {}) {
   const limits = limitsFor(customLimits);
   if (!Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes);
   if (bytes.length > limits.archiveBytes) fail('SOURCE_TOO_LARGE', 'ZIP exceeds the configured byte limit.');
@@ -352,7 +352,8 @@ export function unpackZip(bytes, { limits: customLimits } = {}) {
     catch { fail('INVALID_ZIP', 'ZIP entry could not be decompressed within its declared length.'); }
     if (data.length !== size || crc32(data) !== crc) fail('INVALID_ZIP_CHECKSUM', 'ZIP entry checksum or length is invalid.');
     if (name.endsWith('/') && size) fail('INVALID_ZIP', 'ZIP directory entries must be empty.');
-    entries.push({ name, directory: name.endsWith('/'), data });
+    entries.push({ name, directory: name.endsWith('/'), data,
+      ...(includeMode ? { executable: Boolean((attributes >>> 16) & 0o111) } : {}) });
   }
   if (offset !== end) fail('INVALID_ZIP', 'ZIP central directory size is inconsistent.');
   return entries;

@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { absolutePath, atomicWrite, digest, exists, isInside, MANAGED_MARKER, parseArgs, requireSupportedNode, run } from './lib/install-utils.mjs';
 import { stopLaunchdService } from './lib/launchd.mjs';
+import { retireOwnedService } from './lib/service-retirement.mjs';
 
 const xml = (text) => String(text).replace(/[<>&"']/gu, (character) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' })[character]);
 const systemd = (text) => `"${String(text).replace(/%/gu, '%%').replace(/\\/gu, '\\\\').replace(/"/gu, '\\"')}"`;
@@ -28,25 +29,27 @@ async function switchCurrent(prefix, release) {
   try { await fs.rename(temporary, current); } finally { await fs.rm(temporary, { force: true }); }
 }
 
-export function serviceDefinition(receipt, requested) {
-  const type = requested === 'auto' ? (process.platform === 'darwin' ? 'launchd' : process.platform === 'linux' ? 'systemd' : 'none') : requested;
+export function serviceDefinition(receipt, requested, {
+  platform = process.platform, uid = process.getuid?.(), home = os.homedir(), configHome = process.env.XDG_CONFIG_HOME,
+} = {}) {
+  const type = requested === 'auto' ? (platform === 'darwin' ? 'launchd' : platform === 'linux' ? 'systemd' : 'none') : requested;
   const label = `com.bezrabotnyi.bezbrowser.${digest(receipt.prefix).slice(0, 12)}`;
   const argv = [receipt.nodePath, path.join(receipt.prefix, 'current/src/cli.mjs'), 'serve', '--config', receipt.configPath];
   if (type === 'none') return { type, label, argv };
   if (type === 'launchd') {
-    if (process.platform !== 'darwin') throw new Error('launchd services require macOS.');
-    if (process.getuid() === 0) throw new Error('Run the LaunchAgent installer as the signed-in Chrome user.');
+    if (platform !== 'darwin') throw new Error('launchd services require macOS.');
+    if (uid === 0) throw new Error('Run the LaunchAgent installer as the signed-in Chrome user.');
     return {
-      type, label, argv, target: `gui/${process.getuid()}/${label}`,
-      file: path.join(os.homedir(), 'Library/LaunchAgents', `${label}.plist`),
+      type, label, argv, target: `gui/${uid}/${label}`,
+      file: path.join(home, 'Library/LaunchAgents', `${label}.plist`),
       text: `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${MANAGED_MARKER} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${label}</string>\n<key>ProgramArguments</key><array>${argv.map((argument) => `<string>${xml(argument)}</string>`).join('')}</array>\n<key>WorkingDirectory</key><string>${xml(path.join(receipt.prefix, 'current'))}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>Umask</key><integer>63</integer>\n<key>StandardOutPath</key><string>${xml(path.join(receipt.prefix, 'logs/server.out.log'))}</string>\n<key>StandardErrorPath</key><string>${xml(path.join(receipt.prefix, 'logs/server.err.log'))}</string>\n</dict></plist>\n`,
     };
   }
   if (type === 'systemd') {
-    if (process.platform !== 'linux') throw new Error('systemd user services require Linux.');
+    if (platform !== 'linux') throw new Error('systemd user services require Linux.');
     return {
       type, label: `${label}.service`, argv,
-      file: path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd/user', `${label}.service`),
+      file: path.join(configHome || path.join(home, '.config'), 'systemd/user', `${label}.service`),
       text: `# ${MANAGED_MARKER}\n[Unit]\nDescription=bezbrowser standalone MCP and extension bridge\nAfter=network.target\n\n[Service]\nType=simple\nExecStart=${argv.map(systemd).join(' ')}\nWorkingDirectory=${path.join(receipt.prefix, 'current').replace(/%/gu, '%%')}\nRestart=on-failure\nRestartSec=2\nTimeoutStopSec=10\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`,
     };
   }
@@ -157,14 +160,31 @@ export async function activateRelease({ prefix: inputPrefix, release: inputRelea
   } finally { await fs.rm(lock, { recursive: true, force: true }); }
 }
 
+export async function retireService(options, runtime = {}) {
+  requireSupportedNode();
+  return retireOwnedService(options, { ...runtime, serviceDefinition, currentRelease });
+}
+
 if (process.argv[1] && (await fs.realpath(process.argv[1]).catch(() => null)) === fileURLToPath(import.meta.url)) {
   try {
     const [action, ...argv] = process.argv.slice(2);
-    const args = parseArgs(argv, ['--prefix', '--release', '--expected-current', '--service'], ['--help']);
-    if (args.help || !action || action === '--help') console.log('Usage: node scripts/service.mjs activate --prefix PATH --release PATH --expected-current PATH|none [--service auto|launchd|systemd|none]');
+    const args = parseArgs(argv, ['--prefix', '--release', '--expected-current', '--service', '--request-id'], ['--help']);
+    if (args.help || !action || action === '--help') console.log('Usage: node scripts/service.mjs activate --prefix PATH --release PATH --expected-current PATH|none [--service auto|launchd|systemd|none]\n'
+      + '       node scripts/service.mjs retire --prefix PATH --expected-current OLD_RELEASE --request-id STABLE_ID [--service auto|launchd|systemd]');
     else {
-      if (action !== 'activate' || !args.prefix || !args.release) throw new Error('Use activate with --prefix and --release.');
-      console.log(JSON.stringify(await activateRelease({ prefix: args.prefix, release: args.release, expectedCurrent: args['expected-current'], service: args.service }), null, 2));
+      if (action === 'retire') {
+        if (!args.prefix || args.release) throw new Error('Use retire with --prefix, --expected-current and --request-id; do not pass --release.');
+        console.log(JSON.stringify(await retireService({ prefix: args.prefix, expectedCurrent: args['expected-current'], requestId: args['request-id'], service: args.service }), null, 2));
+      } else {
+        if (action !== 'activate' || !args.prefix || !args.release || args['request-id']) throw new Error('Use activate with --prefix and --release.');
+        console.log(JSON.stringify(await activateRelease({ prefix: args.prefix, release: args.release, expectedCurrent: args['expected-current'], service: args.service }), null, 2));
+      }
     }
-  } catch (error) { console.error(`bezbrowser service: ${error.message}`); process.exitCode = 1; }
+  } catch (error) {
+    if (error.receiptPath) console.error(JSON.stringify({ ok: false, error: { code: error.code || 'RETIREMENT_FAILED',
+      message: error.message, receiptPath: error.receiptPath, outcomeUnknown: error.outcomeUnknown === true,
+      ...(error.receiptWriteErrorCode ? { receiptWriteErrorCode: error.receiptWriteErrorCode } : {}) } }));
+    else console.error(`bezbrowser service: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

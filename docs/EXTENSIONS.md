@@ -44,6 +44,72 @@ With the macOS session unlocked and ordinary Google Chrome running, pass the bro
 
 For a shared physical directory, include all profiles using it in `fleet_update`. The manager copies changed files once and reloads the selected extension in each profile. Each profile gets its own receipt. With `autoConnect:false`, profiles without a live bridge are reported as pending and their windows stay closed. A locked Mac returns `MACOS_SESSION_LOCKED`. Remaining profiles in the same group are skipped for that call. Unlock the Mac and use a fresh request ID to retry.
 
+### Initial adoption of an existing Bezbrowser directory
+
+An existing manual unpacked installation of Bezbrowser can be admitted for future
+file updates through the one-shot native worker. This is an explicit initial
+operation, available only for Bezbrowser's stable extension ID. The normal MCP
+file update never adopts an unmanaged directory automatically.
+
+Run the worker on the physical browser host as its configured OS user. Copy the
+exact configured native `profile` and its existing `stateDir`; preserve the
+configured browser ID. First send a read-only `adoption_probe` on stdin:
+
+~~~sh
+node /absolute/release/scripts/extension-worker.mjs < adoption-probe.json
+~~~
+
+~~~json
+{
+  "version": 1,
+  "action": "adoption_probe",
+  "extensionId": "gobhoocjlpfamhhjpnckaclmedbidoha",
+  "stateDir": "/Users/me/.local/share/bezbrowser/state/extension-management",
+  "expectedPath": "/Users/me/Downloads/bezbrowser-0.4.0/extension",
+  "profile": {
+    "id": "mac-profile-4",
+    "browserId": "existing-browser-id-from-config",
+    "expectedHost": "Mac.local",
+    "expectedUid": 501,
+    "browser": "chrome",
+    "executable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "userDataDir": "/Users/me/Library/Application Support/Google/Chrome",
+    "directory": "Profile 4"
+  }
+}
+~~~
+
+Use the returned canonical `path`, installed `version`, and `fingerprint` as the
+caller pins. Submit the same JSON with `action:"adopt_existing"`, a new stable
+`requestId`, `expectedVersion`, and `expectedFingerprint` added. The fingerprint
+is SHA-256 over sorted public package file digests, using the same rules as bridge
+file updates; it excludes `bootstrap.json` and generated metadata. It pins the
+observed bytes and does not attest their publisher. Bootstrap contents are not
+read or hashed by adoption.
+
+The worker requires the exact host, UID and physical profile, an enabled,
+persistent native unpacked registration at the pinned canonical path, a manifest
+with the stable Bezbrowser ID, and files controlled by that OS user without
+symlinks, hard links, or group/other write permission. It refuses Git checkouts
+and any existing provenance entry, including an entry for another path. Native
+registration and public bytes are checked again immediately before the registry
+write under the ordinary native operation lock.
+
+The result and durable journal say `adopted-existing`; they do not claim a new
+installation or a browser reload. Adoption writes only the native manager's own
+registry and journal. It does not execute Chrome, use the macOS GUI trampoline,
+or change extension files, Preferences, tabs, storage, bootstrap or credentials.
+Only a completed matching adoption receipt admits subsequent ordinary file
+updates; the existing identity, Git, ownership and shared-profile scope checks
+still apply. File updates preserve the original adoption evidence separately
+from the new package provenance.
+
+Reusing the same request ID reads the original result without another registry
+write. Changed pins cannot reuse that ID. An interrupted metadata write remains
+unknown and holds the native gate; inspect its original journal rather than
+deleting the gate or issuing a replacement request. Adoption does not reconnect
+an offline bridge or replace the separate live runtime verification.
+
 Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. With `"lifecycle":"ui"`, local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Opted-in Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,

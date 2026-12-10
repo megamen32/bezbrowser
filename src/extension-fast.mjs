@@ -29,6 +29,13 @@ export function profileReceipt(profile, result, startedAt) {
     version: extension?.version ?? native?.version ?? null,
     enabled: native?.uninstalled === true ? false : typeof extension?.enabled === 'boolean' ? extension.enabled :
       typeof native?.enabled === 'boolean' ? native.enabled : null,
+    ...(result?.verification ? { verification: {
+      live: result.verification.live, nativeReceipt: result.verification.nativeReceipt,
+      ...(result.verification.reason ? { reason: result.verification.reason } : {}),
+      ...(result.verification.runtimeCodeVersion ? { runtimeCodeVersion: result.verification.runtimeCodeVersion } : {}),
+      ...(result.verification.bootId ? { bootId: result.verification.bootId } : {}),
+      ...(result.verification.epoch ? { epoch: result.verification.epoch } : {}),
+    } } : {}),
     ms: Math.max(0, Date.now() - startedAt),
   };
 }

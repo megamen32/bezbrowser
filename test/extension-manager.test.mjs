@@ -25,6 +25,9 @@ class Bridge extends EventEmitter {
     if (operation === 'extensions.get') return { extension: { id: args.extensionId, version: '1.0', enabled: true } };
     if (operation === 'extensions.list') return { extensions: [{ id: extensionId }] };
     if (operation === 'tabs.list') return [{ tabId: 1 }];
+    if (operation === 'status') return { extensionId: 'gobhoocjlpfamhhjpnckaclmedbidoha',
+      runtimeCodeVersion: '1.0', protocol: 1, epoch: this.connections.get('b1')?.epoch };
+    if (operation === 'chat.inbox') return { schemaVersion: 1, queueId: 'fixture', revision: 0, pending: 0 };
     return { ok: true };
   }
   async close() {}
@@ -120,14 +123,14 @@ test('fleet_update automatically connects a profile whose native update has no l
   assert.deepEqual(calls.map(item => item.profileId), ['fixture', 'offline', 'offline', 'offline']);
 });
 
-test('fleet_update can collect native receipts without opening offline profiles', async t => {
+test('fleet_update retains offline native receipts without claiming fleet completion', async t => {
   const calls = [];
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'offline', browserId: 'b2', directory: 'Profile 1' })];
   const { manager } = managerFixture(t, async (_profile, request) => {
     calls.push(request.action); return { ...nativeResult, action: request.action };
   }, profiles, new Bridge(['b1']));
-  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', autoConnect: false, requestId: 'fleet-no-connect' }, { principal: 'alice' });
-  assert.equal(result.complete, true);
+  const result = await manager.call('fleet_update', { extensionId, updateMode: 'restart', source: '/package', autoConnect: false, requestId: 'fleet-no-connect', verificationTimeoutMs: 1 }, { principal: 'alice' });
+  assert.equal(result.complete, false);
   assert.deepEqual(result.connected, ['fixture']);
   assert.equal(result.pending.length, 1);
   assert.deepEqual(calls, ['update', 'update']);
@@ -581,7 +584,7 @@ test('a matching manifest alone cannot verify a live bezbrowser file update', as
     if (reboot) bridge.connections.set('b1', { browserId: 'b1', bootId: 'fresh' });
     return fileReceipt(id);
   }, [profile({ browserId: 'b1' })], bridge);
-  const args = { extensionId: id, source: '/dir', verificationTimeoutMs: 1, requestId: 'stale' };
+  const args = { extensionId: id, source: '/dir', verificationTimeoutMs: 1, requestId: 'stale', autoReload: false };
   const stale = await manager.call('fleet_update', args);
   assert.equal(stale.complete, false);
   assert.deepEqual(stale.pending, ['fixture']);
@@ -628,4 +631,203 @@ test('a locked macOS session stops native file dispatch for its remaining profil
   assert.equal(calls, 1);
   assert.deepEqual(result.failed, ['fixture', 'other']);
   assert.equal(result.profiles[1].attempts, 0);
+});
+
+const selfId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const selfVersion = '0.4.3';
+const selfNative = (action = 'update_files') => ({ ...fileReceipt(selfId), action, version: selfVersion });
+const inboxProof = { schemaVersion: 1, queueId: 'queue-fixture', revision: 3, pending: 0, total: 0, requests: [] };
+function runtimeBridge({ version = selfVersion, inbox = inboxProof, switchEpoch = false } = {}) {
+  const bridge = new Bridge(['b1']);
+  bridge.connections.set('b1', { browserId: 'b1', bootId: 'old', epoch: 'old-epoch' });
+  bridge.calls = [];
+  bridge.command = async request => {
+    bridge.calls.push(request);
+    if (request.operation === 'extensions.get') return { id: selfId, version: selfVersion, enabled: true };
+    if (request.operation === 'status') return { extensionId: selfId, runtimeCodeVersion: version,
+      extensionVersion: selfVersion, epoch: bridge.resolve('b1').epoch, protocol: 1 };
+    if (request.operation === 'chat.inbox') {
+      if (inbox instanceof Error) throw inbox;
+      if (switchEpoch) bridge.connections.set('b1', { browserId: 'b1', bootId: 'another', epoch: 'another-epoch' });
+      return inbox;
+    }
+    return { ok: true };
+  };
+  return bridge;
+}
+function selfManager(t, bridge, action = 'update_files') {
+  return managerFixture(t, async (_, request) => {
+    if (request.action === 'status') return { status: 'completed', result: selfNative(action) };
+    bridge.connections.set('b1', { browserId: 'b1', bootId: 'new', epoch: 'new-epoch' });
+    return selfNative(action);
+  }, [profile({ browserId: 'b1' })], bridge);
+}
+
+test('self update rejects a new manifest and boot with stale executed code', async t => {
+  const bridge = runtimeBridge({ version: '0.2.0' });
+  const { manager } = selfManager(t, bridge);
+  const result = await manager.call('fleet_update', { extensionId: selfId, source: '/package',
+    requestId: 'stale-runtime', verificationTimeoutMs: 1, autoReload: false });
+  assert.equal(result.complete, false);
+  assert.equal(result.profiles[0].result.verification.live, 'pending');
+  assert.equal(result.profiles[0].result.verification.reason, 'EXTENSION_RUNTIME_MISMATCH');
+});
+
+test('self update requires semantic inbox proof on the same connection', async t => {
+  for (const options of [{ inbox: new BrowserError('UNKNOWN_OPERATION', 'old executor') },
+    { inbox: { schemaVersion: 1, queueId: '', revision: -1, pending: 0 } },
+    { switchEpoch: true }]) {
+    const bridge = runtimeBridge(options), { manager } = selfManager(t, bridge);
+    const result = await manager.call('update', { extensionId: selfId, source: '/package',
+      requestId: 'semantic-proof', verificationTimeoutMs: 1, autoReload: false });
+    assert.equal(result.verification.live, 'pending');
+  }
+});
+
+test('self update records only bounded runtime and semantic proof after one connection agrees', async t => {
+  const bridge = runtimeBridge();
+  const { manager } = selfManager(t, bridge);
+  const result = await manager.call('update', { extensionId: selfId, source: '/package',
+    requestId: 'runtime-proved', verificationTimeoutMs: 1 });
+  assert.equal(result.verification.live, 'verified');
+  assert.equal(result.verification.runtimeCodeVersion, selfVersion);
+  assert.deepEqual(result.verification.chatInbox, { schemaVersion: 1, queueId: 'queue-fixture', revision: 3, pending: 0 });
+  assert.equal(result.verification.epoch, 'new-epoch');
+  assert.equal(bridge.calls.filter(call => call.operation === 'status').length, 1);
+  assert.equal(bridge.calls.filter(call => call.operation === 'chat.inbox').length, 1);
+  assert.ok(bridge.calls.every(call => call.recordReceipt === false), 'read-only verification stores no inbox request metadata');
+});
+
+test('compact update receipts retain pending live verification', async t => {
+  const bridge = runtimeBridge({ version: '0.2.0' }), { manager } = selfManager(t, bridge);
+  const result = await manager.call('update', { profile: 'fixture', extensionId: selfId, source: '/package',
+    requestId: 'compact-runtime', verificationTimeoutMs: 1, autoReload: false });
+  assert.equal(result.verification.live, 'pending');
+  assert.equal(result.verification.reason, 'EXTENSION_RUNTIME_MISMATCH');
+  const again = await manager.call('update', { profile: 'fixture', extensionId: selfId, source: '/package',
+    requestId: 'compact-runtime', verificationTimeoutMs: 1, autoReload: false });
+  assert.equal(again.verification.live, 'pending');
+});
+
+test('restart fleets cannot claim completion without a bound live runtime proof', async t => {
+  const bridge = runtimeBridge({ version: '0.2.0' }), { manager } = selfManager(t, bridge, 'update');
+  const result = await manager.call('fleet_update', { extensionId: selfId, source: '/package', updateMode: 'restart',
+    requestId: 'restart-runtime', verificationTimeoutMs: 1, autoReload: false });
+  assert.equal(result.complete, false);
+  const unbound = managerFixture(t, async () => selfNative('update'));
+  const other = await unbound.manager.call('fleet_update', { extensionId: selfId, source: '/package',
+    updateMode: 'restart', requestId: 'unbound-runtime', verificationTimeoutMs: 1 });
+  assert.equal(other.complete, false);
+});
+
+function reloadBridge({ lost = false } = {}) {
+  const bridge = runtimeBridge({ version: '0.2.0' });
+  const base = bridge.command;
+  bridge.reloads = bridge.creates = bridge.closes = 0;
+  bridge.runtimeVersion = '0.2.0';
+  bridge.command = async request => {
+    if (request.operation === 'status') return { extensionId: selfId, runtimeCodeVersion: bridge.runtimeVersion,
+      extensionVersion: selfVersion, epoch: bridge.resolve('b1').epoch, protocol: 1 };
+    if (request.operation === 'tabs.create') {
+      bridge.creates++; bridge.ownTab = { tabId: 42, url: request.args.url };
+      return bridge.ownTab;
+    }
+    if (request.operation === 'evaluate') {
+      if (request.args.expression.includes('chrome.runtime.reload()')) {
+        bridge.reloads++;
+        assert.equal(bridge.checkpoint().runtimeReload.phase, 'dispatching');
+        if (lost) throw new BrowserError('OUTCOME_UNKNOWN', 'response lost', { outcomeUnknown: true });
+        bridge.connections.set('b1', { browserId: 'b1', bootId: 'reloaded', epoch: 'reloaded-epoch' });
+        bridge.runtimeVersion = selfVersion;
+        bridge.store.revokeBrowser('b1');
+      }
+      return { result: { value: true } };
+    }
+    if (request.operation === 'tabs.list') return [{ tabId: 7, url: 'https://user.example/' }, ...(bridge.ownTab ? [bridge.ownTab] : [])];
+    if (request.operation === 'tabs.close') {
+      assert.equal(request.args.tabId, 42);
+      assert.ok(request.lease.leaseId);
+      bridge.closes++; bridge.ownTab = undefined;
+      return { tabId: 42, closed: true };
+    }
+    return base(request);
+  };
+  return bridge;
+}
+test('own stale code self reloads once after durable checkpoint and closes only its leased options tab', async t => {
+  const bridge = reloadBridge(), { manager, store } = selfManager(t, bridge);
+  bridge.store = store; bridge.checkpoint = () => store.commandFind('one-reload', 'owner').result;
+  const args = { extensionId: selfId, source: '/package', requestId: 'one-reload', verificationTimeoutMs: 1 };
+  const result = await manager.call('update', args);
+  assert.equal(result.verification.live, 'verified');
+  assert.equal(result.runtimeReload.cleanup, 'closed');
+  assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1]);
+  await manager.call('update', args);
+  assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1]);
+});
+test('unknown self reload retains its gate and status recovers by proof without another reload', async t => {
+  const bridge = reloadBridge({ lost: true }), { manager, store } = selfManager(t, bridge);
+  bridge.store = store; bridge.checkpoint = () => store.commandFind('lost-reload', 'owner').result;
+  const args = { extensionId: selfId, source: '/package', requestId: 'lost-reload', verificationTimeoutMs: 1 };
+  await assert.rejects(manager.call('update', args), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(store.commandFind(args.requestId, 'owner').status, 'unknown');
+  assert.equal((await manager.call('status', { requestId: args.requestId, verificationTimeoutMs: 1 })).status, 'unknown');
+  assert.equal(bridge.reloads, 1);
+  bridge.connections.set('b1', { browserId: 'b1', bootId: 'later-reloaded', epoch: 'later-epoch' });
+  bridge.runtimeVersion = selfVersion; store.revokeBrowser('b1');
+  const recovered = await manager.call('status', { requestId: args.requestId, verificationTimeoutMs: 1 });
+  assert.equal(recovered.status, 'completed');
+  assert.equal(recovered.result.verification.runtimeCodeVersion, selfVersion);
+  assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1]);
+});
+
+test('portable self update preserves native identity and confirms the stage only after runtime proof', async t => {
+  const bridge = reloadBridge(), calls = [];
+  const staged = { ...selfNative(), requiresBridgeReload: true, reloadEvidence: undefined };
+  const configured = profile({ id: 'm1-chrome-default', nativeId: 'chrome-default', browserId: 'b1' });
+  const { manager, store } = managerFixture(t, async (_, request) => {
+    calls.push(request);
+    assert.equal(request.profile.id, 'chrome-default');
+    assert.equal(request.profile.nativeId, undefined);
+    if (request.action === 'confirm_update_files') {
+      assert.equal(request.runtimeProof.runtimeCodeVersion, selfVersion);
+      assert.equal(request.runtimeProof.bootId, 'reloaded');
+      assert.equal(store.commandFind('portable-runtime', 'owner').result.runtimeReload.phase, 'dispatched');
+      return { ...selfNative(), requiresBridgeReload: false };
+    }
+    assert.equal(request.bridgeReload, true);
+    return staged;
+  }, [configured], bridge);
+  bridge.store = store; bridge.checkpoint = () => store.commandFind('portable-runtime', 'owner').result;
+  const result = await manager.call('update', { profileId: configured.id, extensionId: selfId,
+    source: '/local-host/release/extension', requestId: 'portable-runtime', verificationTimeoutMs: 1 });
+  assert.equal(result.profileId, 'm1-chrome-default');
+  assert.equal(result.verification.live, 'verified');
+  assert.equal(result.native.requiresBridgeReload, false);
+  assert.deepEqual(calls.map(value => value.action), ['update_files', 'confirm_update_files']);
+  assert.equal(calls[0].source, '/local-host/release/extension');
+  assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1]);
+  assert.throws(() => normalizeExtensionProfiles([profile({ nativeId: '../native' })]), /nativeId/);
+});
+
+test('a rejected native confirmation preserves the accepted update checkpoint and unknown gate', async t => {
+  const bridge = reloadBridge();
+  const staged = { ...selfNative(), requiresBridgeReload: true, reloadEvidence: undefined };
+  let confirmations = 0;
+  const { manager, store } = managerFixture(t, async (_, request, options) => {
+    if (request.action === 'confirm_update_files') { confirmations++; throw new BrowserError('PACKAGE_CHANGED', 'The staged files changed.'); }
+    if (request.action === 'status') return { status: 'awaiting_reload', result: staged };
+    options.onTerminal?.({ result: staged });
+    return staged;
+  }, [profile({ browserId: 'b1' })], bridge);
+  bridge.store = store; bridge.checkpoint = () => store.commandFind('changed-stage', 'owner').result;
+  const args = { extensionId: selfId, source: '/local-host/release/extension', requestId: 'changed-stage', verificationTimeoutMs: 1 };
+  await assert.rejects(manager.call('update', args), { code: 'OUTCOME_UNKNOWN' });
+  const saved = store.commandFind(args.requestId, 'owner');
+  assert.equal(saved.status, 'unknown');
+  assert.equal(saved.result.native.requiresBridgeReload, true);
+  assert.equal(saved.result.runtimeReload.phase, 'dispatched');
+  assert.equal(saved.error.details.cause, 'PACKAGE_CHANGED');
+  assert.equal(bridge.reloads, 1);
+  assert.equal(confirmations, 1);
 });
