@@ -640,9 +640,9 @@ export function createExecutor({ chrome, now = Date.now,
           registrations.set(identity, script); runRegistrations.set(args.tabId, registrations);
           const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
           try {
-            await cdp(command, connection, 'Runtime.addBinding', { name: binding });
             runners.get(command).recoveryCleanup = () => chrome.debugger.sendCommand(
               { tabId: args.tabId }, 'Runtime.removeBinding', { name: binding });
+            await cdp(command, connection, 'Runtime.addBinding', { name: binding });
             result = await evaluate(command, connection, `(()=>{${prelude}${text(args.code, 'code')}\n})()`, true);
           } finally {
             registrations.delete(identity); if (!registrations.size) runRegistrations.delete(args.tabId);

@@ -119,6 +119,20 @@ test('timed-out run-once removes its binding before debugger recovery', async t 
   assert.ok(remove >= 0 && detach > remove);
 });
 
+test('timed-out run-once removes its binding while addBinding is pending', async t => {
+  const never = deferred();
+  const started = Date.now();
+  const s = setup({ now: () => 1000 + Date.now() - started, sendCommand: async (_target, method) =>
+    method === 'Runtime.addBinding' ? never.promise : {} });
+  t.after(() => s.executor.dispose());
+  const run = s.executor.execute(s.command('script.run', { code: '1', script: 'stuck' },
+    { deadline: 1030 }), s.connection);
+  await assert.rejects(run, { code: 'OUTCOME_UNKNOWN' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.removeBinding'));
+  assert.ok(s.calls.findIndex(call => call.args[1] === 'Runtime.removeBinding') >
+    s.calls.findIndex(call => call.args[1] === 'Runtime.addBinding'));
+});
+
 test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {
   let identifier = 0;
   const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'
