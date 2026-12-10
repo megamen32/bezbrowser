@@ -18,6 +18,8 @@ export function validMatchPattern(pattern) {
   const [, scheme, host] = match;
   if (scheme === 'file') return host === '';
   if (!host || host.includes('..') || host.startsWith('*.') && host.length === 2) return false;
+  const port = host.match(/:([^:]*)$/)?.[1];
+  if (port !== undefined && port !== '*' && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535)) return false;
   return true;
 }
 
@@ -98,17 +100,21 @@ export class PageScriptStore {
       .filter(script => script.profiles.some(profile => profile === '*' || profile === browserId || profile === browserLabel));
   }
   appendEvent(event) {
-    const item = { seq: ++this.nextSeq, browserId: event.browserId, ...event.data };
+    const { script, name, data, url, ts, tabId, frameId } = event.data ?? {};
+    const item = { script, name, data, url, ...(Number.isSafeInteger(tabId) ? { tabId } : {}),
+      ...(typeof frameId === 'string' || Number.isSafeInteger(frameId) ? { frameId } : {}), ts,
+      seq: ++this.nextSeq, browserId: event.browserId };
     this.eventsLog.push(item); if (this.eventsLog.length > MAX_EVENTS) this.eventsLog.shift();
     for (const wake of this.waiters) wake(); this.waiters.clear();
-    let script; try { script = this.get(item.script); } catch (error) { if (!(error instanceof BrowserError)) throw error; }
-    if (script?.webhook) void this.post(script.webhook, item);
+    let savedScript; try { savedScript = this.get(item.script); } catch (error) { if (!(error instanceof BrowserError)) throw error; }
+    if (savedScript?.webhook) void this.post(savedScript.webhook, item);
     return item;
   }
   async post(url, item) {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const response = await this.fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(item), signal: AbortSignal.timeout(5000) });
+        const response = await this.fetch(url, { method: 'POST', headers: { 'content-type': 'application/json',
+          'Idempotency-Key': `${item.browserId}:${item.seq}` }, body: JSON.stringify(item), redirect: 'error', signal: AbortSignal.timeout(5000) });
         if (response.ok) return;
       } catch {}
       await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));

@@ -194,7 +194,7 @@ export function createTransport({
       if (message.epoch !== context.epoch || !Number.isSafeInteger(message.revision) || !Array.isArray(message.scripts)) return protocolError(context);
       await pageScripts.sync({ revision: message.revision, scripts: message.scripts });
       send(context, { type: 'event', epoch: context.epoch, event: 'scripts.synced',
-        data: { revision: message.revision, userScripts: pageScripts.status() } });
+        data: { revision: message.revision, scripts: message.scripts.map(script => script.name), userScripts: pageScripts.status() } });
       return;
     }
     if (message.type === 'lease') {

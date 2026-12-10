@@ -71,10 +71,28 @@ test('CDP fallback installs only after a leased tab is already attached and forw
   assert.equal(s.calls.filter(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument').length, 1);
   s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.executionContextCreated',
     { context: { id: 3, auxData: { frameId: 'frame-1' } } });
-  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit',
-    payload: JSON.stringify({ script: 'watch', name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }), executionContextId: 3 });
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit:watch',
+    payload: JSON.stringify({ script: 'forged', name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }), executionContextId: 3 });
   assert.deepEqual(events.find(item => item.name === 'script').data, {
     script: 'watch', name: 'ready', data: 1, url: 'https://example.test/', ts: 2, tabId: 1, frameId: 'frame-1' });
+});
+
+test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {
+  let identifier = 0;
+  const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'
+    ? { identifier: `script-${++identifier}` } : {} });
+  t.after(() => s.executor.dispose());
+  await s.executor.syncScripts([{ name: 'watch', code: 'setTimeout(()=>bezbrowser.emit("ready",1))',
+    matches: ['http://localhost:*/*'], excludeMatches: [], allFrames: false }]);
+  await s.executor.execute(s.command('evaluate', { expression: '1' }), s.connection);
+  const source = s.calls.find(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument').args[2].source;
+  assert.match(source, /window===window\.top/);
+  assert.match(source, /const bezbrowser=/);
+  assert.doesNotMatch(source, /globalThis\.bezbrowser=/);
+  assert.match(source, /localhost/);
+  assert.match(source, /\\d\+/);
+  s.executor.updateLease(s.connection, { ...s.lease, fence: 2, expiresAt: 0 });
+  await until(() => s.calls.some(call => call.args[1] === 'Page.removeScriptToEvaluateOnNewDocument'));
 });
 
 test('handoff interrupts remaining click steps and waits for the old accepted CDP call', async t => {

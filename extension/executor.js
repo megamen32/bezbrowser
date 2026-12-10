@@ -138,10 +138,12 @@ export function createExecutor({ chrome, now = Date.now,
     if (method === 'Runtime.executionContextDestroyed') executionFrames.delete(contextKey(params.executionContextId));
     if (method === 'Runtime.executionContextsCleared')
       for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:${source.sessionId ?? ''}:`)) executionFrames.delete(key);
-    if (method === 'Runtime.bindingCalled' && params?.name === '__bezbrowserEmit' && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
+    if (method === 'Runtime.bindingCalled' && (params?.name === '__bezbrowserEmit' || params?.name?.startsWith('__bezbrowserEmit:')) && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
-        if (typeof data.script === 'string' && typeof data.name === 'string') emit('script', { ...data,
+        const script = params.name.startsWith('__bezbrowserEmit:') ? params.name.slice('__bezbrowserEmit:'.length) : data.script;
+        if (typeof script === 'string' && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
+          url: data.url, ts: data.ts,
           ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
           ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
       } catch {}
@@ -271,7 +273,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (!connection || connection.disconnected) return;
     connection.disconnected = true;
     for(const timer of leaseTimers.values())clearTimeout(timer);leaseTimers.clear();
-    for(const id of connection.leases.keys()){dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);}
+    for(const id of connection.leases.keys()){dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);groupUpdate(clearFallback(id));}
     void policy.clear().catch(()=>{});
     groupUpdate(cleanupClosedEpoch(chrome, connection.epoch));
     for (const runner of connection.runners.values()) {
@@ -298,6 +300,7 @@ export function createExecutor({ chrome, now = Date.now,
         (previous.expiresAt === 0 && lease.expiresAt !== 0))))) return false;
     if(previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now())){
       dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
+      void clearFallback(id);
     }
     clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
     connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt,
@@ -309,7 +312,7 @@ export function createExecutor({ chrome, now = Date.now,
         if(current?.fence!==lease.fence||current.leaseId!==lease.leaseId)return;
         const remaining=current.expiresAt-now();
         if(remaining>0){const timer=setTimeout(expire,Math.min(remaining,2147483647));timer?.unref?.();leaseTimers.set(id,timer);return;}
-        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
+        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);void clearFallback(id);
         void policy.lease({...current,expiresAt:0}).catch(()=>{});
       };
       const timer=setTimeout(expire,Math.min(lease.expiresAt-now(),2147483647));timer?.unref?.();leaseTimers.set(id,timer);
@@ -437,28 +440,38 @@ export function createExecutor({ chrome, now = Date.now,
   }
 
   const escapeRegex = value => value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
+  const splitPort = host => { const match = /^(.*?)(?::(\*|\d+))?$/.exec(host); return [match[1], match[2]]; };
   function matchRegex(pattern) {
     if (pattern === '<all_urls>') return '^(?:https?|file|ftp|urn):';
     const [, scheme, host, path] = /^(\*|http|https|file|ftp|urn):\/\/([^/]*)(\/.*)$/.exec(pattern);
     const schemePart = scheme === '*' ? 'https?' : escapeRegex(scheme);
-    const hostPart = host === '*' ? '[^/]+' : host.startsWith('*.')
-      ? `(?:[^/]+\\.)?${escapeRegex(host.slice(2))}` : escapeRegex(host);
+    const [hostname, port] = splitPort(host);
+    const hostPart = hostname === '*' ? '[^/:]+' : hostname.startsWith('*.')
+      ? `(?:[^/:]+\\.)?${escapeRegex(hostname.slice(2))}` : escapeRegex(hostname);
+    const portPart = port && port !== '*' ? `:${port}` : '(?::\\d+)?';
     const pathPart = escapeRegex(path).replaceAll('*', '.*');
-    return `^${schemePart}:\\/\\/${hostPart}${pathPart}$`;
+    return `^${schemePart}:\\/\\/${hostPart}${portPart}${pathPart}$`;
   }
   function fallbackExpression(script) {
     const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
-    const prelude = `globalThis.bezbrowser=Object.freeze({script:${JSON.stringify(script.name)},url:location.href,emit(name,data){globalThis.__bezbrowserEmit(JSON.stringify({script:${JSON.stringify(script.name)},name,data,url:location.href,ts:Date.now()}))}});\n`;
-    return `(()=>{const u=location.href;if(${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
+    const binding = `__bezbrowserEmit:${script.name}`;
+    const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script.name)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
+    return `(()=>{const u=location.href;if(${script.allFrames ? 'true' : 'window===window.top'}&&${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
+  }
+  async function clearFallback(id) {
+    const previous = fallbackRegistrations.get(id) ?? [];
+    fallbackRegistrations.delete(id);
+    await Promise.all(previous.map(identifier => chrome.debugger.sendCommand({ tabId: id },
+      'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
   }
   async function applyFallback(id, call) {
     const previous = fallbackRegistrations.get(id) ?? [];
     for (const identifier of previous) {
       try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
     }
-    try { await call('Runtime.addBinding', { name: '__bezbrowserEmit' }); } catch {}
     const identifiers = [];
     for (const script of fallbackScripts) {
+      try { await call('Runtime.addBinding', { name: `__bezbrowserEmit:${script.name}` }); } catch {}
       const expression = fallbackExpression(script);
       const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
       if (added?.identifier) identifiers.push(added.identifier);
@@ -468,8 +481,8 @@ export function createExecutor({ chrome, now = Date.now,
   }
   async function syncScripts(scripts) {
     fallbackScripts = scripts;
-    await Promise.all([...attached].map(id => applyFallback(id,
-      (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)).catch(() => {})));
+    await Promise.all([...attached].map(id => (latestConnection?.leases.get(id)?.expiresAt > now() ? applyFallback(id,
+      (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)) : clearFallback(id)).catch(() => {})));
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {

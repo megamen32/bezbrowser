@@ -152,7 +152,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     const revision = scripts.revision();
     bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
       scripts: scripts.forBrowser(connection) });
-    delivered.set(connection.browserId, { browserId: connection.browserId, revision, userScripts: connection.userScripts });
   }
   bridge.on('connected', connection => syncScripts(connection));
   function publishLease(connection, lease, session) {
@@ -192,7 +191,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     if (event.event === 'script') scripts.appendEvent(event);
     if (event.event === 'scripts.synced') delivered.set(event.browserId, { browserId: event.browserId,
-      revision: event.data?.revision, userScripts: event.data?.userScripts });
+      revision: event.data?.revision, scripts: event.data?.scripts ?? [], userScripts: event.data?.userScripts });
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -364,7 +363,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
-      deliveredTo: [...delivered.values()].filter(item => item.revision >= script.revision) }));
+      deliveredTo: [...delivered.values()].filter(item => item.scripts.includes(script.name)) }));
     if (name === 'browser_script_get') return scripts.get(args.name);
     if (name === 'browser_script_delete') {
       const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;
@@ -399,8 +398,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       if (typeof code !== 'string') fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
       if ((args.name !== undefined) === (args.code !== undefined)) fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
       const scriptName = args.name ?? 'run-once';
-      const prelude = `globalThis.bezbrowser=Object.freeze({script:${JSON.stringify(scriptName)},url:location.href,emit(name,data){globalThis.__bezbrowserEmit(JSON.stringify({script:${JSON.stringify(scriptName)},name,data,url:location.href,ts:Date.now()}))}});\n`;
-      return withLease(connection, args, context, 'script.run', { expression: prelude + code });
+      const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(scriptName)},url:location.href,emit(name,data){globalThis.__bezbrowserEmit(JSON.stringify({script:${JSON.stringify(scriptName)},name,data,url:location.href,ts:Date.now()}))}});\n`;
+      return withLease(connection, args, context, 'script.run', { expression: `(()=>{${prelude}${code}\n})()` });
     }
     const extendedOperation=DOM_TOOL_OPERATIONS[name]??FEATURE_TOOL_OPERATIONS[name]??contentOperation(name,args)??CONTROL_TOOL_OPERATIONS[name];
     if(extendedOperation){

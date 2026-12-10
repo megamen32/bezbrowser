@@ -1,7 +1,7 @@
-export const scriptPrelude = name => `globalThis.bezbrowser=Object.freeze({script:${JSON.stringify(name)},url:location.href,emit(name,data){chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name,data,url:location.href,ts:Date.now()})}});\n`;
+export const scriptPrelude = name => `const bezbrowser=Object.freeze({script:${JSON.stringify(name)},url:location.href,emit(name,data){chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name,data,url:location.href,ts:Date.now()})}});\n`;
 
 const registration = script => ({ id: `bz-${script.name}`, world: 'USER_SCRIPT',
-  js: [{ code: scriptPrelude(script.name) + script.code }], matches: script.matches,
+  js: [{ code: `(()=>{${scriptPrelude(script.name)}${script.code}\n})();` }], matches: script.matches,
   ...(script.excludeMatches?.length ? { excludeMatches: script.excludeMatches } : {}),
   runAt: script.runAt, allFrames: script.allFrames });
 
@@ -24,6 +24,7 @@ export function createPageScripts({ chrome = globalThis.chrome, send = () => fal
     if (cache) await chrome.storage.local.set({ pageScripts: document });
     availability = await available() ? 'available' : 'disabled';
     if (availability === 'available') {
+      await fallback([]);
       await chrome.userScripts.configureWorld({ messaging: true });
       const owned = (await chrome.userScripts.getScripts()).filter(item => item.id.startsWith('bz-')).map(item => item.id);
       if (owned.length) await chrome.userScripts.unregister({ ids: owned });
