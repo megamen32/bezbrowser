@@ -100,8 +100,8 @@ async function navigate(tab, url) {
 async function openOwnedTab(binding, check) {
   const { profileProcessState } = await import('./install-native-profile-template.mjs');
   const state = await profileProcessState(binding.profilePath, binding.browser);
-  if (state.processes.length !== 1) throw failure('The bound Chrome data directory must have one running browser process.');
-  const capture = await jxa('capture', [String(state.processes[0].pid)]);
+  if (!state.processes.length) throw failure('The bound Chrome data directory has no running browser process.');
+  const capture = await jxa('capture', [JSON.stringify({ candidatePids: state.processes.map(process => process.pid) })]);
   const folder = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bezbrowser-tab-'));
   const markerFile = path.join(folder, 'probe.html');
   const marker = pathToFileURL(markerFile).href;
@@ -215,8 +215,8 @@ export async function confirmMacExtensionUninstall(binding, extensionId, api = n
   eligible(binding, extensionId, binding.profilePath);
   const { profileProcessState } = await import('./install-native-profile-template.mjs');
   const state = await profileProcessState(binding.profilePath, binding.browser);
-  if (state.processes.length !== 1) throw failure('The bound Chrome data directory must have one running browser process.');
-  const capture = await api.jxa('capture', [String(state.processes[0].pid)]);
+  if (!state.processes.length) throw failure('The bound Chrome data directory has no running browser process.');
+  const capture = await api.jxa('capture', [JSON.stringify({ candidatePids: state.processes.map(process => process.pid) })]);
   const result = await api.nativeStep('uninstall-confirm', capture, binding, extensionId, binding.profilePath,
     undefined, extensionName);
   return { method: 'macOS-Chrome-native-confirmation', ...result };

@@ -3,9 +3,12 @@
 function run(argv) {
   const action = argv[0], chrome = Application('com.google.Chrome'), system = Application('System Events');
   if (!chrome.running()) throw Error('Google Chrome is not running.');
-  const process = system.applicationProcesses.byName('Google Chrome');
-  if (!process.exists()) throw Error('No Chrome GUI process is running.');
+  const guiProcesses = system.applicationProcesses.whose({bundleIdentifier:'com.google.Chrome'})();
+  if (guiProcesses.length !== 1 || String(guiProcesses[0].bundleIdentifier()) !== 'com.google.Chrome')
+    throw Error('Expected exactly one Google Chrome GUI process.');
+  const process = guiProcesses[0];
   const pid = Number(process.unixId());
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('Chrome did not identify its GUI process.');
 
   function ids(w) { return w.tabs.id().map(Number); }
   function owned(h) {
@@ -44,7 +47,11 @@ function run(argv) {
   }
 
   if (action === 'capture') {
-    if (pid !== Number(argv[1])) throw Error('The Chrome GUI process differs from the bound profile owner.');
+    const scope = JSON.parse(argv[1]);
+    if (!scope || !Array.isArray(scope.candidatePids) || !scope.candidatePids.length ||
+        !scope.candidatePids.every(value => Number.isSafeInteger(value) && value > 0))
+      throw Error('Capture requires the bound profile candidate process IDs.');
+    if (!scope.candidatePids.includes(pid)) throw Error('The Chrome GUI process differs from the bound profile owners.');
     const wins = chrome.windows(), prior = wins[0];
     const old = { windowId: prior ? Number(prior.id()) : null, tabId: prior ? Number(prior.activeTab().id()) : null,
       application: system.applicationProcesses.whose({frontmost:true})[0].bundleIdentifier() };

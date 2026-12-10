@@ -4,8 +4,9 @@
 
 | Проверка | Результат |
 | --- | --- |
-| Полный локальный `npm test` с headless Chromium | 399 tests, 392 passed, 0 failed, 7 skipped; 13.4 секунды |
+| Полный локальный `npm test` с headless Chromium | 403 tests, 396 passed, 0 failed, 7 skipped; 13.3 секунды |
 | Pipe transport и существующий native template contract | 12 passed; 1 real-browser test пропущен в локальном focused запуске по env |
+| macOS extension UI / GUI owner regression | 15 passed, 0 failed |
 | Отдельная реальная factory acceptance | Google Chrome 148.0.7778.215 на Linux: успешна |
 | Версии package / lockfile / manifest / MCP server info | 0.4.2 |
 | Extension public key и ID | Сохранены |
@@ -13,6 +14,10 @@
 ## Что проверяет новый набор
 
 Восемь behavioral tests охватывают корреляцию ответов в обратном порядке, фрагментацию UTF-8, объединённые кадры, события между ответами, ошибку отдельного CDP метода, тайм-аут и поздний ответ, EOF, некорректный JSON, превышение лимита кадра, ошибку записи и повторное закрытие. Лимит применяется к каждому кадру, а не к размеру одного чтения из pipe.
+
+Четыре новые регрессии macOS выполняют сам JXA script с контролируемой моделью приложений: один GUI-владелец среди двух OS-кандидатов разрешён; два GUI-процесса, чужой PID и неверный bundle отклоняются; смена или неоднозначность GUI после capture блокирует attach, navigate и cleanup. Существующие проверки не позволяют закрывать старые вкладки или вкладки, куда пользователь уже перешёл сам.
+
+На реальном Mac независимо прочитаны NSWorkspace и WindowServer: единственный Chrome GUI PID совпал с владельцем окон, дополнительный дочерний процесс GUI-приложением не зарегистрирован. Это диагностическое подтверждение выбора resolver; оно не означает, что весь native UI reload или разрешения Automation/Accessibility на машине уже прошли приёмку.
 
 Полный набор запущен на Node 24.22.3 с headless Chromium 158. Семь пропусков соответствуют сценариям с внешней/платформенной инфраструктурой, перечисленным в [VERIFICATION-0.4.1](VERIFICATION-0.4.1.md). Один из них — реальный native template — дополнительно проверен отдельным запуском на установленном Chrome 148; это не меняет счётчики локального test runner.
 
@@ -28,6 +33,7 @@
 
 ```bash
 node --test test/native-cdp-pipe.test.mjs test/native-profile-template.test.mjs
+node --test test/extension-macos-reload.test.mjs
 BEZBROWSER_PRODUCT_CHROME=/path/to/chromium BEZBROWSER_FEATURES_CDP_CHROME=/path/to/chromium npm test
 BEZBROWSER_TEMPLATE_BROWSER=/path/to/chrome node --test test/native-profile-template.test.mjs
 ```

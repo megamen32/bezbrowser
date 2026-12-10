@@ -132,14 +132,14 @@ test('Chrome marker capture, attach and cleanup ignore preexisting and user-navi
   }
   const existing = makeWindow(19, [[100, 'chrome://newtab/']]);
   const chrome = { running: () => true, windows: () => windows, activate() {} };
-  const gui = { exists: () => true, unixId: () => 77, frontmost: () => true };
-  const system = { applicationProcesses: { byName: () => gui,
-    whose: () => [{ bundleIdentifier: () => 'com.google.Chrome' }] } };
+  const gui = { unixId: () => 77, frontmost: () => true, bundleIdentifier: () => 'com.google.Chrome' };
+  const system = { applicationProcesses: {
+    whose: query => query.bundleIdentifier ? () => [gui] : [{ bundleIdentifier: () => 'com.google.Chrome' }] } };
   const invoke = runInNewContext(script + ';run', {
     Application: name => name === 'com.google.Chrome' ? chrome : system,
     Date: { now: () => clock }, delay() { clock += 2000; },
   });
-  const capture = JSON.parse(invoke(['capture', '77']));
+  const capture = JSON.parse(invoke(['capture', JSON.stringify({ candidatePids: [77, 78] })]));
   assert.deepEqual(capture.previousTabIds, [100]);
   const context = JSON.stringify({ ...capture, marker, check });
   existing.activeTab().url = marker;
@@ -157,6 +157,66 @@ test('Chrome marker capture, attach and cleanup ignore preexisting and user-navi
   invoke(['cancel', context]);
   assert.deepEqual(existing.tabs.id(), ['100']);
   assert.deepEqual(cold.tabs.id(), ['101', '102']);
+});
+
+async function chromeGuiFixture(initialProcesses) {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const script = await readFile(new URL('../scripts/macos-extension-tab.jxa', import.meta.url), 'utf8');
+  let processes = initialProcesses, windowReads = 0;
+  const chrome = { running: () => true, windows: () => { windowReads++; return []; } };
+  const system = { applicationProcesses: { whose(query) {
+    if (query.bundleIdentifier) return () => processes.filter(process => process.bundle === query.bundleIdentifier)
+      .map(process => ({ unixId: () => process.pid, bundleIdentifier: () => process.bundle }));
+    if (query.frontmost) return [{ bundleIdentifier: () => 'com.google.Chrome' }];
+    assert.fail('Unexpected process query');
+  } } };
+  const invoke = runInNewContext(script + ';run', {
+    Application: name => name === 'com.google.Chrome' ? chrome : system,
+  });
+  return {
+    invoke,
+    capture: candidatePids => JSON.parse(invoke(['capture', JSON.stringify({ candidatePids })])),
+    replaceProcesses(next) { processes = next; windowReads = 0; },
+    windowReads: () => windowReads,
+  };
+}
+
+test('capture accepts one exact Chrome GUI process among multiple bound OS process candidates', async () => {
+  const gui = await chromeGuiFixture([{ pid: 77, bundle: 'com.google.Chrome' }, { pid: 90, bundle: 'com.example.Other' }]);
+  const captured = gui.capture([78, 77]);
+  assert.equal(captured.pid, 77);
+  assert.deepEqual(captured.previousTabIds, []);
+});
+
+test('capture rejects two Chrome GUI processes even if only one belongs to the bound candidate set', async () => {
+  const gui = await chromeGuiFixture([{ pid: 77, bundle: 'com.google.Chrome' }, { pid: 88, bundle: 'com.google.Chrome' }]);
+  assert.throws(() => gui.capture([77, 78]), /exactly one Google Chrome GUI process/);
+  assert.equal(gui.windowReads(), 0);
+});
+
+test('capture rejects a foreign GUI PID or a different bundle with a bound PID', async () => {
+  const gui = await chromeGuiFixture([{ pid: 88, bundle: 'com.google.Chrome' }]);
+  assert.throws(() => gui.capture([77, 78]), /differs from the bound profile owners/);
+  assert.equal(gui.windowReads(), 0);
+  gui.replaceProcesses([{ pid: 77, bundle: 'com.google.Chrome.canary' }]);
+  assert.throws(() => gui.capture([77, 78]), /exactly one Google Chrome GUI process/);
+  assert.equal(gui.windowReads(), 0);
+});
+
+test('attach, navigate and cleanup reject a changed or ambiguous GUI process after capture', async () => {
+  const gui = await chromeGuiFixture([{ pid: 77, bundle: 'com.google.Chrome' }]);
+  const handle = JSON.stringify({ ...gui.capture([77, 78]), windowId: 19, tabId: 100,
+    marker: 'file:///private/tmp/owned-probe.html', check: 'chrome://version/#owned' });
+  for (const [processes, message] of [
+    [[{ pid: 78, bundle: 'com.google.Chrome' }], /Chrome process changed/],
+    [[{ pid: 77, bundle: 'com.google.Chrome' }, { pid: 88, bundle: 'com.google.Chrome' }], /exactly one Google Chrome GUI process/],
+  ]) {
+    gui.replaceProcesses(processes);
+    for (const action of ['attach', 'navigate', 'close', 'cancel'])
+      assert.throws(() => gui.invoke([action, handle, 'chrome://extensions/']), message);
+    assert.equal(gui.windowReads(), 0);
+  }
 });
 
 test('only the confirmed lock of the bound active macOS console user prevents preflight', async () => {
