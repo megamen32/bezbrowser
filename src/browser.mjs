@@ -3,6 +3,7 @@ import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
+import { PageScriptStore } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -145,6 +146,14 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // Session tab provenance is kept only for this observed browser connection.
   // It is never restored against potentially reused Chrome tab IDs after restart.
   const sessionTabs = new Map();
+  const scripts = new PageScriptStore(stateDir);
+  const delivered = new Map();
+  function syncScripts(connection) {
+    const revision = scripts.revision();
+    bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
+      scripts: scripts.forBrowser(connection) });
+  }
+  bridge.on('connected', connection => syncScripts(connection));
   function publishLease(connection, lease, session) {
     let tabs = tabSessions.get(connection.browserId);
     if (!tabs) {
@@ -180,6 +189,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if(previous)try{bridge.setLease(event.browserId,{tabId,leaseId:previous.lease_id,fence:previous.fence+1,expiresAt:0});}catch{}
       }
     }
+    if (event.event === 'script') scripts.appendEvent(event);
+    if (event.event === 'scripts.synced') delivered.set(event.browserId, { browserId: event.browserId,
+      revision: event.data?.revision, scripts: event.data?.scripts ?? [], userScripts: event.data?.userScripts });
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -347,6 +359,16 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (name === 'list_pages') args.action = 'list';
     name = aliases[name] || name;
     if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
+    if (name === 'browser_script_save') {
+      const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
+    }
+    if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
+      deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));
+    if (name === 'browser_script_get') return scripts.get(args.name);
+    if (name === 'browser_script_delete') {
+      const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;
+    }
+    if (name === 'browser_script_events') return scripts.events(args);
     if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1,
       browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
       profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
@@ -371,6 +393,12 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       }
     }
     const connection = bridge.resolve(args.browserId);
+    if (name === 'browser_script_run') {
+      const code = args.name !== undefined ? scripts.get(args.name).code : args.code;
+      if (typeof code !== 'string') fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
+      if ((args.name !== undefined) === (args.code !== undefined)) fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
+      return withLease(connection, args, context, 'script.run', { code, script: args.name ?? 'run-once' });
+    }
     const extendedOperation=DOM_TOOL_OPERATIONS[name]??FEATURE_TOOL_OPERATIONS[name]??contentOperation(name,args)??CONTROL_TOOL_OPERATIONS[name];
     if(extendedOperation){
       const operationArgs={...args};for(const key of ['browserId','leaseId','requestId'])delete operationArgs[key];
@@ -583,6 +611,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     return result;
   }
 
-  return { bridge, store, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
-    async close() { await extensions.close(); await bridge.close(); store.close(); } };
+  return { bridge, store, scripts, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
+    async close() { await extensions.close(); await bridge.close(); scripts.close(); store.close(); } };
 }

@@ -58,6 +58,99 @@ function setup(options = {}) {
   return { ...mock, executor, connection, lease, command };
 }
 
+test('CDP fallback installs only after a leased tab is already attached and forwards binding events', async t => {
+  let identifier = 0;
+  const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'
+    ? { identifier: `script-${++identifier}` } : method === 'Runtime.evaluate' ? { result: { value: 2 } } : {} });
+  t.after(() => s.executor.dispose());
+  const events = [];
+  s.connection.emit = (name, data) => events.push({ name, data });
+  await s.executor.syncScripts([{ name: 'watch', code: 'bezbrowser.emit("ready", 1)', matches: ['<all_urls>'], excludeMatches: [] }]);
+  assert.equal(s.calls.some(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument'), false);
+  await s.executor.execute(s.command('evaluate', { expression: '1+1' }), s.connection);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument').length, 1);
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.executionContextCreated',
+    { context: { id: 3, auxData: { frameId: 'frame-1' } } });
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit:watch',
+    payload: JSON.stringify({ script: 'forged', name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }), executionContextId: 3 });
+  assert.deepEqual(events.find(item => item.name === 'script').data, {
+    script: 'watch', name: 'ready', data: 1, url: 'https://example.test/', ts: 2, tabId: 1, frameId: 'frame-1' });
+  const count = events.filter(item => item.name === 'script').length;
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit:removed',
+    payload: JSON.stringify({ name: 'ready' }) });
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit',
+    payload: JSON.stringify({ script: 'watch', name: 'ready' }) });
+  assert.equal(events.filter(item => item.name === 'script').length, count);
+});
+
+test('run-once emit uses its temporary registered identity and rejects unregistered bindings', async t => {
+  const events = []; let s;
+  s = setup({ sendCommand: async (_target, method, params) => {
+    if (method === 'Runtime.evaluate') s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', {
+      name: '__bezbrowserEmit:run:c-1', payload: JSON.stringify({ name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }) });
+    return { result: { value: 1 } };
+  } });
+  t.after(() => s.executor.dispose());
+  s.connection.emit = (name, data) => events.push({ name, data });
+  await s.executor.execute(s.command('script.run', { code: 'bezbrowser.emit("ready", 1)', script: 'example' }), s.connection);
+  assert.deepEqual(events.find(item => item.name === 'script').data, {
+    script: 'example', name: 'ready', data: 1, url: 'https://example.test/', ts: 2, tabId: 1 });
+  const count = events.filter(item => item.name === 'script').length;
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', {
+    name: '__bezbrowserEmit:run:missing', payload: JSON.stringify({ name: 'forged' }) });
+  assert.equal(events.filter(item => item.name === 'script').length, count);
+  assert.deepEqual(s.calls.filter(call => ['Runtime.addBinding', 'Runtime.removeBinding'].includes(call.args[1]))
+    .map(call => [call.args[1], call.args[2].name]), [
+      ['Runtime.addBinding', '__bezbrowserEmit:run:c-1'], ['Runtime.removeBinding', '__bezbrowserEmit:run:c-1']]);
+});
+
+test('timed-out run-once removes its binding before debugger recovery', async t => {
+  const never = deferred();
+  const started = Date.now();
+  const s = setup({ now: () => 1000 + Date.now() - started, sendCommand: async (_target, method) =>
+    method === 'Runtime.evaluate' ? never.promise : {} });
+  t.after(() => s.executor.dispose());
+  const run = s.executor.execute(s.command('script.run', { code: 'await new Promise(()=>{})', script: 'stuck' },
+    { deadline: 1030 }), s.connection);
+  await assert.rejects(run, { code: 'OUTCOME_UNKNOWN' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.removeBinding'));
+  const remove = s.calls.findIndex(call => call.args[1] === 'Runtime.removeBinding');
+  const detach = s.calls.findIndex(call => call.api === 'debugger.detach');
+  assert.ok(remove >= 0 && detach > remove);
+});
+
+test('timed-out run-once removes its binding while addBinding is pending', async t => {
+  const never = deferred();
+  const started = Date.now();
+  const s = setup({ now: () => 1000 + Date.now() - started, sendCommand: async (_target, method) =>
+    method === 'Runtime.addBinding' ? never.promise : {} });
+  t.after(() => s.executor.dispose());
+  const run = s.executor.execute(s.command('script.run', { code: '1', script: 'stuck' },
+    { deadline: 1030 }), s.connection);
+  await assert.rejects(run, { code: 'OUTCOME_UNKNOWN' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.removeBinding'));
+  assert.ok(s.calls.findIndex(call => call.args[1] === 'Runtime.removeBinding') >
+    s.calls.findIndex(call => call.args[1] === 'Runtime.addBinding'));
+});
+
+test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {
+  let identifier = 0;
+  const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'
+    ? { identifier: `script-${++identifier}` } : {} });
+  t.after(() => s.executor.dispose());
+  await s.executor.syncScripts([{ name: 'watch', code: 'setTimeout(()=>bezbrowser.emit("ready",1))',
+    matches: ['http://localhost:*/*'], excludeMatches: [], allFrames: false }]);
+  await s.executor.execute(s.command('evaluate', { expression: '1' }), s.connection);
+  const source = s.calls.find(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument').args[2].source;
+  assert.match(source, /window===window\.top/);
+  assert.match(source, /const bezbrowser=/);
+  assert.doesNotMatch(source, /globalThis\.bezbrowser=/);
+  assert.match(source, /localhost/);
+  assert.match(source, /\\d\+/);
+  s.executor.updateLease(s.connection, { ...s.lease, fence: 2, expiresAt: 0 });
+  await until(() => s.calls.some(call => call.args[1] === 'Page.removeScriptToEvaluateOnNewDocument'));
+});
+
 test('handoff interrupts remaining click steps and waits for the old accepted CDP call', async t => {
   const evaluation = deferred();
   const s = setup({ sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? evaluation.promise : {} });

@@ -207,7 +207,7 @@ export function createSitePolicy({chrome,emit=()=>{},now=Date.now}) {
     const {operation,args={}}=command;
     checkPaused(command);
     if (operationDecision(policy,operation)==='deny') error('POLICY_DENIED','This operation is disabled in browser policy.');
-    if ((operation==='cdp'||operation==='evaluate')&&originRestricted())
+    if ((operation==='cdp'||operation==='evaluate'||operation==='script.run')&&originRestricted())
       error('POLICY_UNSCOPED_AUTOMATION','Arbitrary CDP and JavaScript are unavailable while origin restrictions are configured. Use frame-aware browser tools.');
     if(operation==='files.download'&&(args.action??'start')==='start'&&originRestricted())
       error('POLICY_UNSCOPED_DOWNLOAD','An extension-initiated download cannot enforce leased-tab origin rules on redirects. Use a page download under the configured policy.');
