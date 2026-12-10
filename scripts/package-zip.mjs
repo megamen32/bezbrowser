@@ -37,7 +37,7 @@ export function zipFiles(entries){
 
 async function main(){
   requireSupportedNode();const args=parseArgs(process.argv.slice(2),['--output'],['--help']);
-  if(args.help){console.log('Usage: node scripts/package-zip.mjs [--output /absolute/bezbrowser-0.4.1.zip]\nIncludes source, tests, documentation and ready-to-load extension. Excludes bootstrap credentials, node_modules and local state.');return;}
+  if(args.help){console.log('Usage: node scripts/package-zip.mjs [--output /absolute/bezbrowser-0.4.2.zip]\nIncludes source, tests, documentation and ready-to-load extension. Excludes bootstrap credentials, node_modules and local state.');return;}
   const source=path.dirname(path.dirname(fileURLToPath(import.meta.url))),files=await publicFiles(source);
   const hash=await sourceDigest(source,files),pkg=JSON.parse(await fs.readFile(path.join(source,'package.json'),'utf8'));
   const output=absolutePath(args.output??path.join(source,'dist',`bezbrowser-${pkg.version}.zip`));

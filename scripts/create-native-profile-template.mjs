@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { NativeCdpPipe } from './lib/native-cdp-pipe.mjs';
 
 export const NATIVE_TEMPLATE_FORMAT = 'bezbrowser.native-profile-template.v1';
 const STORES = ['Preferences', 'Secure Preferences'];
@@ -137,56 +138,6 @@ function keyedExtensionId(manifest) {
   return sha256(bytes).slice(0, 32).replace(/[0-9a-f]/g, c => String.fromCharCode(97 + parseInt(c, 16)));
 }
 
-class NativeCdp {
-  constructor(socket) {
-    this.socket = socket;
-    this.sequence = 0;
-    this.pending = new Map();
-    socket.addEventListener('message', event => {
-      let message;
-      try { message = JSON.parse(String(event.data)); } catch { return; }
-      const pending = this.pending.get(message.id);
-      if (!pending) return;
-      this.pending.delete(message.id);
-      clearTimeout(pending.timer);
-      if (message.error) pending.reject(new Error('Native CDP ' + pending.method + ': ' + message.error.message));
-      else pending.resolve(message.result);
-    });
-    socket.addEventListener('close', () => this.rejectPending(new Error('Owned browser CDP closed.')));
-    socket.addEventListener('error', () => this.rejectPending(new Error('Owned browser CDP connection failed.')));
-  }
-  rejectPending(error) {
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
-    this.pending.clear();
-  }
-  static async connect(url) {
-    const socket = new WebSocket(url);
-    const cdp = new NativeCdp(socket);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { socket.close(); reject(new Error('Owned browser CDP connection timed out.')); }, 10_000);
-      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Owned browser CDP connection failed.')); }, { once: true });
-    });
-    return cdp;
-  }
-  call(method, params = {}, sessionId) {
-    ensure(this.socket.readyState === WebSocket.OPEN, 'Owned browser CDP is not open.');
-    return new Promise((resolve, reject) => {
-      const id = ++this.sequence;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error('Native CDP timed out: ' + method));
-      }, 15_000);
-      this.pending.set(id, { resolve, reject, timer, method });
-      this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    });
-  }
-  close() {
-    this.rejectPending(new Error('Native factory finished.'));
-    if (this.socket.readyState < WebSocket.CLOSING) this.socket.close();
-  }
-}
-
 async function waitFor(check, timeout, message, signal) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -208,7 +159,7 @@ async function evaluated(cdp, sessionId, expression) {
 async function closeOwnedBrowser(owned, { cleanup = false } = {}) {
   if (!owned) return undefined;
   if (!owned.exited) {
-    try { await owned.cdp?.call('Browser.close'); } catch { /* Browser.close can close its own WebSocket first. */ }
+    try { await owned.cdp?.call('Browser.close'); } catch { /* Browser.close can close its own pipe first. */ }
     try {
       await waitFor(() => owned.exited, 15_000, 'Owned browser did not exit after Browser.close.');
     } catch (error) {
@@ -278,10 +229,12 @@ export async function createNativeProfileTemplate(options) {
   try {
     options.signal?.throwIfAborted();
     const log = await fs.open(path.join(temporary, 'browser.log'), 'wx', 0o600);
+    // Extension mutation commands are available only on an explicitly enabled
+    // pipe client. These flags apply solely to this owned temporary profile.
     const argv = ['--user-data-dir=' + userDataDir, '--headless=new', '--no-first-run',
-      '--no-default-browser-check', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+      '--no-default-browser-check', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
       'about:blank'];
-    const child = spawn(browser.executable, argv, { stdio: ['ignore', log.fd, log.fd] });
+    const child = spawn(browser.executable, argv, { stdio: ['ignore', log.fd, log.fd, 'pipe', 'pipe'] });
     owned = { child, exited: false };
     owned.closed = new Promise(resolve => {
       child.once('error', error => { owned.spawnError = error; owned.exited = true; });
@@ -292,17 +245,9 @@ export async function createNativeProfileTemplate(options) {
     const abort = () => { if (!owned.exited) child.kill('SIGTERM'); };
     options.signal?.addEventListener('abort', abort, { once: true });
     owned.removeAbortListener = () => options.signal?.removeEventListener('abort', abort);
-    const endpoint = await waitFor(async () => {
-      if (owned.exited) throw new Error('Owned browser exited before CDP became ready.');
-      let portFile;
-      try { portFile = await fs.readFile(path.join(userDataDir, 'DevToolsActivePort'), 'utf8'); }
-      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-      const [port, address] = portFile.trim().split(/\r?\n/);
-      if (!/^\d{1,5}$/.test(port) || !/^\/devtools\/browser\/[a-zA-Z0-9-]+$/.test(address || '')) return false;
-      ensure(Number(port) > 0 && Number(port) < 65536, 'Invalid owned browser CDP port.');
-      return 'ws://127.0.0.1:' + port + address;
-    }, 20_000, 'Owned browser CDP did not become ready.', options.signal);
-    const cdp = owned.cdp = await NativeCdp.connect(endpoint);
+    // Chrome reads requests on child fd 3 and writes responses on child fd 4.
+    // The first bounded request is also the startup/readiness handshake.
+    const cdp = owned.cdp = new NativeCdpPipe(child.stdio[4], child.stdio[3]);
     const version = await cdp.call('Browser.getVersion');
     browser.product = version.product;
     const { targetId } = await cdp.call('Target.createTarget', { url: 'chrome://extensions/' });
