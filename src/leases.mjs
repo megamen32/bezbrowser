@@ -12,17 +12,20 @@ export class BrowserError extends Error {
 export const fail = (code, message, details) => { throw new BrowserError(code, message, details); };
 const tokenEqual = (a, b) => typeof a === 'string' && typeof b === 'string' &&
   Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+export const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export class LeaseStore {
-  constructor(stateDir, { now = Date.now } = {}) {
+  constructor(stateDir, { now = Date.now, ttlMs = DEFAULT_LEASE_TTL_MS } = {}) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.now = now;
+    this.ttlMs = ttlMs;
     this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS leases (
         browser_id TEXT NOT NULL, tab_id INTEGER NOT NULL, lease_id TEXT NOT NULL,
         fence INTEGER NOT NULL, principal TEXT NOT NULL, owner_label TEXT NOT NULL,
-        expires_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, origin TEXT,
         PRIMARY KEY(browser_id,tab_id));
       CREATE TABLE IF NOT EXISTS commands (
         id TEXT PRIMARY KEY, request_id TEXT, request_hash TEXT, principal TEXT NOT NULL,
@@ -33,6 +36,8 @@ export class LeaseStore {
         WHERE request_id IS NOT NULL;`);
     if (!this.db.prepare('PRAGMA table_info(commands)').all().some(column => column.name === 'connection_epoch'))
       this.db.exec('ALTER TABLE commands ADD COLUMN connection_epoch TEXT');
+    if (!this.db.prepare('PRAGMA table_info(leases)').all().some(column => column.name === 'origin'))
+      this.db.exec('ALTER TABLE leases ADD COLUMN origin TEXT');
     const error = JSON.stringify({ code: 'OUTCOME_UNKNOWN', message: 'Server restarted after dispatch; inspect the browser before retrying.', details: { outcomeUnknown: true } });
     this.db.prepare("UPDATE commands SET status='unknown',updated_at=?,error_json=? WHERE status='sent'").run(now(), error);
   }
@@ -53,27 +58,28 @@ export class LeaseStore {
       fence: row.fence, owner: row.owner_label, expiresAt: row.expires_at, ttlMs: row.ttl_ms };
   }
 
-  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = 300000, leaseId, force = false }) {
+  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = this.ttlMs, leaseId, force = false, origin = null }) {
     if (!Number.isSafeInteger(tabId) || tabId < 0) fail('INVALID_TAB', 'tabId must be a nonnegative integer.');
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     return this.transaction(() => {
       const current = this.row(browserId, tabId);
       const same = current && tokenEqual(current.lease_id, leaseId) && current.principal === principal;
-      if (current?.expires_at > this.now() && !same && !force)
+      const reclaim = current && owner && current.owner_label === owner && current.principal === principal;
+      if (current?.expires_at > this.now() && !same && !reclaim && !force)
         fail('TAB_LEASED', 'This tab has an active lease. Use its leaseId, wait for expiry, or explicitly request force:true.', this.publicLease(current, false));
       const next = {
         browser_id: browserId, tab_id: tabId,
         lease_id: same && current.expires_at > this.now() ? current.lease_id : randomUUID(),
         fence: same && current.expires_at > this.now() ? current.fence : (current?.fence ?? 0) + 1,
         principal, owner_label: owner || (same ? current.owner_label : principal),
-        expires_at: this.now() + ttlMs, ttl_ms: ttlMs,
+        expires_at: this.now() + ttlMs, ttl_ms: ttlMs, origin,
       };
-      this.db.prepare(`INSERT INTO leases VALUES (?,?,?,?,?,?,?,?)
+      this.db.prepare(`INSERT INTO leases (browser_id,tab_id,lease_id,fence,principal,owner_label,expires_at,ttl_ms,origin) VALUES (?,?,?,?,?,?,?,?,?)
         ON CONFLICT(browser_id,tab_id) DO UPDATE SET lease_id=excluded.lease_id,
         fence=excluded.fence,principal=excluded.principal,owner_label=excluded.owner_label,
-        expires_at=excluded.expires_at,ttl_ms=excluded.ttl_ms`).run(
+        expires_at=excluded.expires_at,ttl_ms=excluded.ttl_ms,origin=excluded.origin`).run(
         next.browser_id, next.tab_id, next.lease_id, next.fence, next.principal,
-        next.owner_label, next.expires_at, next.ttl_ms);
+        next.owner_label, next.expires_at, next.ttl_ms, next.origin);
       return this.publicLease(next);
     });
   }
