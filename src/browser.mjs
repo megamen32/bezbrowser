@@ -363,7 +363,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
-      deliveredTo: [...delivered.values()].filter(item => item.scripts.includes(script.name)) }));
+      deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));
     if (name === 'browser_script_get') return scripts.get(args.name);
     if (name === 'browser_script_delete') {
       const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;

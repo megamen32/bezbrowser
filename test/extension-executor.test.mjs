@@ -75,6 +75,12 @@ test('CDP fallback installs only after a leased tab is already attached and forw
     payload: JSON.stringify({ script: 'forged', name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }), executionContextId: 3 });
   assert.deepEqual(events.find(item => item.name === 'script').data, {
     script: 'watch', name: 'ready', data: 1, url: 'https://example.test/', ts: 2, tabId: 1, frameId: 'frame-1' });
+  const count = events.filter(item => item.name === 'script').length;
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit:removed',
+    payload: JSON.stringify({ name: 'ready' }) });
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit',
+    payload: JSON.stringify({ script: 'watch', name: 'ready' }) });
+  assert.equal(events.filter(item => item.name === 'script').length, count);
 });
 
 test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {

@@ -134,13 +134,20 @@ test('service syncs profile-filtered scripts on connect and change, and exposes 
   await service.callTool('browser_script_save', { name: 'work-only', code: '1', matches: ['<all_urls>'], profiles: ['work'] });
   assert.equal(frames.at(-1).scripts[0].name, 'work-only');
   assert.deepEqual((await service.callTool('browser_script_list'))[0].deliveredTo, []);
-  bridge.emit('browserEvent', { browserId: 'browser-1', event: 'scripts.synced', data: { revision: 1, scripts: ['work-only'], userScripts: 'available' } });
+  bridge.emit('browserEvent', { browserId: 'browser-1', event: 'scripts.synced', data: {
+    revision: 1, scripts: [{ name: 'work-only', revision: 1 }], userScripts: 'available' } });
   assert.equal((await service.callTool('browser_script_list'))[0].deliveredTo[0].userScripts, 'available');
+  await service.callTool('browser_script_save', { name: 'work-only', code: 'changed', matches: ['<all_urls>'], profiles: ['work'] });
+  assert.deepEqual((await service.callTool('browser_script_list'))[0].deliveredTo, []);
+  bridge.emit('browserEvent', { browserId: 'browser-1', event: 'scripts.synced', data: {
+    revision: 2, scripts: [{ name: 'work-only', revision: 2 }], userScripts: 'available' } });
+  assert.equal((await service.callTool('browser_script_list'))[0].deliveredTo.length, 1);
   const waiting = service.callTool('browser_script_events', { since: 0, waitMs: 1000 });
   bridge.emit('browserEvent', { browserId: 'browser-1', event: 'script', data: { script: 'work-only', name: 'ready', ts: 1 } });
   assert.equal((await waiting).events[0].name, 'ready');
   await service.callTool('browser_script_save', { name: 'other', code: '2', matches: ['<all_urls>'], profiles: ['other-profile'] });
-  bridge.emit('browserEvent', { browserId: 'browser-1', event: 'scripts.synced', data: { revision: 2, scripts: ['work-only'], userScripts: 'available' } });
+  bridge.emit('browserEvent', { browserId: 'browser-1', event: 'scripts.synced', data: {
+    revision: 3, scripts: [{ name: 'work-only', revision: 2 }], userScripts: 'available' } });
   const listed = await service.callTool('browser_script_list');
   assert.equal(listed.find(script => script.name === 'work-only').deliveredTo.length, 1);
   assert.equal(listed.find(script => script.name === 'other').deliveredTo.length, 0);

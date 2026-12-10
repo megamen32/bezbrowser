@@ -138,11 +138,11 @@ export function createExecutor({ chrome, now = Date.now,
     if (method === 'Runtime.executionContextDestroyed') executionFrames.delete(contextKey(params.executionContextId));
     if (method === 'Runtime.executionContextsCleared')
       for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:${source.sessionId ?? ''}:`)) executionFrames.delete(key);
-    if (method === 'Runtime.bindingCalled' && (params?.name === '__bezbrowserEmit' || params?.name?.startsWith('__bezbrowserEmit:')) && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
+    if (method === 'Runtime.bindingCalled' && params?.name?.startsWith('__bezbrowserEmit:') && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
-        const script = params.name.startsWith('__bezbrowserEmit:') ? params.name.slice('__bezbrowserEmit:'.length) : data.script;
-        if (typeof script === 'string' && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
+        const script = params.name.slice('__bezbrowserEmit:'.length);
+        if (fallbackRegistrations.get(source.tabId)?.some(item => item.name === script) && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
           url: data.url, ts: data.ts,
           ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
           ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
@@ -461,20 +461,22 @@ export function createExecutor({ chrome, now = Date.now,
   async function clearFallback(id) {
     const previous = fallbackRegistrations.get(id) ?? [];
     fallbackRegistrations.delete(id);
-    await Promise.all(previous.map(identifier => chrome.debugger.sendCommand({ tabId: id },
+    await Promise.all(previous.map(({ identifier }) => chrome.debugger.sendCommand({ tabId: id },
       'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
   }
   async function applyFallback(id, call) {
     const previous = fallbackRegistrations.get(id) ?? [];
-    for (const identifier of previous) {
+    const identifiers = [];
+    fallbackRegistrations.set(id, identifiers);
+    for (const { identifier } of previous) {
       try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
     }
-    const identifiers = [];
     for (const script of fallbackScripts) {
       try { await call('Runtime.addBinding', { name: `__bezbrowserEmit:${script.name}` }); } catch {}
       const expression = fallbackExpression(script);
       const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
-      if (added?.identifier) identifiers.push(added.identifier);
+      if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
+      fallbackRegistrations.set(id, identifiers);
       await call('Runtime.evaluate', { expression, returnByValue: true });
     }
     fallbackRegistrations.set(id, identifiers);
