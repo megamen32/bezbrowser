@@ -68,7 +68,7 @@ export function createReleaseManifest(receipt, release, bytes) {
   };
 }
 
-async function main(argv) {
+export function parseReleaseManifestArguments(argv) {
   const args = {};
   const allowed = new Set(['--receipt', '--repository', '--tag', '--commit', '--output']);
   for (let i = 0; i < argv.length; i += 2) {
@@ -78,6 +78,11 @@ async function main(argv) {
     args[argv[i]] = argv[i + 1];
   }
   if (Object.keys(args).length !== allowed.size) throw new Error('All release arguments are required.');
+  return args;
+}
+
+async function main(argv) {
+  const args = parseReleaseManifestArguments(argv);
   const receipt = JSON.parse(await fs.readFile(args['--receipt'], 'utf8'));
   const bytes = await fs.readFile(receipt.artifact);
   const manifest = createReleaseManifest(receipt, {

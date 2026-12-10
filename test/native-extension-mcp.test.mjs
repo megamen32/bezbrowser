@@ -1,4 +1,4 @@
-import test, { after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -16,22 +16,18 @@ const workerPath = fileURLToPath(new URL('../scripts/extension-worker.mjs', impo
 const childPath = fileURLToPath(new URL('../scripts/native-extension-mcp.mjs', import.meta.url));
 const ownId = extensionIdFromKey(bridgeManifest.key);
 const sha = value => createHash('sha256').update(value).digest('hex');
-// Some hosted test runtimes mount Node under a build-system UID. Production
-// bindings require root/browser-user ownership; keep that check meaningful.
-let pinnedNode = process.execPath;
-if (![0, os.userInfo().uid].includes((await fs.stat(process.execPath)).uid)) {
-  const runtime = await fs.mkdtemp(path.join(os.tmpdir(), 'bezbrowser-native-mcp-node-'));
-  pinnedNode = path.join(runtime, 'node');
-  await fs.copyFile(process.execPath, pinnedNode, fs.constants.COPYFILE_FICLONE);
-  after(() => fs.rm(runtime, { recursive: true, force: true }));
-}
 
 async function fixture(t, { largeSource = false } = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'bezbrowser-native-mcp-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Keep runtime ownership and permissions inside this fixture, independent
+  // of the host Node and the test runner's umask.
+  const pinnedNode = path.join(root, 'node');
+  await fs.copyFile(process.execPath, pinnedNode, fs.constants.COPYFILE_FICLONE);
+  await fs.chmod(pinnedNode, 0o700);
   const userDataDir = path.join(root, 'browser'), stateDir = path.join(root, 'state');
   await fs.mkdir(stateDir, { mode: 0o700 });
-  for (const dir of ['Default', 'Profile 4']) await fs.mkdir(path.join(userDataDir, dir), { recursive: true });
+  for (const dir of ['Default', 'Profile 4']) await fs.mkdir(path.join(userDataDir, dir), { recursive: true, mode: 0o700 });
   const executable = path.join(root, 'version-browser');
   await fs.writeFile(executable, '#!/bin/sh\nprintf "Google Chrome 157.0.0.0\\n"\n', { mode: 0o700 });
   const profiles = ['Default', 'Profile 4'].map((directory, i) => ({ id: 'native-' + i, browserId: 'bound-browser-' + i,
@@ -39,16 +35,17 @@ async function fixture(t, { largeSource = false } = {}) {
   const binding = await verifyProfileBinding({ ...profiles[0], expectedHost: os.hostname(), expectedUid: os.userInfo().uid });
   const profileRoot = path.join(stateDir, 'profiles', binding.key), target = path.join(profileRoot, 'installed');
   const sourceRoot = path.join(root, 'releases'), source = path.join(sourceRoot, 'next', 'extension');
-  await fs.mkdir(target, { recursive: true }); await fs.mkdir(source, { recursive: true });
+  await fs.mkdir(target, { recursive: true, mode: 0o700 }); await fs.mkdir(source, { recursive: true, mode: 0o700 });
   const manifest = { name: 'Own bridge fixture', manifest_version: 3, version: '1.0', key: bridgeManifest.key,
     background: { service_worker: 'worker.js' } };
-  for (const dir of [target, source]) await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
-  await fs.writeFile(path.join(target, 'worker.js'), 'const generation = 1;');
-  await fs.writeFile(path.join(target, 'bootstrap.json'), '{"testBootstrap":"kept"}');
-  await fs.writeFile(path.join(source, 'worker.js'), 'const generation = 2;' + (largeSource ? '\n//' + 'x'.repeat(8 * 1024 * 1024) : ''));
-  await fs.writeFile(path.join(source, 'bootstrap.json'), '{"testBootstrap":"source-must-not-replace"}');
+  for (const dir of [target, source]) await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
+  await fs.writeFile(path.join(target, 'worker.js'), 'const generation = 1;', { mode: 0o600 });
+  await fs.writeFile(path.join(target, 'bootstrap.json'), '{"testBootstrap":"kept"}', { mode: 0o600 });
+  await fs.writeFile(path.join(source, 'worker.js'), 'const generation = 2;' + (largeSource ? '\n//' + 'x'.repeat(8 * 1024 * 1024) : ''),
+    { mode: 0o600 });
+  await fs.writeFile(path.join(source, 'bootstrap.json'), '{"testBootstrap":"source-must-not-replace"}', { mode: 0o600 });
   const preferences = JSON.stringify({ extensions: { settings: { [ownId]: { location: 4, creation_flags: 38, path: target } } } });
-  for (const profile of profiles) await fs.writeFile(path.join(userDataDir, profile.directory, 'Preferences'), preferences);
+  for (const profile of profiles) await fs.writeFile(path.join(userDataDir, profile.directory, 'Preferences'), preferences, { mode: 0o600 });
   await fs.writeFile(path.join(profileRoot, 'extensions.json'), JSON.stringify({ extensions: { [ownId]: { path: target, managed: true } } }), { mode: 0o600 });
   const configPath = path.join(root, 'native.json');
   const config = { version: 1, expectedHost: os.hostname(), expectedUid: os.userInfo().uid, extensionId: ownId,
@@ -82,14 +79,15 @@ test('native child refuses foreign profiles, argv, lifecycle and unexposed actio
 
 test('managed sources reject foreign paths, symlink escapes, URLs and non-own identities', async t => {
   const f = await fixture(t);
-  const outside = path.join(f.root, 'outside'); await fs.mkdir(outside);
-  await fs.writeFile(path.join(outside, 'manifest.json'), JSON.stringify(bridgeManifest));
+  const outside = path.join(f.root, 'outside'); await fs.mkdir(outside, { mode: 0o700 });
+  await fs.writeFile(path.join(outside, 'manifest.json'), JSON.stringify(bridgeManifest), { mode: 0o600 });
   const escape = path.join(f.sourceRoot, 'escape'); await fs.symlink(outside, escape);
   for (const source of [outside, escape, 'https://example.test/source.zip', '../relative']) {
     const result = await f.service.call({ ...f.args, source });
     assert.equal(result.error?.code, 'NATIVE_SOURCE_REFUSED', JSON.stringify(result));
   }
-  await fs.writeFile(path.join(f.source, 'manifest.json'), JSON.stringify({ ...bridgeManifest, key: Buffer.from('foreign-key').toString('base64') }));
+  await fs.writeFile(path.join(f.source, 'manifest.json'), JSON.stringify({ ...bridgeManifest, key: Buffer.from('foreign-key').toString('base64') }),
+    { mode: 0o600 });
   assert.equal((await f.service.call(f.args)).error?.code, 'NATIVE_SOURCE_REFUSED');
   await assert.rejects(fs.access(f.journalPath), { code: 'ENOENT' });
 });
@@ -101,10 +99,10 @@ test('protected configuration pins host, UID and allowed physical file scope', a
   }
   for (const [patch, code] of [[{ expectedHost: 'another-host' }, 'HOST_MISMATCH'],
     [{ expectedUid: os.userInfo().uid + 1 }, 'UID_MISMATCH']]) {
-    await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, ...patch }));
+    await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, ...patch }), { mode: 0o600 });
     await assert.rejects(loadNativeExtensionConfig(f.configPath), { code });
   }
-  await fs.writeFile(f.configPath, JSON.stringify(f.config));
+  await fs.writeFile(f.configPath, JSON.stringify(f.config), { mode: 0o600 });
   await fs.chmod(f.configPath, 0o644);
   await assert.rejects(loadNativeExtensionConfig(f.configPath), { code: 'NATIVE_CONFIG_UNPROTECTED' });
   await fs.chmod(f.configPath, 0o600);
@@ -116,18 +114,19 @@ test('independent Profile 4 accepts only itself with seven configured siblings; 
   const f = await fixture(t), selected = f.config.profiles[1];
   for (const number of [1, 2, 3, 5, 6, 7]) {
     const directory = 'Profile ' + number;
-    await fs.mkdir(path.join(selected.userDataDir, directory));
-    await fs.writeFile(path.join(selected.userDataDir, directory, 'Preferences'), f.preferences);
+    await fs.mkdir(path.join(selected.userDataDir, directory), { mode: 0o700 });
+    await fs.writeFile(path.join(selected.userDataDir, directory, 'Preferences'), f.preferences, { mode: 0o600 });
     f.config.profiles.push({ ...selected, id: 'sibling-' + number, browserId: 'sibling-browser-' + number, directory });
   }
   const binding = await verifyProfileBinding({ ...selected, expectedHost: f.config.expectedHost, expectedUid: f.config.expectedUid });
   const profileRoot = path.join(selected.stateDir, 'profiles', binding.key), target = path.join(profileRoot, 'installed');
+  await fs.mkdir(target, { recursive: true, mode: 0o700 });
   await fs.cp(f.target, target, { recursive: true });
   await fs.writeFile(path.join(selected.userDataDir, selected.directory, 'Preferences'), JSON.stringify({
     extensions: { settings: { [ownId]: { location: 4, creation_flags: 38, path: target } } },
-  }));
+  }), { mode: 0o600 });
   await fs.writeFile(path.join(profileRoot, 'extensions.json'), JSON.stringify({ extensions: { [ownId]: { path: target, managed: true } } }), { mode: 0o600 });
-  await fs.writeFile(f.configPath, JSON.stringify(f.config));
+  await fs.writeFile(f.configPath, JSON.stringify(f.config), { mode: 0o600 });
   const independent = await f.service.call({ ...f.args, profileId: selected.id, fileScope: ['Profile 4'] });
   assert.equal(independent.ok, true, JSON.stringify(independent));
   assert.equal(independent.result.requiresBridgeReload, true);
@@ -190,7 +189,7 @@ test('proof identity and status cannot confirm or expose a different native lane
   assert.equal(missing.result.error.code, 'REQUEST_NOT_FOUND');
   await f.service.call(f.args);
   const journal = JSON.parse(await fs.readFile(f.journalPath, 'utf8'));
-  await fs.writeFile(f.journalPath, JSON.stringify({ ...journal, action: 'install' }));
+  await fs.writeFile(f.journalPath, JSON.stringify({ ...journal, action: 'install' }), { mode: 0o600 });
   assert.equal((await f.service.call({ action: 'status', profileId: f.args.profileId, requestId: f.args.requestId })).error?.code,
     'NATIVE_RECEIPT_REFUSED');
 });
@@ -255,7 +254,7 @@ test('SDK stdio lists one narrow tool and preserves the exact native structured 
   const brokenWorker = await workerFixture(f.root, 'stdio-lost-receipt',
     'for await (const chunk of process.stdin) {}\nprocess.stdout.write("not-a-native-receipt");\n');
   await fs.writeFile(f.configPath, JSON.stringify({ ...f.config,
-    workerPath: path.join(brokenWorker, 'scripts', 'extension-worker.mjs') }));
+    workerPath: path.join(brokenWorker, 'scripts', 'extension-worker.mjs') }), { mode: 0o600 });
   const uncertain = await client.request('tools/call', { name: NATIVE_EXTENSION_TOOL, arguments: f.args });
   assert.equal(uncertain.result.isError, false);
   assert.equal(uncertain.result.structuredContent.ok, false);
@@ -325,11 +324,11 @@ test('accepted real worker survives RPC cancellation and stdio loss; recovery re
 
 async function workerFixture(root, label, script) {
   const release = path.join(root, 'worker-releases', label);
-  await fs.mkdir(path.join(release, 'scripts'), { recursive: true });
-  await fs.mkdir(path.join(release, 'extension'));
-  await fs.writeFile(path.join(release, 'scripts', 'extension-worker.mjs'), script);
-  await fs.writeFile(path.join(release, 'extension', 'manifest.json'), JSON.stringify(bridgeManifest));
-  await fs.writeFile(path.join(release, 'package.json'), JSON.stringify({ name: 'bezbrowser-server-mcp', version: '0.4.3' }));
+  await fs.mkdir(path.join(release, 'scripts'), { recursive: true, mode: 0o700 });
+  await fs.mkdir(path.join(release, 'extension'), { mode: 0o700 });
+  await fs.writeFile(path.join(release, 'scripts', 'extension-worker.mjs'), script, { mode: 0o600 });
+  await fs.writeFile(path.join(release, 'extension', 'manifest.json'), JSON.stringify(bridgeManifest), { mode: 0o600 });
+  await fs.writeFile(path.join(release, 'package.json'), JSON.stringify({ name: 'bezbrowser-server-mcp', version: '0.4.3' }), { mode: 0o600 });
   return release;
 }
 
@@ -378,7 +377,7 @@ test('oversized, diagnostic-contaminated and secret-bearing native output stays 
   for (const [index, script] of scripts.entries()) {
     const release = await workerFixture(f.root, 'invalid-' + index,
       `for await (const chunk of process.stdin) {}\n${script}\n`);
-    await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, workerPath: path.join(release, 'scripts', 'extension-worker.mjs') }));
+    await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, workerPath: path.join(release, 'scripts', 'extension-worker.mjs') }), { mode: 0o600 });
     const result = await f.service.call({ ...f.args, requestId: 'invalid-output-' + index });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'OUTCOME_UNKNOWN', JSON.stringify(result));
@@ -389,7 +388,7 @@ test('oversized, diagnostic-contaminated and secret-bearing native output stays 
   assert.equal(status.error.code, 'NATIVE_STATUS_UNAVAILABLE');
   assert.equal(status.error.details.actionMayHaveOccurred, false);
   const old = await workerFixture(f.root, 'old-worker', 'throw new Error("must never start");');
-  await fs.writeFile(path.join(old, 'package.json'), JSON.stringify({ name: 'bezbrowser-server-mcp', version: '0.4.2' }));
-  await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, workerPath: path.join(old, 'scripts', 'extension-worker.mjs') }));
+  await fs.writeFile(path.join(old, 'package.json'), JSON.stringify({ name: 'bezbrowser-server-mcp', version: '0.4.2' }), { mode: 0o600 });
+  await fs.writeFile(f.configPath, JSON.stringify({ ...f.config, workerPath: path.join(old, 'scripts', 'extension-worker.mjs') }), { mode: 0o600 });
   assert.equal((await f.service.call(f.args)).error.code, 'NATIVE_WORKER_VERSION_REFUSED');
 });

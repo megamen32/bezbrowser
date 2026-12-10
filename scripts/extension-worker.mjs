@@ -16,6 +16,9 @@ import { createNativeProfileTemplate, parseBrowserVersion } from './create-nativ
 import { extensionIdFromKey } from '../src/extension-sources.mjs';
 import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
+import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, fileConfirmationPlan,
+  confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
+  adoptionReceiptFailure, nativeRequestPlan } from './lib/extension-worker-policy.mjs';
 
 const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -200,11 +203,10 @@ function stateLocations(request, binding) {
 }
 
 async function inspectJournal(journal) {
-  if (['completed', 'failed', 'unknown', 'awaiting_reload'].includes(journal.status)) return journal;
-  if (await processStillMatches(journal.owner) || await processStillMatches(journal.commandOwner)) return { ...journal, status: 'running' };
-  return { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
-    message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
-    details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension', 'adopting-existing'].includes(journal.phase), phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } };
+  const plan = journalInspectionPlan(journal);
+  if (plan.action === 'return') return plan.journal;
+  const alive = await processStillMatches(journal.owner) || await processStillMatches(journal.commandOwner);
+  return journalInspectionPlan(journal, alive).journal;
 }
 
 async function status(request, binding) {
@@ -448,16 +450,8 @@ async function stopBrowser(binding, journal, save) {
 }
 
 async function updateRegistry(locations, extensionId, prepared, request, entry, beforeWrite) {
-  const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
-  const remembered = registry.extensions[extensionId];
-  if (request.action === 'adopt_existing') assert(!Object.hasOwn(registry.extensions, extensionId), 'ADOPTION_PROVENANCE_EXISTS',
-    'Initial adoption cannot replace an existing provenance record. Inspect the existing native registry.');
-  const adoption = request.action === 'adopt_existing' ? prepared.adoption :
-    request.action === 'update_files' && remembered?.path === prepared.directory && remembered.managed === true ? remembered.adoption : undefined;
-  registry.extensions[extensionId] = { extensionId, source: request.source ?? remembered?.source,
-    path: prepared.directory, identity: prepared.identity, provenance: prepared.provenance, managed: prepared.managed,
-    ...(adoption ? { adoption } : {}),
-    version: entry.version, enabled: entry.enabled, installType: entry.installType, updatedAt: now() };
+  const observed = await readJson(locations.registryPath, { version: 1, extensions: {} });
+  const registry = updatedExtensionRegistry({ registry: observed, extensionId, prepared, request, entry, updatedAt: now() });
   await beforeWrite?.();
   await writeJson(locations.registryPath, registry);
 }
@@ -465,8 +459,7 @@ async function updateRegistry(locations, extensionId, prepared, request, entry, 
 async function adoptExisting(request, binding, locations, journal, save, signal) {
   const inspected = await inspectExistingAdoption(request, binding, readNativeExtensions, signal);
   const registry = await readJson(locations.registryPath, { extensions: {} });
-  assert(!Object.hasOwn(registry.extensions, request.extensionId), 'ADOPTION_PROVENANCE_EXISTS',
-    'Initial adoption cannot replace an existing provenance record. Inspect the existing native registry.');
+  requireInitialAdoption(registry, request.extensionId);
   const adoption = { kind: 'adopted-existing', requestId: request.requestId, extensionId: inspected.extensionId,
     path: inspected.path, version: inspected.version, fingerprint: inspected.fingerprint,
     profile: adoptionProfile(binding.identity), adoptedAt: now() };
@@ -488,17 +481,11 @@ async function adoptExisting(request, binding, locations, journal, save, signal)
 }
 
 async function adoptedOwner(target, binding, locations, extensionId, remembered) {
-  const adoption = remembered?.adoption;
-  if (extensionId !== bridgeExtensionId || remembered?.managed !== true || remembered.path !== target ||
-      adoption?.kind !== 'adopted-existing' || adoption.extensionId !== extensionId || adoption.path !== target ||
-      !validString(adoption.requestId) || adoption.requestId.length > 256 || !/^[0-9a-f]{64}$/.test(adoption.fingerprint ?? '') ||
-      stable(adoption.profile) !== stable(adoptionProfile(binding.identity))) return false;
-  const receipt = await readJson(path.join(locations.operations, hash(adoption.requestId), 'receipt.json'), null);
-  if (receipt?.format !== 'bezbrowser.extension-worker.v1' || receipt.action !== 'adopt_existing' || receipt.status !== 'completed' ||
-      receipt.requestId !== adoption.requestId || receipt.extensionId !== extensionId ||
-      stable(adoptionProfile(receipt.profile ?? {})) !== stable(adoptionProfile(binding.identity)) ||
-      receipt.result?.path !== target || receipt.result?.extensionId !== extensionId || receipt.result?.version !== adoption.version ||
-      stable(receipt.result?.adoption) !== stable(adoption)) return false;
+  const input = { target, identity: binding.identity, extensionId, bridgeExtensionId, remembered };
+  const plan = adoptedOwnerPlan(input);
+  if (plan.action === 'refuse') return false;
+  const receipt = await readJson(path.join(locations.operations, hash(plan.requestId), 'receipt.json'), null);
+  if (adoptedOwnerPlan({ ...input, receipt, inspected: true }).action === 'refuse') return false;
   await assertOwnedAdoptionTree(target, binding.identity.uid);
   return true;
 }
@@ -602,13 +589,9 @@ export async function proveFileScope(request, binding, locations, target, rememb
 }
 
 async function updateFiles(request, binding, locations, journal, save, previous, signal) {
-  const bridgeReload = request.bridgeReload === true;
-  if (bridgeReload) {
-    assert(request.extensionId === bridgeExtensionId && request.browserConnected === true && validString(request.profile.browserId),
-      'SELF_RELOAD_REQUIRED', 'A portable file stage requires the bound, connected own bridge extension.');
-  } else {
-    assert(process.platform === 'darwin' && binding.browser.family === 'chrome', 'EXTENSION_RELOAD_UNAVAILABLE',
-      'Fast file update requires a running macOS Chrome profile or the connected own bridge extension.');
+  const reloadPlan = fileReloadPlan({ request, bridgeExtensionId, platform: process.platform, family: binding.browser.family });
+  const bridgeReload = reloadPlan === 'bridge';
+  if (reloadPlan === 'native') {
     const { checkMacConsoleSession } = await import('./extension-worker-macos-reload.mjs');
     await checkMacConsoleSession(binding.identity.uid);
   }
@@ -868,64 +851,38 @@ async function performMutation(request, binding, locations, journal, save, signa
 async function confirmUpdateFiles(request, binding) {
   const locations = stateLocations(request, binding);
   const completed = await readJson(locations.journalPath);
-  assert(completed.action === 'update_files' && completed.requestId === request.requestId &&
-    completed.extensionId === request.extensionId && completed.profile.id === binding.identity.id,
-    'IDEMPOTENCY_CONFLICT', 'The file receipt belongs to a different operation or profile.');
-  if (completed.status === 'completed') {
+  const base = { request, profileId: binding.identity.id, bridgeExtensionId };
+  const prior = fileConfirmationPlan({ ...base, stage: 'identity', journal: completed });
+  if (prior.action === 'return') {
     await releaseLock(locations, completed);
-    return { ...completed.result, idempotentReplay: true };
+    return prior.result;
   }
   const { withConfirmationLock } = await import('./lib/confirmation-lock.mjs');
   return withConfirmationLock(path.join(locations.operation, 'confirmation.sqlite'),
     await processIdentity(), processStillMatches, async () => {
     const journal = await readJson(locations.journalPath);
-    assert(journal.action === 'update_files' && journal.requestId === request.requestId &&
-      journal.extensionId === request.extensionId && journal.profile.id === binding.identity.id,
-      'IDEMPOTENCY_CONFLICT', 'The file receipt belongs to a different operation or profile.');
-    if (journal.status === 'completed') return { ...journal.result, idempotentReplay: true };
-    assert(journal.status === 'awaiting_reload' && journal.fileUpdate?.awaitingReload === true,
-      'OPERATION_OUTCOME_UNKNOWN', 'This operation has no definite file stage to confirm.');
-    const proof = request.runtimeProof;
-    assert(proof?.live === 'verified' && proof.extension?.id === request.extensionId &&
-      proof.browserId === journal.bridgeBrowserId && proof.runtimeCodeVersion === journal.result.version &&
-      request.extensionId === bridgeExtensionId &&
-      validString(proof.bootId) && validString(proof.previousBootId) && proof.bootId !== proof.previousBootId &&
-      validString(proof.epoch) && proof.chatInbox?.schemaVersion === 1 && /^[\w.-]{1,128}$/.test(proof.chatInbox.queueId ?? '') &&
-      Number.isSafeInteger(proof.chatInbox.revision) && proof.chatInbox.revision >= 0 &&
-      Number.isSafeInteger(proof.chatInbox.pending) && proof.chatInbox.pending >= 0,
-      'RUNTIME_PROOF_REQUIRED', 'Exact executing code, a new worker and a same-connection inbox proof are required.');
+    const plan = fileConfirmationPlan({ ...base, stage: 'identity', journal });
+    if (plan.action === 'return') return plan.result;
+    fileConfirmationPlan({ ...base, stage: 'proof', journal });
     const lock = await readJson(locations.lockPath);
-    assert(lock.requestId === journal.requestId && lock.journalPath === locations.journalPath &&
-      lock.owner?.fingerprint === journal.owner.fingerprint, 'PROFILE_OPERATION_UNKNOWN', 'The native file gate changed.');
+    fileConfirmationPlan({ ...base, stage: 'lock', journal, lock, journalPath: locations.journalPath });
     const { verifyPromotedExtensionFiles } = await import('./lib/extension-file-update.mjs');
     await verifyPromotedExtensionFiles(journal, request.extensionId);
     const entry = (await readNativeExtensions(binding)).find(value => value.extensionId === request.extensionId);
-    assert(entry?.persistent && entry.enabled && await fs.realpath(entry.path) === journal.fileUpdate.target,
-      'PROFILE_CHANGED', 'The native extension registration changed before confirmation.');
-    journal.fileUpdate.awaitingReload = false;
-    journal.fileUpdate.reloadConfirmed = true;
-    journal.result = { ...journal.result, requiresBridgeReload: false, reloadEvidence: {
-      method: 'own-extension-runtime-proof', runtimeCodeVersion: proof.runtimeCodeVersion,
-      previousBootId: proof.previousBootId, bootId: proof.bootId, epoch: proof.epoch,
-      chatInbox: { schemaVersion: 1, queueId: proof.chatInbox.queueId, revision: proof.chatInbox.revision, pending: proof.chatInbox.pending },
-    } };
-    journal.status = 'completed'; journal.phase = 'completed'; journal.finishedAt = now();
-    await writeJson(locations.journalPath, journal);
-    await releaseLock(locations, journal);
-    return journal.result;
+    const registration = fileConfirmationPlan({ ...base, stage: 'registration_read', journal, entry });
+    const canonicalPath = await fs.realpath(registration.path);
+    fileConfirmationPlan({ ...base, stage: 'registration', journal, entry, canonicalPath });
+    const confirmed = confirmedFileJournal(journal, request.runtimeProof, now());
+    await writeJson(locations.journalPath, confirmed);
+    await releaseLock(locations, confirmed);
+    return confirmed.result;
   });
 }
 
 async function mutate(request, binding, signal) {
   const locations = stateLocations(request, binding);
   await privateDirectory(locations.operations);
-  const requestHash = hash(stable({ action: request.action, source: request.source, extensionId: request.extensionId,
-    ...(request.action === 'adopt_existing' ? { expectedPath: request.expectedPath,
-      expectedVersion: request.expectedVersion, expectedFingerprint: request.expectedFingerprint } : {}),
-    ...(request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart' ? { installLifecycle: 'ui' } : {}),
-    ...(request.action === 'update_files' ? { fileScope: [...new Set(request.fileScope ?? [binding.identity.directory])].sort(),
-      ...(request.bridgeReload === true ? { bridgeReload: true, bridgeBrowserId: request.profile.browserId } : {}) } : {}),
-    binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle }));
+  const requestHash = hash(stable(mutationRequestIdentity(request, binding)));
   let fresh = false;
   try { await fs.mkdir(locations.operation, { mode: 0o700 }); fresh = true; }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
@@ -951,15 +908,10 @@ async function mutate(request, binding, signal) {
   try {
     await takeLock(locations, journal); locked = true;
     const result = await withEnvironment(binding.env, () => performMutation(request, binding, locations, journal, save, signal));
-    if (result.requiresBridgeReload === true) {
-      journal.status = 'awaiting_reload'; journal.result = result; await save();
-      return result;
-    }
-    journal.status = 'completed'; journal.phase = 'completed'; journal.finishedAt = now(); journal.result = result; await save();
+    Object.assign(journal, mutationCompletion(journal, result, now())); await save();
     return result;
   } catch (error) {
-    let uncertain = error.code === 'OPERATION_OUTCOME_UNKNOWN' || error.launchMayHaveStarted === true ||
-      journal.fileUpdate?.reloadConfirmed === true || journal.fileUpdate?.awaitingReload === true || journal.adoptionWriteStarted === true;
+    let uncertain = mutationInitiallyUncertain(error, journal);
     if (journal.packagePromotion && journal.packagePromotion.status !== 'prepared' && !journal.registrationCommitted) {
       try {
         const promotion = journal.packagePromotion;
@@ -995,25 +947,14 @@ async function mutate(request, binding, signal) {
         }
       }
     }
-    if (journal.fileUpdate?.reloadConfirmed && error.code !== 'OPERATION_OUTCOME_UNKNOWN') {
-      error = fail('OPERATION_OUTCOME_UNKNOWN', 'The extension reload was confirmed, but its native receipt could not be finalized.',
-        { cause: error.code, ...journal.fileUpdate });
-    }
-    if (journal.adoptionWriteStarted && error.code !== 'OPERATION_OUTCOME_UNKNOWN') {
-      error = fail('OPERATION_OUTCOME_UNKNOWN', 'Adoption metadata may have been written, but its final receipt could not be confirmed.',
-        { cause: error.code });
-    }
+    error = mutationFinalError(error, journal);
     journal.status = uncertain ? 'unknown' : 'failed'; journal.finishedAt = now();
     journal.error = errorResult(error); journal.error.details = { ...journal.error.details, journalPath: locations.journalPath,
       requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.adoptionWriteStarted === true || journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase) } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
     try { await save(); }
     catch (receiptError) {
-      if (!journal.adoptionWriteStarted || !uncertain) throw receiptError;
-      // The persisted adopting-existing intent still fences this operation. A
-      // second failed receipt write cannot turn a possible registry commit into
-      // a definite I/O refusal, nor release its unknown native lock.
-      journal.error.details.finalReceiptDurable = false;
-      journal.error.details.receiptErrorCode = String(receiptError.code || 'NATIVE_RECEIPT_WRITE_FAILED');
+      // A persisted adoption intent remains uncertain after a failed final save.
+      journal.error.details = adoptionReceiptFailure(journal, uncertain, receiptError);
     }
     throw fail(journal.error.code, journal.error.message, journal.error.details);
   } finally { if (locked && ['completed', 'failed'].includes(journal.status)) await releaseLock(locations, journal); }
@@ -1021,18 +962,10 @@ async function mutate(request, binding, signal) {
 
 export async function runExtensionWorker(request, { signal } = {}) {
   try {
-    assert(object(request) && request.version === 1 && actions.has(request.action), 'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
-    if (request.extensionId !== undefined) assert(idPattern.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-    if (['update', 'update_files', 'confirm_update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall', 'adoption_probe', 'adopt_existing'].includes(request.action)) assert(idPattern.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
-    if (mutationActions.has(request.action) || ['status', 'confirm_update_files'].includes(request.action)) assert(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,
-      'REQUEST_ID_REQUIRED', 'A stable requestId of at most 256 characters is required.');
-    if (request.action === 'update_files' && request.fileScope !== undefined) assert(Array.isArray(request.fileScope) && request.fileScope.length > 0 && request.fileScope.every(value => validString(value) && path.basename(value) === value && value !== '..' && value !== '.'), 'INVALID_FILE_SCOPE', 'Use physical Chrome profile directory names in fileScope.');
-    const binding = await verifyProfileBinding(request.profile, {
-      requireIdentity: request.action !== 'probe', verifyExecutable: !['bootstrap', 'confirm_update_files', 'adoption_probe', 'adopt_existing'].includes(request.action) &&
-        !(request.action === 'update_files' && (process.platform === 'darwin' || request.bridgeReload === true)),
-    });
-    if (process.platform === 'darwin' && mutationActions.has(request.action) && request.action !== 'adopt_existing' &&
-        !(request.action === 'update_files' && request.bridgeReload === true) && process.env.BEZBROWSER_WORKER_GUI_CHILD !== '1') {
+    const plan = nativeRequestPlan(request, { platform: process.platform, guiChild: process.env.BEZBROWSER_WORKER_GUI_CHILD,
+      actions: [...actions], mutationActions: [...mutationActions] });
+    const binding = await verifyProfileBinding(request.profile, plan.binding);
+    if (plan.gui) {
       const { runWorkerInMacGui, cleanupMacGuiRequest } = await import('./extension-worker-macos-gui.mjs');
       const existing = await readJson(stateLocations(request, binding).journalPath, null);
       if (!existing) return await runWorkerInMacGui(request, { bindingKey: binding.key,

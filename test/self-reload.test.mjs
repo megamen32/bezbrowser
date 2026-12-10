@@ -59,3 +59,28 @@ test('confirmation CAS recovers a dead owner and never steals an active confirme
   await withConfirmationLock(file, owner, () => false, async () => { completed++; });
   assert.equal(completed, 2);
 });
+
+test('disconnect after readiness retains the dispatch checkpoint and cannot schedule another reload', async t => {
+  const store = new LeaseStore(directory(t)); t.after(() => store.close());
+  const connection = { browserId: 'own', bootId: 'before', epoch: 'epoch' };
+  let disconnected = false, reloads = 0, checkpoint;
+  const bridge = {
+    resolve() {
+      if (disconnected) throw Object.assign(new Error('offline'), { code: 'BROWSER_OFFLINE' });
+      return connection;
+    },
+    async command({ operation, args }) {
+      if (operation === 'tabs.create') return { tabId: 42, url: args.url };
+      if (args.expression.includes('chrome.runtime.reload()')) { reloads++; return { result: { value: true } }; }
+      disconnected = true;
+      return { result: { value: true } };
+    },
+  };
+  const result = {}, save = async () => { checkpoint = structuredClone(result); };
+  const options = { bridge, store, profile: { browserId: 'own' }, extensionId, principal: 'updater', result, save };
+  await assert.rejects(reloadOwnExtension(options), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(checkpoint.runtimeReload.phase, 'dispatching');
+  assert.equal(checkpoint.runtimeReload.error, 'BROWSER_OFFLINE');
+  await reloadOwnExtension(options);
+  assert.equal(reloads, 0);
+});

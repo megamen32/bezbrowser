@@ -5,7 +5,7 @@ const SHA = /^[a-f0-9]{64}$/;
 const assetHosts = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const assert = (condition, code) => { if (!condition) fail(code); };
-const errorCode = error => /^[A-Z0-9_]{1,100}$/.test(error?.code ?? '') ? error.code : 'UPDATE_FAILED';
+export const updateErrorCode = error => /^[A-Z0-9_]{1,100}$/.test(error?.code ?? '') ? error.code : 'UPDATE_FAILED';
 
 
 export function compareVersions(a, b) {
@@ -35,13 +35,62 @@ export function validateRelease(value, channel = DEFAULT_CHANNEL) {
   return { schemaVersion: 1, version: value.version, sourceDigest: value.sourceDigest,
     artifact: { url: url.href, sha256: value.artifact.sha256, bytes: value.artifact.bytes } };
 }
+export function bodyReadPlan({ ok, hasBody, contentLength }, limit) {
+  if (!ok || !hasBody) return { action: 'reject', code: 'UPDATE_HTTP_ERROR' };
+  const declared = Number(contentLength);
+  return Number.isFinite(declared) && declared > limit
+    ? { action: 'reject', code: 'UPDATE_TOO_LARGE' } : { action: 'read' };
+}
+export function nextBodySize(size, byteLength, limit) {
+  const next = size + byteLength;
+  assert(next <= limit, 'UPDATE_TOO_LARGE');
+  return next;
+}
+export const publicResponseAction = status => [301, 302, 303, 307, 308].includes(status) ? 'redirect' : 'read';
+export function publicRedirect(url, location, redirect) {
+  assert(location && redirect < 5, 'UPDATE_REDIRECT_LIMIT');
+  const next = new URL(location, url);
+  assert(next.protocol === 'https:' && !next.port && !next.username && !next.password && !next.hash &&
+    (assetHosts.has(next.hostname) || next.hostname === 'github.com' && next.pathname.startsWith('/' + REPOSITORY + '/releases/')), 'INVALID_UPDATE_REDIRECT');
+  return next;
+}
+export function publicAssetRequest(url) {
+  return { url, timeoutMs: 60000, options: { headers: { accept: 'application/octet-stream' }, redirect: 'manual' } };
+}
+export function centralEndpoint(config) {
+  assert(typeof config.bearerToken === 'string' && config.bearerToken.length >= 32, 'CENTRAL_AUTH_REQUIRED');
+  const base = new URL(config.publicUrl), endpoint = new URL(config.mcpPath || '/mcp', base);
+  assert(base.protocol === 'https:' && endpoint.origin === base.origin && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash, 'CENTRAL_HTTPS_REQUIRED');
+  return endpoint;
+}
+export function centralToolRequest({ endpoint, bearerToken, clientId, sequence, name, args = {} }) {
+  const id = sequence + 1, protocol = '2026-07-28';
+  return { id, endpoint, timeoutMs: 240000, options: { method: 'POST', redirect: 'error',
+    headers: { authorization: 'Bearer ' + bearerToken, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'mcp-protocol-version': protocol,
+      'mcp-method': 'tools/call', 'mcp-name': name, 'x-bezbrowser-client-id': clientId },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args,
+      _meta: { 'io.modelcontextprotocol/protocolVersion': protocol, 'io.modelcontextprotocol/clientCapabilities': {} } } }) } };
+}
+export function centralToolResult({ raw, contentType, id }) {
+  const body = contentType?.includes('text/event-stream')
+    ? raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(data => JSON.parse(data)).find(item => item.id === id)
+    : JSON.parse(raw);
+  assert(body?.id === id && !body.error, 'CENTRAL_RPC_ERROR');
+  const result = body.result;
+  if (result?.isError) fail(updateErrorCode(result.structuredContent?.error));
+  assert(result?.resultType !== 'task', 'CENTRAL_OPERATION_UNCONFIRMED');
+  return result?.structuredContent ?? result;
+}
+
 async function boundedBody(response, limit) {
-  if (!response.ok || !response.body) { await response.body?.cancel().catch(() => {}); fail('UPDATE_HTTP_ERROR'); }
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > limit) { await response.body.cancel().catch(() => {}); fail('UPDATE_TOO_LARGE'); }
+  let plan = bodyReadPlan({ ok: response.ok, hasBody: Boolean(response.body) }, limit);
+  if (plan.action === 'read') plan = bodyReadPlan({ ok: true, hasBody: true, contentLength: response.headers.get('content-length') }, limit);
+  if (plan.action === 'reject') { await response.body?.cancel().catch(() => {}); fail(plan.code); }
   const reader = response.body.getReader(), chunks = []; let size = 0;
   try {
-    for (;;) { const { value, done } = await reader.read(); if (done) break; size += value.byteLength; assert(size <= limit, 'UPDATE_TOO_LARGE'); chunks.push(Buffer.from(value)); }
+    for (;;) { const { value, done } = await reader.read(); if (done) break; size = nextBodySize(size, value.byteLength, limit); chunks.push(Buffer.from(value)); }
   } catch (error) { await reader.cancel().catch(() => {}); throw error; }
   finally { reader.releaseLock(); }
   return Buffer.concat(chunks, size);
@@ -51,14 +100,11 @@ export async function fetchPublicAsset(input, limit, fetchImpl = fetch, channel 
   for (let redirect = 0; redirect <= 5; redirect++) {
     // Deliberately no Authorization: releases are public; signed asset query
     // strings are never persisted or included in errors.
-    const response = await fetchImpl(url, { headers: { accept: 'application/octet-stream' }, redirect: 'manual', signal: AbortSignal.timeout(60000) });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
+    const request = publicAssetRequest(url);
+    const response = await fetchImpl(request.url, { ...request.options, signal: AbortSignal.timeout(request.timeoutMs) });
+    if (publicResponseAction(response.status) === 'redirect') {
       await response.body?.cancel().catch(() => {});
-      const location = response.headers.get('location'); assert(location && redirect < 5, 'UPDATE_REDIRECT_LIMIT');
-      const next = new URL(location, url);
-      assert(next.protocol === 'https:' && !next.port && !next.username && !next.password && !next.hash &&
-        (assetHosts.has(next.hostname) || next.hostname === 'github.com' && next.pathname.startsWith('/' + REPOSITORY + '/releases/')), 'INVALID_UPDATE_REDIRECT');
-      url = next; continue;
+      url = publicRedirect(url, response.headers.get('location'), redirect); continue;
     }
     return boundedBody(response, limit);
   }
@@ -66,27 +112,13 @@ export async function fetchPublicAsset(input, limit, fetchImpl = fetch, channel 
 }
 
 export function centralClient(config, clientId, fetchImpl = fetch) {
-  assert(typeof config.bearerToken === 'string' && config.bearerToken.length >= 32, 'CENTRAL_AUTH_REQUIRED');
-  const base = new URL(config.publicUrl), endpoint = new URL(config.mcpPath || '/mcp', base);
-  assert(base.protocol === 'https:' && endpoint.origin === base.origin && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash, 'CENTRAL_HTTPS_REQUIRED');
+  const endpoint = centralEndpoint(config);
   let sequence = 0;
   return async (name, args = {}) => {
-    const id = ++sequence, protocol = '2026-07-28';
-    const response = await fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(240000),
-      headers: { authorization: 'Bearer ' + config.bearerToken, 'content-type': 'application/json',
-        accept: 'application/json, text/event-stream', 'mcp-protocol-version': protocol,
-        'mcp-method': 'tools/call', 'mcp-name': name, 'x-bezbrowser-client-id': clientId },
-      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args,
-        _meta: { 'io.modelcontextprotocol/protocolVersion': protocol, 'io.modelcontextprotocol/clientCapabilities': {} } } }) });
+    const request = centralToolRequest({ endpoint, bearerToken: config.bearerToken, clientId, sequence, name, args });
+    sequence = request.id;
+    const response = await fetchImpl(request.endpoint, { ...request.options, signal: AbortSignal.timeout(request.timeoutMs) });
     const raw = (await boundedBody(response, 4 * 1024 * 1024)).toString('utf8');
-    const body = response.headers.get('content-type')?.includes('text/event-stream')
-      ? raw.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:'))
-        .map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(data => JSON.parse(data)).find(item => item.id === id)
-      : JSON.parse(raw);
-    assert(body?.id === id && !body.error, 'CENTRAL_RPC_ERROR');
-    const result = body.result;
-    if (result?.isError) fail(errorCode(result.structuredContent?.error));
-    assert(result?.resultType !== 'task', 'CENTRAL_OPERATION_UNCONFIRMED');
-    return result?.structuredContent ?? result;
+    return centralToolResult({ raw, contentType: response.headers.get('content-type'), id: request.id });
   };
 }
