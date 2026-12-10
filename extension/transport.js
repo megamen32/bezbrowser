@@ -26,6 +26,7 @@ export function createTransport({
   let state = 'stopped';
   let lastError;
   let configurationWork = Promise.resolve();
+  const connectedListeners = new Set();
 
   function isCurrent(context) { return desired && current === context && !context.closed; }
   function isAuthenticated(context) { return isCurrent(context) && context.authenticated; }
@@ -41,6 +42,21 @@ export function createTransport({
     if (!isCurrent(context) || context.socket.readyState !== 1) return false;
     try { context.socket.send(JSON.stringify(packet)); return true; }
     catch { closeContext(context, 'CONNECTION_LOST', 'Соединение с сервером прервано.'); return false; }
+  }
+
+  // Notifications use the already authenticated outbound socket. A failed send
+  // is an invalidation gap, not a reason to replay a browser command.
+  function emitEvent(event, data) {
+    const context = current;
+    if (!context || !isAuthenticated(context) || typeof event !== 'string' || !event) return false;
+    return send(context, { type: 'event', epoch: context.epoch, event, data });
+  }
+  function onConnected(listener) {
+    connectedListeners.add(listener);
+    if (current && isAuthenticated(current)) {
+      try { Promise.resolve(listener(getStatus())).catch(() => {}); } catch {}
+    }
+    return () => connectedListeners.delete(listener);
   }
 
   function clearReconnect() {
@@ -159,6 +175,9 @@ export function createTransport({
       context.handshakeTimer = undefined;
       failures = 0; lastError = undefined; state = 'connected';
       startHeartbeats(context);
+      for (const listener of connectedListeners) {
+        try { Promise.resolve(listener(getStatus())).catch(() => {}); } catch {}
+      }
       return;
     }
     if (message.type === 'error') {
@@ -276,7 +295,7 @@ export function createTransport({
     if (current) closeContext(current);
     state = 'stopped';
   }
-  function dispose() { stop(); executor.dispose(); }
+  function dispose() { stop(); connectedListeners.clear(); executor.dispose(); }
 
-  return { start, stop, reconfigure, reconnect, ensureConnected, getStatus, dispose };
+  return { start, stop, reconfigure, reconnect, ensureConnected, getStatus, emitEvent, onConnected, dispose };
 }

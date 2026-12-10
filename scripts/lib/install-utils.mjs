@@ -5,7 +5,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 
 export const MANAGED_MARKER = 'Managed by bezbrowser-server-mcp';
-export const PUBLIC_PATHS = ['package.json', 'package-lock.json', 'README.md', 'LICENSE', 'src', 'extension', 'scripts', 'docs'];
+export const PUBLIC_PATHS = ['package.json', 'package-lock.json', 'README.md', 'LICENSE', 'src', 'extension', 'scripts', 'docs', 'test'];
 
 export function requireSupportedNode() {
   const [major, minor] = process.versions.node.split('.').map(Number);

@@ -2,8 +2,10 @@ import { createTransport } from './transport.js';
 import { cleanupOtherEpochs, forgetSessionGroup, reconcileLeaseTab } from './session-groups.js';
 import { listenForLeaseExpiry } from './session-expiry.js';
 import { RECONNECT_ALARM } from './common.js';
+import {installUserInterface} from './user-interface.js';
 
 const transport = createTransport();
+installUserInterface({chrome,transport});
 listenForLeaseExpiry(chrome, tabId => reconcileLeaseTab(chrome, tabId));
 // The previous worker's socket and its server leases ended with that worker.
 // Finish its visual cleanup before this worker can receive fresh lease grants.
@@ -23,7 +25,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
     void transport.reconfigure();
   }
 });
-chrome.action.onClicked.addListener(() => { void chrome.runtime.openOptionsPage(); });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
   if (message?.type === 'bezbrowser.status') {

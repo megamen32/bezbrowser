@@ -1,0 +1,29 @@
+✔ chat inbox discovery/read works in both protocol eras with truthful subscription capabilities (293.032922ms)
+✔ chat resource stream acknowledges before initial invalidation and never polls or leaks queue content (54.835599ms)
+✔ offline URI subscription survives browser disconnect/reconnect and reconciles persisted revision (27.239246ms)
+✔ invalid resource URIs reject before subscription acknowledgement or browser dispatch (65.102819ms)
+✔ resource subscriptions do not require Tasks, while mixed streams preserve task authorization (37.61284ms)
+✔ real stdio resource subscriptions remain concurrent with tools and can be cancelled (881.71696ms)
+✔ slow subscription consumer has a bounded byte queue and aborts its upstream on overflow (1.067033ms)
+✔ bounded subscription stream preserves active-reader frames and cancels pending upstream reads (0.620597ms)
+✔ repeated resource subscription cancellation does not accumulate task or bridge listeners (61.176527ms)
+✔ malformed or oversized inbox snapshots fail closed rather than looking like an empty queue (24.782545ms)
+✔ real chat store and executor push through authenticated WS, then MCP claims, chunks and replies idempotently (98.43657ms)
+✔ real HTTP listener enforces bearer/Host/Origin and supports both SDK client eras (343.344381ms)
+✔ stdio shim runs through the installed current symlink and leaves the daemon alive on disconnect (1040.925762ms)
+✔ full MCP to authenticated WebSocket executes owned tabs and returns image content (487.131875ms)
+✔ a duplicate start fails before invalidating the existing daemon state (6.485095ms)
+✔ a shared GPTAdmin stdio child keeps unrelated chats apart on their first call (410.725163ms)
+✔ slow stdout stops SSE reads without blocking independent tool dispatch, and shutdown needs no drain (42.559587ms)
+✔ draining stdout resumes exactly the next notifications in order (22.696735ms)
+✔ cancelling a subscription releases its drain waiter while preserving the stdio connection (27.184978ms)
+✔ unsolicited input-error floods cannot create unlimited blocked output promises (51.531077ms)
+✔ multi-megabyte valid result frames remain supported and wait for stdout backpressure (247.113853ms)
+ℹ tests 21
+ℹ suites 0
+ℹ pass 21
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2873.459873

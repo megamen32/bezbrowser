@@ -35,6 +35,7 @@ export function createMcpHttp({ runtime, onError = () => {} }) {
     ...context, principal: context.authInfo?.extra?.principal ?? 'owner',
   }), { legacy: 'stateless', bus, onerror: onError });
   const subscriptions = new TaskSubscriptions({ runtime, bus, onError });
+  const unsubscribeResources = runtime.service.resources?.subscribe(event => bus.publish(event));
 
   return {
     notify: sdk.notify,
@@ -48,9 +49,7 @@ export function createMcpHttp({ runtime, onError = () => {} }) {
         try { body = await readBody(request); }
         catch (error) { return rpcError(error.status ?? 400, null, -32700, error.status ? error.message : 'Invalid JSON'); }
       }
-      const taskListen = body?.method === 'subscriptions/listen'
-        && Object.hasOwn(body.params?.notifications ?? {}, 'taskIds');
-      if (taskListen) {
+      if (body?.method === 'subscriptions/listen') {
         const route = classifyInboundRequest({ httpMethod: request.method, body,
           protocolVersionHeader: request.headers.get('mcp-protocol-version') ?? undefined,
           mcpMethodHeader: request.headers.get('mcp-method') ?? undefined,
@@ -64,7 +63,7 @@ export function createMcpHttp({ runtime, onError = () => {} }) {
             return rpcError(400, body.id, -32020, 'MCP-Protocol-Version and Mcp-Method headers are required');
           }
           if (!request.headers.get('accept')?.includes('text/event-stream')) {
-            return rpcError(406, body.id, -32600, 'Task subscriptions require Accept: text/event-stream');
+            return rpcError(406, body.id, -32600, 'Subscriptions require Accept: text/event-stream');
           }
           return subscriptions.serve(request, route, { principal, authInfo: verified });
         }
@@ -72,6 +71,7 @@ export function createMcpHttp({ runtime, onError = () => {} }) {
       return sdk.fetch(request, { parsedBody: body, authInfo: verified });
     },
     async close() {
+      unsubscribeResources?.();
       await subscriptions.close();
       await sdk.close();
     },

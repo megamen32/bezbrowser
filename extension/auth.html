@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Безопасный вход · BezBrowser</title><link rel="stylesheet" href="auth.css">
+</head>
+<body><main>
+  <p class="brand">BEZBROWSER</p><h1>Вход на сайт</h1><p id="origin"></p>
+  <p id="description">Пароль передаётся только в форму указанного сайта. Агент получает статус заполнения.</p>
+  <form id="credentials">
+    <label>Логин<input id="username" autocomplete="username" maxlength="4096"></label>
+    <label>Пароль<input id="password" type="password" autocomplete="current-password" required maxlength="16384"></label>
+    <button type="submit">Передать в форму</button>
+  </form>
+  <p id="status" role="status"></p><button type="button" id="cancel" class="secondary">Отмена</button>
+</main><script src="auth.js" type="module"></script></body>
+</html>

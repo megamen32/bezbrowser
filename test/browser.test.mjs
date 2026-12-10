@@ -13,6 +13,67 @@ import { LeaseStore } from '../src/leases.mjs';
 const key = 'a'.repeat(64);
 const proof = text => createHmac('sha256', key).update(text).digest('hex');
 
+test('session finalization closes only its created temporary tabs and releases retained tabs',async t=>{
+  let next=2;const closed=[];
+  const f=await fixture(t,async frame=>{
+    if(frame.operation==='tabs.create')return {tabId:++next};
+    if(frame.operation==='tabs.close')closed.push(frame.args.tabId);
+    return {ok:true};
+  });
+  const a={principal:'a'},b={principal:'b'};
+  const make=(sessionId,context=a)=>f.service.callTool('browser_tabs',{action:'create',sessionId},context);
+  const temporary=await make('finish');const deliverable=await make('finish');const handoff=await make('finish');
+  const otherSession=await make('other');const foreign=await make('finish',b);
+  const user=await f.service.callTool('browser_tab_claim',{tabId:1,sessionId:'finish'},a);
+  await f.service.callTool('browser_tab_mark',{tabId:deliverable.tab.tabId,status:'deliverable'},a);
+  await f.service.callTool('browser_tab_mark',{tabId:handoff.tab.tabId,status:'handoff'},a);
+  // Merely marking an existing user tab temporary never changes its provenance.
+  await f.service.callTool('browser_tab_mark',{tabId:user.tabId,status:'temporary'},a);
+  const result=await f.service.callTool('browser_session_finalize',{sessionId:'finish',requestId:'finish-a'},a);
+  assert.deepEqual(closed,[temporary.tab.tabId]);
+  assert.equal(result.tabs.find(x=>x.tabId===deliverable.tab.tabId).status,'deliverable');
+  assert.equal(result.tabs.find(x=>x.tabId===handoff.tab.tabId).status,'handoff');
+  assert.equal(f.service.store.owned('test-browser',handoff.tab.tabId,'a'),null);
+  assert.ok(f.service.store.owned('test-browser',otherSession.tab.tabId,'a'));
+  assert.ok(f.service.store.owned('test-browser',foreign.tab.tabId,'b'));
+  await f.service.callTool('browser_session_finalize',{sessionId:'finish',requestId:'finish-again'},a);
+  assert.deepEqual(closed,[temporary.tab.tabId]);
+});
+
+test('new routes preserve trusted principal/session scope and deny foreign dialog handling',async t=>{
+  const operations=[];
+  const f=await fixture(t,async frame=>{operations.push(frame);return {ok:true};});
+  const owner={principal:'owner-a'};
+  const one=await f.service.callTool('browser_tab_claim',{tabId:1,sessionId:'same'},owner);
+  await f.service.callTool('browser_tab_claim',{tabId:2,sessionId:'same'},owner);
+  await f.service.callTool('browser_clipboard_write',{tabId:1,text:'hello',sessionGroup:{id:'forged'}},owner);
+  await f.service.callTool('browser_clipboard_read',{tabId:2},owner);
+  assert.ok(operations[0].sessionGroup.id);assert.equal(operations[0].sessionGroup.id,operations[1].sessionGroup.id);
+  assert.notEqual(operations[0].sessionGroup.id,'forged');
+  await f.service.callTool('browser_chat',{action:'poll',agentId:'forged'},owner);
+  assert.equal(operations.at(-1).args.agentId,'owner-a');
+  await assert.rejects(f.service.callTool('browser_dialog_handle',{tabId:1,leaseId:one.leaseId,accept:true},{principal:'attacker'}),{code:'LEASE_REQUIRED'});
+  assert.equal(operations.filter(x=>x.operation==='dialogs.handle').length,0);
+});
+
+test('dialog control bypasses the blocked tab action without allowing ordinary actions to overtake',async t=>{
+  let entered,release;const started=new Promise(r=>entered=r),blocked=new Promise(r=>release=r);const order=[];
+  const f=await fixture(t,async frame=>{
+    order.push(frame.operation);
+    if(frame.operation==='evaluate'){entered();await blocked;return {result:{value:'accepted'}};}
+    if(frame.operation==='dialogs.get')return {dialog:{dialogId:'d',type:'prompt'}};
+    if(frame.operation==='dialogs.handle')release();
+    return {ok:true};
+  });
+  const context={principal:'a'};await f.service.callTool('browser_tab_claim',{tabId:1},context);
+  const pending=f.service.callTool('browser_evaluate',{tabId:1,expression:'prompt("Name")'},context);await started;
+  const later=f.service.callTool('browser_navigate',{tabId:1,url:'https://next.test/'},context);
+  const dialog=await f.service.callTool('browser_dialog_get',{tabId:1},context);assert.equal(dialog.dialog.dialogId,'d');
+  await f.service.callTool('browser_dialog_handle',{tabId:1,dialogId:'d',accept:true},context);
+  await pending;await later;
+  assert.deepEqual(order,['evaluate','dialogs.get','dialogs.handle','navigate']);
+});
+
 async function fixture(t, handler) {
   const stateDir = mkdtempSync(join(tmpdir(), 'bezbrowser-core-'));
   const service = createBrowserService({ stateDir, deviceKey: key, requestTimeoutMs: 3000 });
