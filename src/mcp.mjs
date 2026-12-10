@@ -40,12 +40,21 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
       supportedProtocolVersions: [PROTOCOL_VERSION, ...SUPPORTED_PROTOCOL_VERSIONS],
       capabilities: {
         tools: { listChanged: true },
+        ...(service.resources ? { resources: era === 'modern' ? { subscribe: true, listChanged: true } : {} } : {}),
         ...(era === 'modern'
           ? { extensions: { [TASKS_EXTENSION]: {} } }
           : { tasks: { list: {}, requests: { tools: { call: {} } } } }),
       },
     });
     server.onerror = onError;
+    if (service.resources) {
+      server.setRequestHandler('resources/list', async request => service.resources.list(request.params ?? {}));
+      server.setRequestHandler('resources/templates/list', async () => service.resources.templates());
+      server.setRequestHandler('resources/read', async (request, context) =>
+        service.resources.read(request.params.uri, { principal, signal: context.mcpReq.signal }));
+      // The legacy HTTP facade is stateless: it can read resources but cannot
+      // retain session subscriptions. Modern listen is one live exchange.
+    }
     server.setRequestHandler('tools/list', async () => ({
       tools: definitions().map(tool => {
         const { taskSupport, ...definition } = tool;

@@ -1,3 +1,8 @@
+import {domToolDefinitions} from './dom-tools.mjs';
+import {featureToolDefinitions} from './feature-tools.mjs';
+import {contentToolDefinitions} from './content-tools.mjs';
+import {controlToolDefinitions} from './control-tools.mjs';
+
 const browserProperty = { browserId: { type: 'string', description: 'Exact browser/profile ID from browser_status. Optional only when exactly one browser is connected.' } };
 const sessionIdProperty = { type: 'string', minLength: 1, maxLength: 256,
   description: 'Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session’s live tabs.' };
@@ -37,6 +42,8 @@ export const definitions = [
   tool('browser_selection', 'Read the selected text in the owned tab main document, including focused text inputs and textareas (excluding passwords).', tabSchema(), true),
   tool('browser_screenshot', 'Capture the owned tab through CDP, including background tabs.', tabSchema({
     format: { type: 'string', enum: ['png', 'jpeg', 'webp'], default: 'png' }, quality: { type: 'integer', minimum: 0, maximum: 100 }, fullPage: { type: 'boolean' },
+    clip: schema({x:{type:'number',minimum:0},y:{type:'number',minimum:0},width:{type:'number',exclusiveMinimum:0},height:{type:'number',exclusiveMinimum:0},scale:{type:'number',exclusiveMinimum:0,maximum:4}},['x','y','width','height']),
+    scale: {type:'string',enum:['device','css'],default:'device'},
   }), true),
   tool('browser_navigate', 'Navigate the owned tab to an explicitly supplied URL.', tabSchema({ url: { type: 'string' } }, ['url'])),
   tool('browser_evaluate', 'Evaluate JavaScript in the owned page through Runtime.evaluate. No product-level action denylist.', tabSchema({
@@ -98,3 +105,8 @@ export const definitions = [
   tool('take_screenshot', 'Capture the explicitly owned tab.', tabSchema({ format: { type: 'string', enum: ['png','jpeg','webp'] }, fullPage: { type: 'boolean' } }), true),
   tool('evaluate_script', 'Evaluate a JavaScript expression in the explicitly owned tab.', tabSchema({ expression: { type: 'string' }, awaitPromise: { type: 'boolean' } }, ['expression'])),
 ];
+
+definitions.push(...domToolDefinitions({tool,tabSchema}),
+  ...featureToolDefinitions({tool,tabSchema,schema,browserProperty}),
+  ...contentToolDefinitions({tool,tabSchema}),
+  ...controlToolDefinitions({tool,tabSchema,schema,browserProperty}));

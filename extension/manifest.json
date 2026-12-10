@@ -1,13 +1,61 @@
 {
   "manifest_version": 3,
   "name": "bezbrowser",
-  "version": "0.3.2",
-  "description": "Connect this Chrome profile to your own bezbrowser MCP server.",
+  "version": "0.4.1",
+  "description": "Browser automation, semantic locators, shared-agent sessions and a user-controlled sidepanel.",
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyr2JIZXTsCWbeS5lOM+mkDXo4PANgbcyLYcy8DEDiiCrE84Ln5mgH8eSYy/cZDiRsz376vYQPWiLgcQOX0PQciTFe3GAplfRTktTP3fZhtLuKIc8UszWSjGreMDTtZhbHthvMq1A8/e8wk0VDEbpfEfeQTDSbCeBgHUAn327t0ZhAv2jAXuVx6Stmu0+4iD65VOISExD41D+CBjZ1aRzmGxRUCXQnXus2eT+q3t8i5jcua+7fclUqf2r+IzxtfOBR95n1WB8Z8vk3RrrFb5EeC77XKFjMclZmgCLhgPtdi1VwtNhOocUZg75/SxkG4tWmGw7Z79YlOpzhrAw1W5nQIDAQAB",
-  "permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms", "management"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "background.js", "type": "module" },
-  "options_ui": { "page": "options.html", "open_in_tab": true },
-  "action": { "default_title": "bezbrowser: настройки" }
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "alarms",
+    "management",
+    "sidePanel",
+    "contextMenus",
+    "scripting",
+    "webNavigation",
+    "downloads",
+    "history",
+    "bookmarks",
+    "sessions",
+    "topSites",
+    "notifications",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "Открыть BezBrowser",
+    "default_icon": {
+      "16": "images/icon16.png",
+      "32": "images/icon32.png",
+      "48": "images/icon48.png",
+      "128": "images/icon128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "commands": {
+    "open-bezbrowser-panel": {
+      "description": "Открыть боковой чат BezBrowser"
+    }
+  },
+  "icons": {
+    "16": "images/icon16.png",
+    "32": "images/icon32.png",
+    "48": "images/icon48.png",
+    "128": "images/icon128.png"
+  }
 }

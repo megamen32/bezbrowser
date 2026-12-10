@@ -3,6 +3,49 @@ import assert from 'node:assert/strict';
 import { createExecutor } from '../extension/executor.js';
 import { deferred, mockChrome, until } from './extension-fixtures.mjs';
 
+test('dialog control can resolve an accepted blocked CDP call without resetting its input',async t=>{
+  const accepted=deferred();let s;
+  s=setup({sendCommand:async(_target,method,params)=>{
+    if(method==='Runtime.evaluate'&&params.expression==='prompt("Name")'){
+      s.chrome.debugger.onEvent.emit({tabId:1},'Page.javascriptDialogOpening',{type:'prompt',message:'Name',url:'https://example.test/'});
+      return accepted.promise;
+    }
+    if(method==='Page.handleJavaScriptDialog'){accepted.resolve({result:{value:params.promptText}});return {};}
+    return {};
+  }});t.after(()=>s.executor.dispose());
+  const action=s.executor.execute(s.command('evaluate',{expression:'prompt("Name")'}),s.connection);
+  await until(()=>s.calls.some(x=>x.args[2]?.expression==='prompt("Name")'));
+  const next=s.executor.execute(s.command('navigate',{url:'https://next.test/'}),s.connection);
+  const observed=await s.executor.execute(s.command('dialogs.get'),s.connection);
+  assert.equal(observed.dialog.type,'prompt');
+  await s.executor.execute(s.command('dialogs.handle',{dialogId:observed.dialog.dialogId,accept:true,promptText:'Ada'}),s.connection);
+  assert.equal((await action).result.value,'Ada');await next;
+  const methods=s.calls.filter(x=>x.api==='debugger.sendCommand').map(x=>x.args[1]);
+  assert.ok(methods.indexOf('Page.handleJavaScriptDialog')<methods.indexOf('Page.navigate'));
+  assert.equal(s.calls.filter(x=>x.api==='debugger.detach').length,0);
+});
+
+test('screenshot clip is validated and forwarded before any image is accepted',async t=>{
+  const s=setup({sendCommand:async(_target,method)=>method==='Page.captureScreenshot'?{data:'aW1hZ2U='}:{}});t.after(()=>s.executor.dispose());
+  await assert.rejects(s.executor.execute(s.command('screenshot',{clip:{x:0,y:0,width:-1,height:10}}),s.connection),{code:'INVALID_CLIP'});
+  assert.equal(s.calls.some(x=>x.args[1]==='Page.captureScreenshot'),false);
+  const clip={x:20,y:30,width:200,height:100,scale:0.5};
+  await s.executor.execute(s.command('screenshot',{clip}),s.connection);
+  const sent=s.calls.find(x=>x.args[1]==='Page.captureScreenshot').args[2];
+  assert.deepEqual(sent.clip,clip);assert.equal(sent.captureBeyondViewport,true);
+});
+
+test('concurrent first dialog observation and page command share debugger initialization',async t=>{
+  const ready=deferred(),s=setup();t.after(()=>s.executor.dispose());
+  const attach=s.chrome.debugger.attach;s.chrome.debugger.attach=async(...args)=>{await attach(...args);await ready.promise;};
+  const dialog=s.executor.execute(s.command('dialogs.get'),s.connection);
+  const evaluate=s.executor.execute(s.command('evaluate',{expression:'1'}),s.connection);
+  await until(()=>s.calls.some(x=>x.api==='debugger.attach'));ready.resolve();
+  await Promise.all([dialog,evaluate]);
+  assert.equal(s.calls.filter(x=>x.api==='debugger.attach').length,1);
+  assert.equal(s.calls.filter(x=>x.args[1]==='Emulation.setFocusEmulationEnabled').length,1);
+});
+
 function setup(options = {}) {
   const mock = mockChrome(options);
   const executor = createExecutor({ chrome: mock.chrome, now: options.now ?? (() => 1000) });

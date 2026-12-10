@@ -1,8 +1,32 @@
 # bezbrowser
 
-`browser_extensions` installs, enables, disables, updates and uninstalls Chrome extensions through one MCP call. On macOS Chrome, install uses the open profile's extension UI without restarting Chrome or closing user tabs. Select a profile by name, directory, profile ID, browser ID, `*`, or an array of selectors. Each selected profile returns `{profile, extensionId, version, enabled, ms}`. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+## Версия 0.4.1
 
-Local directories, ZIPs, CRXs and Web Store IDs or URLs use the fast macOS path. The legacy full-browser lifecycle is used only with `lifecycle:"restart"` or `updateMode:"restart"`. Enable, disable and uninstall first connect an offline configured profile. Uninstall confirms Chrome's native dialog through the existing macOS Accessibility helper.
+В 0.4.1 добавлены MCP-подписки на очередь бокового чата: события по существующему WebSocket, компактный ресурс inbox, устойчивая revision и чтение содержимого частями. Сервер не опрашивает очередь по таймеру. GPT Admin и Herder подключаются по общему контракту [CHAT-SUBSCRIPTIONS](docs/CHAT-SUBSCRIPTIONS.md).
+
+Расширение Chrome и самостоятельный MCP-сервер для работы агентов с браузером. В 0.4.0 добавлены семантические локаторы и refs элементов, ожидания и iframe, файлы и события, боковой чат, адаптеры документов, WebMCP consumer, передача управления пользователю, политики сайтов и постоянная JavaScript-консоль. Основа — предоставленная версия 0.3.3; её курсор, leases, группы, receipts и установщик сохранены.
+
+Для новых возможностей **обновите сервер и папку `extension/` вместе**. Папка расширения уже содержит готовые JS/HTML/CSS, отдельная frontend-сборка не требуется. В архив входят исходники, lockfile, документация и тесты. Пароли, bootstrap и пользовательская конфигурация не включены.
+
+| Документ | Что читать |
+| --- | --- |
+| [RELEASE-0.4.1](docs/RELEASE-0.4.1.md) | Подписки и совместимость |
+| [CHAT-SUBSCRIPTIONS](docs/CHAT-SUBSCRIPTIONS.md) | Точный контракт для GPT Admin и Herder |
+| [VERIFICATION-0.4.1](docs/VERIFICATION-0.4.1.md) | Проверки новой версии |
+| [RELEASE-0.4.0](docs/RELEASE-0.4.0.md) | Полный список изменений и обновление |
+| [FEATURE-MATRIX](docs/FEATURE-MATRIX.md) | Соответствие всем пунктам сравнения с Codex |
+| [DOM](docs/DOM.md) | Локаторы, refs, действия, ожидания и frames |
+| [FEATURES](docs/FEATURES.md) | Файлы, clipboard, dialogs, события, browser management и audit |
+| [UI](docs/UI.md) | Чат, модель/MCP-агент, контекст, документы, YouTube и WebMCP |
+| [SDK](docs/SDK.md) | Постоянная JS-консоль и программный API |
+| [POLICY-AUTH](docs/POLICY-AUTH.md) | Правила сайтов, пользовательская пауза и ввод credentials |
+| [VERIFICATION](docs/VERIFICATION-0.4.0.md) | Выполненные проверки и границы acceptance |
+
+## Управление установленными расширениями
+
+`browser_extensions` installs, enables, disables, updates and uninstalls Chrome extensions through one MCP call. On macOS Chrome, explicit lifecycle:"ui" installs through the open profile's extension UI without restarting Chrome or closing user tabs. Select a profile by name, directory, profile ID, browser ID, `*`, or an array of selectors. Each selected profile returns `{profile, extensionId, version, enabled, ms}`. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+
+Local directories, ZIPs, CRXs and Web Store IDs or URLs use the macOS UI install path only when explicitly selected with `lifecycle:"ui"`. Installs otherwise use the native restart lifecycle; local file updates retain extension-only reload. Enable, disable and uninstall first connect an offline configured profile. Uninstall confirms Chrome's native dialog through the existing macOS Accessibility helper.
 
 Собственный браузерный транспорт: установленное расширение Chrome подключается к самостоятельному `bezbrowser-server-mcp`. Агент получает MCP tools и работает с конкретной вкладкой по lease.
 
@@ -29,7 +53,7 @@ Local directories, ZIPs, CRXs and Web Store IDs or URLs use the fast macOS path.
 - Durable Tasks и command receipts. После потери ответа действие получает неизвестный исход и не выполняется повторно автоматически.
 - Автозапуск user service на macOS/Linux, фиксированный extension ID, private Node bootstrap и проверяемое переключение releases.
 
-Дополнительных продуктовых запретов на удаление, отправку или raw CDP нет. Фактические ошибки и подтверждения самой Chrome API передаются вызывающему агенту.
+По умолчанию действует разрешающая политика, совместимая с прежними версиями. Оператор может включить явные запреты origins и операций через `browser_policy`. Ограничительная политика origins отключает произвольный внешний JavaScript/raw CDP; обычные frame-aware команды остаются доступны на разрешённых сайтах. Фактические ошибки и подтверждения Chrome API передаются вызывающему агенту.
 
 ## Установка
 
@@ -68,7 +92,7 @@ node scripts/install-extension.mjs --browser chrome --profile "Default" \
 
 При работе через общий шлюз сохраните `sessionId` из первого `browser_tab_claim` или `browser_tabs` с `action: "create"`. Передавайте его в следующих вызовах захвата и создания. Чтобы получить только вкладки с действующей арендой этой сессии, вызовите `browser_tabs({action: "list", sessionId})`. При прямом подключении через stdio сессия определяется автоматически.
 
-При клике в видимой вкладке виртуальный курсор отмечает место нажатия. При вводе рядом с полем появляется слово «Ввод», при отдельном нажатии клавиши появляется «Клавиша». Индикатор исчезает через 1,2 секунды.
+В видимой вкладке виртуальный курсор плавно перемещается между действиями. Чёрная стрелка с белым контуром и голубым свечением остаётся на странице до 60 секунд бездействия, затем плавно исчезает. Движение, клик, ввод, клавиша и прокрутка заново запускают этот таймер. Кольцо клика отмечает точное место нажатия; короткие подписи «Клик», «Ввод», «Клавиша» и «Прокрутка» скрываются отдельно, не убирая стрелку. При включённом в системе уменьшении анимации курсор перемещается без переходов. Подробнее об обновлении и настройке задержки: [docs/CURSOR.md](docs/CURSOR.md).
 
 У HTTP клиентов заголовок `X-Bezbrowser-Client-Id`, у stdio параметр `--client-id` задают стабильный namespace агента. При общем bearer credential это разделение координации. Для отдельных аутентифицированных клиентов сервер также принимает отдельные credentials в `tokens`.
 

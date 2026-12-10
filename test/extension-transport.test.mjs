@@ -170,3 +170,30 @@ test('invalid replacement configuration does not reconnect using stale credentia
   assert.equal(normalizeServerUrl('http://127.0.0.1:1234'), 'ws://127.0.0.1:1234/bridge');
   assert.throws(() => normalizeServerUrl('ws://remote.test'), { code: 'INVALID_CONFIG' });
 });
+
+test('outbound invalidations require authenticated current transport and reconnection callbacks do not replay payloads', async t => {
+  const s = await setup(t); const connected = [];
+  const unsubscribe = s.transport.onConnected(status => { connected.push(status.epoch); });
+  assert.equal(s.transport.emitEvent('chat.changed', { queueId: 'queue', revision: 1 }), false);
+  assert.equal(s.socket.sent.some(packet => packet.type === 'event'), false);
+  await authenticate(s.socket);
+  await until(() => connected.length === 1);
+  assert.deepEqual(connected, ['epoch-1']);
+  assert.equal(s.transport.emitEvent('chat.changed', { queueId: 'queue', revision: 2 }), true);
+  assert.deepEqual(s.socket.sent.at(-1), { type: 'event', epoch: 'epoch-1', event: 'chat.changed', data: { queueId: 'queue', revision: 2 } });
+  s.socket.close();
+  assert.equal(s.transport.emitEvent('chat.changed', { queueId: 'queue', revision: 3 }), false);
+  await s.transport.reconnect(); const replacement = FakeSocket.instances.at(-1);
+  await authenticate(replacement, 'epoch-2'); await until(() => connected.length === 2);
+  assert.deepEqual(connected, ['epoch-1', 'epoch-2']);
+  assert.equal(replacement.sent.some(packet => packet.type === 'event'), false);
+  assert.equal(s.transport.emitEvent('chat.changed', { queueId: 'queue', revision: 4 }), true);
+  assert.equal(replacement.sent.at(-1).epoch, 'epoch-2');
+  assert.equal(s.socket.sent.some(packet => packet.data?.revision === 4), false);
+  let immediate = 0;
+  const removeImmediate = s.transport.onConnected(() => { immediate++; throw new Error('observer failed'); });
+  assert.equal(immediate, 1); removeImmediate(); unsubscribe();
+  await s.transport.reconnect(); const third = FakeSocket.instances.at(-1);
+  await authenticate(third, 'epoch-3'); await until(() => s.transport.getStatus().epoch === 'epoch-3');
+  assert.deepEqual(connected, ['epoch-1', 'epoch-2']);
+});

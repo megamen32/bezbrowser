@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BezBrowser — чат с браузером</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <main id="app">
+    <header class="topbar">
+      <a class="brand" href="options.html" target="_blank" title="Настройки подключения"><span class="brand-mark" aria-hidden="true">b.</span><span>bezbrowser</span></a>
+      <span id="connection" class="connection" role="status">Подключение…</span>
+      <button id="settings" class="icon-button" type="button" title="Настройки чата" aria-label="Настройки чата">⚙</button>
+    </header>
+    <section class="tab-card" aria-label="Текущая вкладка">
+      <span class="eyebrow">РАБОЧАЯ ВКЛАДКА</span>
+      <button id="current-tab" class="tab-title" type="button" title="Перейти к вкладке">Выберите вкладку</button>
+      <p id="current-url" class="muted truncate">Откройте страницу в браузере</p>
+      <div class="tab-actions">
+        <button id="pause" class="small-button" type="button">Приостановить</button>
+        <button id="open-chat" class="small-button" type="button">Открыть чат во вкладке</button>
+      </div>
+    </section>
+    <div id="paused-notice" class="notice pause-notice" hidden>Управление остановлено. Вы можете работать со страницей самостоятельно.</div>
+    <section id="messages" class="messages" aria-label="История чата" aria-live="polite" aria-relevant="additions">
+      <div class="empty-state"><span class="empty-mark" aria-hidden="true">b.</span><h1>Работаем со страницей</h1><p>Задайте вопрос или поручите задачу. Прикрепите выделение, страницу или несколько вкладок.</p></div>
+    </section>
+    <section class="composer-area" aria-label="Новое сообщение">
+      <div id="attachments" class="attachments" aria-label="Прикреплённый контекст"></div>
+      <div class="context-actions">
+        <button id="attach-selection" type="button" class="chip-button" title="Прочитать выделение на рабочей вкладке">Выделение</button>
+        <button id="attach-page" type="button" class="chip-button" title="Прикрепить текст рабочей страницы">Страница</button>
+        <button id="attach-tabs" type="button" class="chip-button" title="Выбрать несколько вкладок">@ Вкладки</button>
+        <button id="camera" type="button" class="chip-button" title="Снять фото камерой">Камера</button>
+      </div>
+      <form id="composer">
+        <label for="prompt" class="sr-only">Сообщение</label>
+        <textarea id="prompt" rows="3" maxlength="20000" placeholder="Что сделать на этой странице?" required></textarea>
+        <div class="composer-footer">
+          <label class="mode-label" for="mode"><span class="sr-only">Канал ответа</span><select id="mode"><option value="agent">Подключённый агент</option><option value="direct">Мой AI провайдер</option></select></label>
+          <button id="dictate" class="icon-button" type="button" title="Диктовка через распознавание речи браузера" aria-label="Начать диктовку">◉</button>
+          <button id="send" class="send-button" type="submit" aria-label="Отправить сообщение">Отправить <span aria-hidden="true">↑</span></button>
+        </div>
+      </form>
+      <p id="feedback" class="feedback" role="status">Enter — отправить · Shift+Enter — новая строка</p>
+    </section>
+    <footer class="bottom-bar"><button id="export-chat" type="button">Сохранить историю</button><button id="clear-chat" type="button">Очистить чат</button><a href="options.html" target="_blank">Подключение</a></footer>
+  </main>
+  <dialog id="tabs-dialog" aria-labelledby="tabs-title">
+    <div class="dialog-header"><h2 id="tabs-title">Прикрепить вкладки</h2><button class="icon-button" data-close="tabs-dialog" type="button" aria-label="Закрыть">×</button></div>
+    <label class="sr-only" for="tab-search">Поиск по названию или адресу</label>
+    <input id="tab-search" type="search" placeholder="Название или адрес" autocomplete="off">
+    <div id="tab-results" class="tab-results"></div>
+    <p class="muted">До 10 вкладок. Названия и адреса будут переданы вместе с сообщением.</p>
+    <button id="use-tabs" class="primary-button" type="button">Прикрепить выбранные</button>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-header"><h2 id="settings-title">AI провайдер</h2><button class="icon-button" data-close="settings-dialog" type="button" aria-label="Закрыть">×</button></div>
+    <p class="muted">Необязательно. Подключите совместимый с OpenAI chat/completions API для ответов прямо в панели. Подключённый MCP агент использует свою модель.</p>
+    <form id="provider-form">
+      <label>Полный URL endpoint<input id="provider-url" type="url" placeholder="https://your-provider.example/v1/chat/completions" maxlength="2048"></label>
+      <label>Модель<input id="provider-model" type="text" placeholder="Имя модели у провайдера" maxlength="256" autocomplete="off"></label>
+      <label>API token<input id="provider-token" type="password" placeholder="Хранится только в этом профиле" maxlength="8192" autocomplete="new-password"></label>
+      <p id="token-state" class="muted"></p>
+      <label class="checkbox-label"><input id="clear-token" type="checkbox">Удалить сохранённый ключ</label>
+      <label class="checkbox-label"><input id="provider-enabled" type="checkbox" checked>Включить прямые ответы</label>
+      <p class="muted">При отправке провайдер получит сообщение, историю этого чата и выбранный вами контекст. Ключ не передаётся MCP агенту.</p>
+      <p id="provider-error" class="feedback error" role="alert"></p>
+      <button class="primary-button" type="submit">Сохранить</button>
+    </form>
+  </dialog>
+  <dialog id="camera-dialog" aria-labelledby="camera-title">
+    <div class="dialog-header"><h2 id="camera-title">Снимок камерой</h2><button class="icon-button" data-close="camera-dialog" type="button" aria-label="Закрыть">×</button></div>
+    <video id="camera-preview" autoplay muted playsinline></video>
+    <p class="muted">Снимок будет прикреплён к следующему сообщению. Камера выключится после снимка или закрытия окна.</p>
+    <p id="camera-error" class="feedback error" role="alert"></p>
+    <button id="camera-capture" class="primary-button" type="button" disabled>Прикрепить снимок</button>
+  </dialog>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

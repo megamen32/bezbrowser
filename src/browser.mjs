@@ -5,6 +5,11 @@ import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
 
 import { definitions } from './browser-tools.mjs';
+import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
+import {FEATURE_TOOL_OPERATIONS,featureOperationMutates} from './feature-tools.mjs';
+import {contentOperation} from './content-tools.mjs';
+import {CONTROL_TOOL_OPERATIONS} from './control-tools.mjs';
+import {createChatResources} from './chat-resources.mjs';
 
 
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
@@ -137,6 +142,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // Visual session membership lives only for the current browser connection.
   // LeaseStore remains authoritative for fences, expiry and access.
   const tabSessions = new Map();
+  // Session tab provenance is kept only for this observed browser connection.
+  // It is never restored against potentially reused Chrome tab IDs after restart.
+  const sessionTabs = new Map();
   function publishLease(connection, lease, session) {
     let tabs = tabSessions.get(connection.browserId);
     if (!tabs) {
@@ -146,18 +154,32 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     const existing = tabs.get(lease.tabId);
     if (existing?.fence === lease.fence) session = existing.session;
     tabs.set(lease.tabId, { fence: lease.fence, session });
+    const key=`${connection.browserId}:${lease.tabId}`;
+    const principal=store.row(connection.browserId,lease.tabId)?.principal;
+    const old=sessionTabs.get(key);
+    if(!old||old.principal!==principal||old.sessionId!==session.sessionId)sessionTabs.set(key,{browserId:connection.browserId,tabId:lease.tabId,principal,sessionId:session.sessionId,created:false,status:'user'});
     bridge.setLease(connection.browserId, lease, session.sessionGroup);
     return session.sessionId;
   }
   function forgetTab(browserId, tabId) {
     tabSessions.get(browserId)?.delete(tabId);
+    sessionTabs.delete(`${browserId}:${tabId}`);
     store.revokeTab(browserId, tabId);
   }
   bridge.on('disconnected', connection => {
     tabSessions.delete(connection.browserId);
+    for (const [key,record] of sessionTabs) if(record.browserId===connection.browserId) sessionTabs.delete(key);
     store.revokeBrowser(connection.browserId);
   });
   bridge.on('browserEvent', event => {
+    if(event.event==='ui.control'&&event.data?.action==='pause'&&event.data?.reason!=='handoff'){
+      const tabId=event.data.tabId;
+      if(Number.isSafeInteger(tabId)){
+        const previous=store.row(event.browserId,tabId);
+        store.revokeTab(event.browserId,tabId);
+        if(previous)try{bridge.setLease(event.browserId,{tabId,leaseId:previous.lease_id,fence:previous.fence+1,expiresAt:0});}catch{}
+      }
+    }
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -249,7 +271,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     const timeoutMs = options.timeoutMs ?? args.timeoutMs ?? requestTimeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) fail('INVALID_TIMEOUT', 'timeoutMs must be a positive integer.');
-    const work = bridge.command({ browserId: connection.browserId, operation, args, lease, sessionGroup: options.sessionGroup,
+    const trustedGroup=options.sessionGroup??(lease?tabSessions.get(connection.browserId)?.get(lease.tabId)?.session.sessionGroup:undefined);
+    const work = bridge.command({ browserId: connection.browserId, operation, args, lease, sessionGroup: trustedGroup,
       signal: context.signal, principal, taskId: context.taskId, requestId, requestHash, timeoutMs });
     inFlight.set(flightKey, work);
     try { return await work; } finally { if (inFlight.get(flightKey) === work) inFlight.delete(flightKey); }
@@ -348,6 +371,76 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       }
     }
     const connection = bridge.resolve(args.browserId);
+    const extendedOperation=DOM_TOOL_OPERATIONS[name]??FEATURE_TOOL_OPERATIONS[name]??contentOperation(name,args)??CONTROL_TOOL_OPERATIONS[name];
+    if(extendedOperation){
+      const operationArgs={...args};for(const key of ['browserId','leaseId','requestId'])delete operationArgs[key];
+      if(extendedOperation==='chat.manage'){
+        const action=args.action??'poll';
+        if(!['poll','claim','get','reply','cancel'].includes(action))fail('INVALID_ACTION','Unknown chat action.');
+        if(action==='poll'||action==='get')return bridge.command({browserId:connection.browserId,operation:`chat.${action}`,
+          args:{...operationArgs,agentId:caller(context)},principal:caller(context),signal:context.signal,
+          timeoutMs:args.timeoutMs??requestTimeoutMs,recordReceipt:false});
+        return dispatch(connection,`chat.${action}`,{...operationArgs,agentId:caller(context)},context,undefined,{requestId:args.requestId??context.requestId,timeoutMs:args.timeoutMs});
+      }
+      if(extendedOperation==='policy.manage')return profileOperation(connection.browserId,()=>dispatch(connection,extendedOperation,operationArgs,context,undefined,{requestId:args.requestId??context.requestId,timeoutMs:args.timeoutMs}),{waitForTabs:false});
+      // A page command may be waiting inside alert/confirm/prompt. The exact
+      // same owner's dialog control must not wait behind that command.
+      if(extendedOperation==='dialogs.get'||extendedOperation==='dialogs.handle'){
+        const run=()=>{const lease=leaseFor(connection,args,context);return dispatch(connection,extendedOperation,operationArgs,context,lease,{requestId:args.requestId??context.requestId,timeoutMs:args.timeoutMs});};
+        return extendedOperation==='dialogs.handle'?enqueue(`${connection.browserId}:dialog:${args.tabId}`,run):run();
+      }
+      if(extendedOperation.startsWith('browser.')){
+        // A profile mutation must not silently take a tab away from another agent.
+        if(featureOperationMutates(extendedOperation,args)){
+          const others=store.list(connection.browserId).filter(lease=>!store.owned(connection.browserId,lease.tabId,caller(context)));
+          if(others.length&&['browser.windows','browser.groups','browser.sessions'].includes(extendedOperation))
+            fail('PROFILE_BUSY','Another agent owns tabs in this profile. Release those leases before browser organization.',{tabs:others.map(l=>l.tabId)});
+        }
+        return profileOperation(connection.browserId,()=>dispatch(connection,extendedOperation,operationArgs,context,undefined,{requestId:args.requestId??context.requestId,timeoutMs:args.timeoutMs}),{waitForTabs:featureOperationMutates(extendedOperation,args)});
+      }
+      if(extendedOperation==='session.resume'){
+        const old=sessionTabs.get(`${connection.browserId}:${args.tabId}`);
+        if(old?.principal===caller(context)&&old.sessionId)args.sessionId=old.sessionId;
+      }
+      const result=await withLease(connection,args,context,extendedOperation,operationArgs);
+      if(extendedOperation==='session.mark'){
+        const membership=tabSessions.get(connection.browserId)?.get(args.tabId);
+        const old=sessionTabs.get(`${connection.browserId}:${args.tabId}`);
+        sessionTabs.set(`${connection.browserId}:${args.tabId}`,{...old,browserId:connection.browserId,tabId:args.tabId,principal:caller(context),sessionId:membership?.session.sessionId,created:old?.created??false,status:args.status});
+      }
+      if(extendedOperation==='session.takeover'){
+        const own=store.owned(connection.browserId,args.tabId,caller(context));
+        const old=sessionTabs.get(`${connection.browserId}:${args.tabId}`)??{};
+        const membership=tabSessions.get(connection.browserId)?.get(args.tabId);
+        sessionTabs.set(`${connection.browserId}:${args.tabId}`,{...old,browserId:connection.browserId,tabId:args.tabId,principal:caller(context),sessionId:membership?.session.sessionId,status:'handoff'});
+        if(own){const released=store.release({...own,browserId:connection.browserId,principal:caller(context)});bridge.setLease(connection.browserId,released);}
+      }
+      return result;
+    }
+    if(name==='browser_session_finalize'){
+      const finalizeId=args.requestId??context.requestId??randomUUID();
+      const entries=[...sessionTabs.values()].filter(r=>r.browserId===connection.browserId&&r.principal===caller(context)&&r.sessionId===args.sessionId);
+      const results=[];
+      for(const entry of entries){
+        const own=store.owned(connection.browserId,entry.tabId,caller(context));
+        if(!own){results.push({tabId:entry.tabId,status:entry.status==='handoff'?'handoff':'not_owned'});continue;}
+        try{
+          if(entry.status==='handoff'){
+            const released=store.release({...own,browserId:connection.browserId,principal:caller(context)});bridge.setLease(connection.browserId,released);
+            tabSessions.get(connection.browserId)?.delete(entry.tabId);results.push({tabId:entry.tabId,status:'handoff'});continue;
+          }
+          if(entry.created&&entry.status!=='deliverable'&&entry.status!=='user'){
+            await withLease(connection,{...own,requestId:`${finalizeId}:close:${entry.tabId}`,timeoutMs:args.timeoutMs},context,'tabs.close',{});
+            forgetTab(connection.browserId,entry.tabId);results.push({tabId:entry.tabId,status:'closed'});
+          }else{
+            const released=store.release({...own,browserId:connection.browserId,principal:caller(context)});bridge.setLease(connection.browserId,released);
+            tabSessions.get(connection.browserId)?.delete(entry.tabId);sessionTabs.delete(`${connection.browserId}:${entry.tabId}`);
+            results.push({tabId:entry.tabId,status:entry.status==='deliverable'?'deliverable':'released'});
+          }
+        }catch(error){results.push({tabId:entry.tabId,status:'error',error:{code:error.code,message:error.message}});}
+      }
+      return {sessionId:args.sessionId,tabs:results};
+    }
     if (name === 'browser_extensions' && args.action === 'uninstall'
       && extensions.descriptors().profiles.some(profile => profile.browserId === connection.browserId))
       return extensions.call('uninstall', { ...args, browserId: connection.browserId }, context);
@@ -373,7 +466,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         });
         const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context) });
         const session = tabSession(args, context, context.requestId ?? randomUUID());
-        return { ...lease, sessionId: publishLease(connection, lease, session) };
+        const sessionId=publishLease(connection,lease,session);
+        if(!sessionTabs.has(`${connection.browserId}:${args.tabId}`))sessionTabs.set(`${connection.browserId}:${args.tabId}`,{browserId:connection.browserId,tabId:args.tabId,principal:caller(context),sessionId,created:false,status:'user'});
+        return { ...lease, sessionId };
       }, { waitForTabs: false, timeoutMs, signal: context.signal });
     }
 
@@ -413,7 +508,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
           fail('LEASE_LOST', 'This tab was previously created and its lease has ended or changed. Claim it explicitly to resume.', { tabId });
         }
         const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs });
+        const priorTab=sessionTabs.get(`${connection.browserId}:${tabId}`);
         const activeSession = publishLease(connection, lease, { sessionId, sessionGroup });
+        sessionTabs.set(`${connection.browserId}:${tabId}`,{browserId:connection.browserId,tabId,principal:caller(context),sessionId:activeSession,created:true,status:replay&&priorTab?.status?priorTab.status:'temporary'});
         return { browserId: connection.browserId, tab: result, lease, sessionId: activeSession };
       });
       if (action === 'update') return withLease(connection, args, context, 'tabs.update', { update: args.update || { ...(args.url ? { url: args.url } : {}), ...(args.active !== undefined ? { active: args.active } : {}) } });
@@ -486,6 +583,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     return result;
   }
 
-  return { bridge, store, extensions, toolDefinitions: () => definitions, callTool,
+  return { bridge, store, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
     async close() { await extensions.close(); await bridge.close(); store.close(); } };
 }

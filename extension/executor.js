@@ -1,13 +1,21 @@
 import { ExecutorError } from './common.js';
 import { cursorExpression } from './cursor.js';
+import {createDomAutomation,DOM_OPERATIONS} from './dom-automation.js';
+import {createBrowserFeatures,TAB_FEATURE_OPERATIONS,PROFILE_FEATURE_OPERATIONS} from './browser-features.js';
+import {createContentAdapters,CONTENT_OPERATIONS} from './content-adapters.js';
+import {createSessionControl,CONTROL_TAB_OPERATIONS} from './session-control.js';
+import {createSitePolicy} from './site-policy.js';
+import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 const TAB_OPERATIONS = new Set([
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
   'navigate', 'click', 'type', 'key',
+  ...DOM_OPERATIONS,...TAB_FEATURE_OPERATIONS,...CONTENT_OPERATIONS,...CONTROL_TAB_OPERATIONS,
 ]);
-const PROFILE_MUTATIONS = new Set(['tabs.create', 'extensions.enable', 'extensions.uninstall']);
+const PROFILE_MUTATIONS = new Set(['tabs.create', 'extensions.enable', 'extensions.uninstall',...PROFILE_FEATURE_OPERATIONS,...CHAT_OPERATIONS,'policy.manage']);
+const DIALOG_CONTROL = new Set(['dialogs.get','dialogs.handle']);
 const BUTTONS = { left: 1, right: 2, middle: 4, back: 8, forward: 16 };
 
 function fail(code, message, details) { throw new ExecutorError(code, message, details); }
@@ -82,17 +90,34 @@ export function createExecutor({ chrome, now = Date.now,
   setTimeout = globalThis.setTimeout.bind(globalThis),
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
   recoveryTimeoutMs = 5000,
+  inputCleanupTimeoutMs = 1000,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
   const attached = new Set();
+  const attachments = new Map();
   const focusInitialized = new Set();
+  const pageInitialized = new Set();
   const heldInputs = new Map();
+  const inputOwners = new WeakMap();
+  const inputReleases = new WeakMap();
   const runners = new Map();
   const runningTabs = new Map();
   const recoveries = new Map();
+  const leaseTimers = new Map();
   let latestConnection;
   let disposed = false;
+  const host={chrome,cdp,evaluate,guard,now,emit,keyDescription,dispatchKey,rememberInput,releaseInput,
+    checkFrame:(command,connection,frame)=>policy.checkFrame?.(command,connection,frame)};
+  const dom=createDomAutomation(host);
+  const features=createBrowserFeatures(host);
+  const content=createContentAdapters(host);
+  const control=createSessionControl(host);
+  const ui=createUserInterfaceBridge(host);
+  const policy=createSitePolicy({chrome,now,emit:(event,data)=>{
+    if(event==='ui.control'&&data.action==='pause'&&data.reason!=='handoff')interrupt(runningTabs.get(data.tabId),'USER_PAUSED','The user paused this tab.');
+    emit(event,data);
+  }});
 
   function groupUpdate(work) {
     void work.catch(error => emit('tab.group.error', { message: error.message }));
@@ -102,14 +127,19 @@ export function createExecutor({ chrome, now = Date.now,
     const connection = latestConnection;
     if (connection?.isActive()) connection.emit(event, data);
   }
-  const onDebuggerEvent = (source, method, params) => emit('cdp', {
+  const onDebuggerEvent = (source, method, params) => {
+    dom.onEvent?.(source,method,params);features.onEvent?.(source,method,params);content.onEvent?.(source,method,params);
+    emit('cdp', {
     ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
     ...(source.sessionId !== undefined ? { sessionId: source.sessionId } : {}),
     method, params,
-  });
+    });
+  };
   const onDetach = (source, reason) => {
+    dom.forgetTab?.(source.tabId);features.forgetTab?.(source.tabId);content.forgetTab?.(source.tabId);control.forgetTab?.(source.tabId);
     attached.delete(source.tabId);
     focusInitialized.delete(source.tabId);
+    pageInitialized.delete(source.tabId);
     heldInputs.delete(source.tabId);
     const recovery = recoveries.get(source.tabId);
     if (recovery) completeRecovery(recovery);
@@ -119,26 +149,34 @@ export function createExecutor({ chrome, now = Date.now,
   };
   const onCreated = tab => groupUpdate(rememberNativeChild(chrome, tab));
   const onRemoved = (id, info) => {
+    dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
     attached.delete(id);
     focusInitialized.delete(id);
+    pageInitialized.delete(id);
     heldInputs.delete(id);
     const recovery = recoveries.get(id);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(id);
     if (runner?.pendingNative) interrupt(runner, 'TAB_CLOSED', 'The tab was closed.', true);
     latestConnection?.leases.delete(id);
+    clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
+    void policy.forgetTab(id).catch(()=>{});
     groupUpdate(removeLeaseTab(chrome, id));
     emit('tab.closed', { tabId: id, ...info });
   };
   const onReplaced = (addedTabId, removedTabId) => {
+    dom.forgetTab?.(removedTabId);features.forgetTab?.(removedTabId);content.forgetTab?.(removedTabId);control.forgetTab?.(removedTabId);
     attached.delete(removedTabId);
     focusInitialized.delete(removedTabId);
+    pageInitialized.delete(removedTabId);
     heldInputs.delete(removedTabId);
     const recovery = recoveries.get(removedTabId);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(removedTabId);
     if (runner?.pendingNative) interrupt(runner, 'TAB_REPLACED', 'Chrome replaced the tab.', true);
     latestConnection?.leases.delete(removedTabId);
+    clearTimeout(leaseTimers.get(removedTabId));leaseTimers.delete(removedTabId);
+    void policy.forgetTab(removedTabId).catch(()=>{});
     groupUpdate(removeLeaseTab(chrome, removedTabId, addedTabId));
     emit('tab.replaced', { addedTabId, removedTabId });
   };
@@ -163,13 +201,14 @@ export function createExecutor({ chrome, now = Date.now,
     recoveries.delete(recovery.tabId);
     attached.delete(recovery.tabId);
     focusInitialized.delete(recovery.tabId);
+    pageInitialized.delete(recovery.tabId);
     heldInputs.delete(recovery.tabId);
     recovery.resolve({ detached: true });
   }
 
   function beginRecovery(runner) {
     const id = runner.command.args.tabId;
-    if (runningTabs.get(id) !== runner || runner.recovery) return;
+    if ((runningTabs.get(id) !== runner&&attachments.get(id)?.runner!==runner) || runner.recovery) return;
     let resolve;
     const done = new Promise(yes => { resolve = yes; });
     const recovery = { tabId: id, runner, done, resolve };
@@ -198,12 +237,22 @@ export function createExecutor({ chrome, now = Date.now,
         { outcomeUnknown: true, reason: code, commandId: runner.command.id })
       : new ExecutorError(code, message);
     if (!alreadyDetached && runner.pendingNative) beginRecovery(runner);
+    else if (!alreadyDetached && runningTabs.get(runner.command.args?.tabId) === runner) {
+      // A duration/delay between accepted input calls has no pending native call
+      // to detach. Release this runner's inputs promptly rather than waiting for
+      // that delay to finish. An out-of-band dialog runner never owns these.
+      const values = (heldInputs.get(runner.command.args.tabId) ?? []).filter(value => inputOwners.get(value) === runner);
+      if (values.length) runner.inputCleanup = Promise.allSettled(values.map(value => releaseInput(runner.command, runner.connection, value)));
+    }
     runner.abort(runner.error);
   }
 
   function disconnect(connection) {
     if (!connection || connection.disconnected) return;
     connection.disconnected = true;
+    for(const timer of leaseTimers.values())clearTimeout(timer);leaseTimers.clear();
+    for(const id of connection.leases.keys()){dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);}
+    void policy.clear().catch(()=>{});
     groupUpdate(cleanupClosedEpoch(chrome, connection.epoch));
     for (const runner of connection.runners.values()) {
       interrupt(runner, 'STALE_EPOCH', 'The browser connection ended.');
@@ -227,14 +276,31 @@ export function createExecutor({ chrome, now = Date.now,
     if (previous && (lease.fence < previous.fence ||
       (lease.fence === previous.fence && (lease.leaseId !== previous.leaseId ||
         (previous.expiresAt === 0 && lease.expiresAt !== 0))))) return false;
-    connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt });
+    if(previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now())){
+      dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
+    }
+    clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
+    connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt,
+      ...(sessionGroup?{sessionGroup}:previous?.sessionGroup?{sessionGroup:previous.sessionGroup}:{}) });
+    void policy.lease(lease).catch(error=>emit('policy.error',{message:error.message}));
+    if(lease.expiresAt>now()){
+      const expire=()=>{
+        const current=connection.leases.get(id);
+        if(current?.fence!==lease.fence||current.leaseId!==lease.leaseId)return;
+        const remaining=current.expiresAt-now();
+        if(remaining>0){const timer=setTimeout(expire,Math.min(remaining,2147483647));timer?.unref?.();leaseTimers.set(id,timer);return;}
+        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
+        void policy.lease({...current,expiresAt:0}).catch(()=>{});
+      };
+      const timer=setTimeout(expire,Math.min(lease.expiresAt-now(),2147483647));timer?.unref?.();leaseTimers.set(id,timer);
+    }
     groupUpdate(applyGroupLease(chrome, connection.epoch, lease, sessionGroup, now));
     return true;
   }
 
   function guard(command, connection, leased, { cleanup = false } = {}) {
     const runner = runners.get(command);
-    if (runner?.error) throw runner.error;
+    if (!cleanup && runner?.error) throw runner.error;
     if (disposed || connection.disconnected || connection !== latestConnection || !connection.isActive() || command.epoch !== connection.epoch) {
       fail('STALE_EPOCH', 'This command belongs to an inactive browser connection.');
     }
@@ -243,6 +309,7 @@ export function createExecutor({ chrome, now = Date.now,
         (!Number.isFinite(command.deadline) || command.deadline <= now())) {
       fail('DEADLINE_EXCEEDED', 'The command deadline has elapsed.');
     }
+    if(!cleanup)policy.checkPaused?.(command);
     if (leased) {
       const id = tabId(command.args?.tabId);
       const lease = command.lease;
@@ -258,6 +325,47 @@ export function createExecutor({ chrome, now = Date.now,
   async function debuggerCall(command, connection, invoke, { cleanup = false } = {}) {
     guard(command, connection, true, { cleanup });
     const runner = runners.get(command);
+    if (cleanup) {
+      const id = command.args.tabId;
+      if (!runner || runningTabs.get(id) !== runner || runner.recovery || recoveries.has(id) || !attached.has(id)) {
+        throw runner?.error ?? new ExecutorError('INPUT_CLEANUP_UNAVAILABLE', 'The original input session is no longer available.');
+      }
+      const pending = { cleanup: true };
+      runner.pendingNative = pending; runner.dispatched = true;
+      const alreadyInterrupted = Boolean(runner.error);
+      // mouseReleased/keyUp are also the normal completion of an action. A
+      // click handler can open a prompt and hold that call until the agent
+      // responds through out-of-band dialog control. Only an already cancelled
+      // runner uses the short emergency cleanup deadline.
+      const waitMs = alreadyInterrupted
+        ? Math.max(1, Math.min(Number(inputCleanupTimeoutMs) || 1000, 5000))
+        : command.deadline === undefined ? 30000 : Math.max(1, Math.min(command.deadline - now(), 2147483647));
+      const timeoutReason = !alreadyInterrupted && command.deadline !== undefined
+        ? 'DEADLINE_EXCEEDED' : 'INPUT_CLEANUP_TIMEOUT';
+      let timer;
+      try {
+        const native = Promise.resolve(invoke());
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            if (!runner.error) interrupt(runner, timeoutReason, 'Chrome did not release held input before the operation deadline.');
+            else beginRecovery(runner);
+            reject(runner.error);
+          }, waitMs);
+        });
+        // A pre-existing cancellation is the reason for this release. Racing it
+        // again would abandon the accepted cleanup call immediately. A *new*
+        // cancellation can still recover an otherwise normal pending release.
+        const waits = [native, timeout];
+        if (!alreadyInterrupted) waits.push(runner.aborted.then(error => { throw error; }));
+        const result = await Promise.race(waits);
+        guard(command, connection, true, { cleanup: true });
+        if (runner.recovery) throw runner.error ?? new ExecutorError('INPUT_CLEANUP_UNAVAILABLE', 'Input session entered recovery.');
+        return result;
+      } finally {
+        clearTimeout(timer);
+        if (runner.pendingNative === pending) runner.pendingNative = undefined;
+      }
+    }
     const pending = {};
     runner.pendingNative = pending;
     runner.dispatched = true;
@@ -279,24 +387,33 @@ export function createExecutor({ chrome, now = Date.now,
   async function attach(command, connection) {
     guard(command, connection, true);
     const id = command.args.tabId;
-    if (!attached.has(id)) {
-      await debuggerCall(command, connection, () => chrome.debugger.attach({ tabId: id }, '1.3'));
-      attached.add(id);
-    }
-    // A lease handoff, disconnect or cancellation may have happened during attach.
-    guard(command, connection, true);
-    if (!focusInitialized.has(id)) {
-      // Keep this target rendering before input. Chromium's ForceRedraw path can
-      // otherwise stall background screenshots after input. This emulates page
-      // focus; it does not select a browser tab or focus a browser window.
-      await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
-        { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
-      focusInitialized.add(id);
+    const shared=attachments.get(id);
+    if(shared){await shared.promise;guard(command,connection,true);return;}
+    const work={runner:runners.get(command)};attachments.set(id,work);
+    work.promise=(async()=>{
+      if (!attached.has(id)) {
+        await debuggerCall(command, connection, () => chrome.debugger.attach({ tabId: id }, '1.3'));
+        attached.add(id);
+      }
+      // Only initialization is shared with out-of-band dialog control; a page
+      // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
-    }
+      if (!focusInitialized.has(id)) {
+        await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
+          { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
+        focusInitialized.add(id);guard(command,connection,true);
+      }
+      if(!pageInitialized.has(id)){
+        await debuggerCall(command,connection,()=>chrome.debugger.sendCommand({tabId:id},'Page.enable',{}));
+        pageInitialized.add(id);guard(command,connection,true);
+      }
+    })();
+    try{await work.promise;guard(command,connection,true);}
+    finally{if(attachments.get(id)===work)attachments.delete(id);}
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {
+    if(!cleanup)await policy.check(command,connection);
     if (!cleanup) await attach(command, connection);
     guard(command, connection, true, { cleanup });
     const target = { tabId: command.args.tabId, ...(sessionId ? { sessionId } : {}) };
@@ -336,6 +453,7 @@ export function createExecutor({ chrome, now = Date.now,
     const id = command.args.tabId;
     const values = heldInputs.get(id) ?? [];
     values.push(value); heldInputs.set(id, values);
+    inputOwners.set(value, runners.get(command));
   }
   function forgetInput(id, value) {
     const values = heldInputs.get(id);
@@ -344,10 +462,31 @@ export function createExecutor({ chrome, now = Date.now,
     if (index !== -1) values.splice(index, 1);
     if (!values.length) heldInputs.delete(id);
   }
-  async function releaseInput(command, connection, value) {
+  function releaseInput(command, connection, value) {
     // Cleanup is allowed after cooperative cancellation, but never after lease loss.
-    await cdp(command, connection, value.method, value.params, { cleanup: true });
-    forgetInput(command.args.tabId, value);
+    const previous = inputReleases.get(value);
+    if (previous) return previous;
+    const id = command.args.tabId;
+    if (!(heldInputs.get(id) ?? []).includes(value)) return Promise.resolve();
+    // Install the promise before dispatch: interrupt() and the original finally
+    // can converge on this release, but must never send it twice.
+    const work = Promise.resolve().then(async () => {
+      try {
+        await cdp(command, connection, value.method, value.params, { cleanup: true });
+        forgetInput(id, value);
+      } catch (error) {
+        const runner = runners.get(command);
+        if (runner && runningTabs.get(id) === runner && (heldInputs.get(id) ?? []).includes(value)) {
+          // On lease/epoch loss no release is dispatched. Detach the old runner
+          // while it still owns the tab queue, before a replacement can attach.
+          runner.error ??= error;
+          beginRecovery(runner);
+        }
+        throw error;
+      }
+    });
+    inputReleases.set(value, work);
+    return work;
   }
   async function resetHeldInputs(command, connection) {
     for (const value of [...(heldInputs.get(command.args.tabId) ?? [])]) {
@@ -370,7 +509,16 @@ export function createExecutor({ chrome, now = Date.now,
     const leased = TAB_OPERATIONS.has(command.operation);
     // This check runs AFTER the tab queue, immediately before execution.
     guard(command, connection, leased);
-    if (leased) await resetHeldInputs(command, connection);
+    await policy.check(command,connection);
+    if(command.operation!=='policy.manage')await policy.settle?.();
+    if(leased){features.prepare?.(command,connection);await features.settle?.(args.tabId);}
+    if (leased&&!DIALOG_CONTROL.has(command.operation)) await resetHeldInputs(command, connection);
+    const module=DOM_OPERATIONS.has(command.operation)?dom:
+      TAB_FEATURE_OPERATIONS.has(command.operation)||PROFILE_FEATURE_OPERATIONS.has(command.operation)?features:
+      CONTENT_OPERATIONS.has(command.operation)?content:CONTROL_TAB_OPERATIONS.has(command.operation)?control:
+      CHAT_OPERATIONS.has(command.operation)?ui:undefined;
+    if(module){const value=await module.run(command,connection);guard(command,connection,leased);return value??null;}
+    if(command.operation==='policy.manage'){const value=await policy.manage(args);guard(command,connection,false);return value;}
     let result;
     switch (command.operation) {
       case 'status':
@@ -432,15 +580,31 @@ export function createExecutor({ chrome, now = Date.now,
       }
       case 'screenshot': {
         const params = { format: args.format ?? 'png', fromSurface: true,
-          captureBeyondViewport: Boolean(args.fullPage),
+          captureBeyondViewport: Boolean(args.fullPage||args.clip),
           ...(args.quality !== undefined ? { quality: args.quality } : {}) };
-        if (args.fullPage) {
+        if(args.clip){
+          const c=args.clip;
+          if(!['x','y','width','height'].every(k=>Number.isFinite(c[k]))||c.x<0||c.y<0||c.width<=0||c.height<=0||c.scale!==undefined&&(!Number.isFinite(c.scale)||c.scale<=0||c.scale>4))fail('INVALID_CLIP','Screenshot clip needs nonnegative x/y and positive width/height/scale.');
+          params.clip={x:c.x,y:c.y,width:c.width,height:c.height,scale:c.scale??1};
+        }else if (args.fullPage) {
           const metrics = await cdp(command, connection, 'Page.getLayoutMetrics');
           const size = metrics.cssContentSize ?? metrics.contentSize;
           if (size) params.clip = { x: size.x ?? 0, y: size.y ?? 0, width: size.width, height: size.height, scale: 1 };
         }
         result = { ...(await cdp(command, connection, 'Page.captureScreenshot', params)),
           format: params.format, tabId: args.tabId };
+        if(args.scale==='css'&&typeof OffscreenCanvas!=='undefined'&&typeof createImageBitmap==='function'){
+          const ratio=await evaluate(command,connection,'devicePixelRatio');
+          const dpr=ratio.result?.value??1;
+          if(dpr!==1&&result.data){
+            const bytes=Uint8Array.from(atob(result.data),c=>c.charCodeAt(0));
+            const bitmap=await createImageBitmap(new Blob([bytes],{type:`image/${params.format}`}));
+            const canvas=new OffscreenCanvas(Math.max(1,Math.round(bitmap.width/dpr)),Math.max(1,Math.round(bitmap.height/dpr)));
+            canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();
+            const output=new Uint8Array(await(await canvas.convertToBlob({type:`image/${params.format}`,quality:(args.quality??90)/100})).arrayBuffer());
+            let binary='';for(let i=0;i<output.length;i+=32768)binary+=String.fromCharCode(...output.subarray(i,i+32768));result.data=btoa(binary);
+          }
+        }
         break;
       }
       case 'click': {
@@ -526,12 +690,22 @@ export function createExecutor({ chrome, now = Date.now,
       fail('DEBUGGER_RECOVERY_PENDING', 'Chrome has not confirmed the previous debugger detach.',
         { tabId: id, dispatched: false });
     }
+    const active = leased && runningTabs.get(id);
+    if (DIALOG_CONTROL.has(command.operation) && active &&
+        (active.connection !== connection || active.command.lease?.leaseId !== command.lease?.leaseId ||
+          active.command.lease?.fence !== command.lease?.fence)) {
+      // Out-of-band control belongs to the blocked command's exact authority.
+      // A replacement owner must not start native work that old-runner recovery
+      // could subsequently detach.
+      fail('DEBUGGER_RECOVERY_PENDING', 'The previous tab lease still has an active command.',
+        { tabId: id, dispatched: false });
+    }
     let abort;
     const aborted = new Promise(resolve => { abort = resolve; });
     const runner = { command, connection, aborted, abort, dispatched: false, finished: false };
     runners.set(command, runner);
     connection.runners.set(command.id, runner);
-    if (leased) runningTabs.set(id, runner);
+    if (leased&&!DIALOG_CONTROL.has(command.operation)) runningTabs.set(id, runner);
     function armDeadline() {
       const remaining = command.deadline - now();
       if (remaining <= 0) interrupt(runner, 'DEADLINE_EXCEEDED', 'The command deadline elapsed.');
@@ -547,6 +721,7 @@ export function createExecutor({ chrome, now = Date.now,
     finally {
       if (runner.deadlineTimer !== undefined) clearTimeout(runner.deadlineTimer);
       try {
+        if (runner.inputCleanup) await runner.inputCleanup;
         if (runner.recovery) {
           let timer;
           const recovery = await Promise.race([runner.recovery.done, new Promise(resolve => {
@@ -572,7 +747,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (!command || typeof command.id !== 'string' || !command.id) fail('INVALID_COMMAND', 'Command id is required.');
     const leased = TAB_OPERATIONS.has(command.operation);
     guard(command, connection, leased);
-    const queueKey = leased ? `tab:${tabId(command.args?.tabId)}` :
+    const queueKey = DIALOG_CONTROL.has(command.operation)?(command.operation==='dialogs.handle'?`dialog:${tabId(command.args?.tabId)}`:undefined):leased ? `tab:${tabId(command.args?.tabId)}` :
       PROFILE_MUTATIONS.has(command.operation) ? 'profile' : undefined;
     const previous = queueKey === undefined ? undefined : queues.get(queueKey);
     const result = (previous ?? Promise.resolve()).catch(() => {}).then(() => runQueued(command, connection));
@@ -587,6 +762,7 @@ export function createExecutor({ chrome, now = Date.now,
   function dispose() {
     disconnect(latestConnection);
     disposed = true;
+    dom.dispose?.();features.dispose?.();content.dispose?.();control.dispose?.();ui.dispose?.();void policy.dispose().catch(()=>{});
     chrome.debugger.onEvent.removeListener(onDebuggerEvent);
     chrome.debugger.onDetach.removeListener(onDetach);
     chrome.tabs.onCreated?.removeListener(onCreated);
