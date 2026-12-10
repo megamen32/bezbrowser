@@ -83,6 +83,27 @@ test('CDP fallback installs only after a leased tab is already attached and forw
   assert.equal(events.filter(item => item.name === 'script').length, count);
 });
 
+test('run-once emit uses its temporary registered identity and rejects unregistered bindings', async t => {
+  const events = []; let s;
+  s = setup({ sendCommand: async (_target, method, params) => {
+    if (method === 'Runtime.evaluate') s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', {
+      name: '__bezbrowserEmit:run:c-1', payload: JSON.stringify({ name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }) });
+    return { result: { value: 1 } };
+  } });
+  t.after(() => s.executor.dispose());
+  s.connection.emit = (name, data) => events.push({ name, data });
+  await s.executor.execute(s.command('script.run', { code: 'bezbrowser.emit("ready", 1)', script: 'example' }), s.connection);
+  assert.deepEqual(events.find(item => item.name === 'script').data, {
+    script: 'example', name: 'ready', data: 1, url: 'https://example.test/', ts: 2, tabId: 1 });
+  const count = events.filter(item => item.name === 'script').length;
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', {
+    name: '__bezbrowserEmit:run:missing', payload: JSON.stringify({ name: 'forged' }) });
+  assert.equal(events.filter(item => item.name === 'script').length, count);
+  assert.deepEqual(s.calls.filter(call => ['Runtime.addBinding', 'Runtime.removeBinding'].includes(call.args[1]))
+    .map(call => [call.args[1], call.args[2].name]), [
+      ['Runtime.addBinding', '__bezbrowserEmit:run:c-1'], ['Runtime.removeBinding', '__bezbrowserEmit:run:c-1']]);
+});
+
 test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {
   let identifier = 0;
   const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'

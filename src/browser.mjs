@@ -397,9 +397,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const code = args.name !== undefined ? scripts.get(args.name).code : args.code;
       if (typeof code !== 'string') fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
       if ((args.name !== undefined) === (args.code !== undefined)) fail('INVALID_SCRIPT', 'Supply exactly one of name or code.');
-      const scriptName = args.name ?? 'run-once';
-      const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(scriptName)},url:location.href,emit(name,data){globalThis.__bezbrowserEmit(JSON.stringify({script:${JSON.stringify(scriptName)},name,data,url:location.href,ts:Date.now()}))}});\n`;
-      return withLease(connection, args, context, 'script.run', { expression: `(()=>{${prelude}${code}\n})()` });
+      return withLease(connection, args, context, 'script.run', { code, script: args.name ?? 'run-once' });
     }
     const extendedOperation=DOM_TOOL_OPERATIONS[name]??FEATURE_TOOL_OPERATIONS[name]??contentOperation(name,args)??CONTROL_TOOL_OPERATIONS[name];
     if(extendedOperation){

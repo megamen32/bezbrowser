@@ -115,11 +115,10 @@ async function fixture(t, handler) {
 }
 
 test('one-time scripts use a lexical bezbrowser binding', async t => {
-  let expression;
-  const f = await fixture(t, async frame => { if (frame.operation === 'script.run') expression = frame.args.expression; return { result: { value: 1 } }; });
+  let args;
+  const f = await fixture(t, async frame => { if (frame.operation === 'script.run') args = frame.args; return { result: { value: 1 } }; });
   await f.service.callTool('browser_script_run', { tabId: 1, code: 'bezbrowser.emit("ready", 1)' }, { principal: 'a' });
-  assert.match(expression, /^\(\(\)=>\{const bezbrowser=/);
-  assert.doesNotMatch(expression, /globalThis\.bezbrowser=/);
+  assert.deepEqual(args, { tabId: 1, code: 'bezbrowser.emit("ready", 1)', script: 'run-once' });
 });
 
 test('leases use durable generations and opaque tokens, and cannot be renewed after release', () => {

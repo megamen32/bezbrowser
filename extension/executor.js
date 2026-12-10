@@ -106,6 +106,7 @@ export function createExecutor({ chrome, now = Date.now,
   const recoveries = new Map();
   const leaseTimers = new Map();
   const fallbackRegistrations = new Map();
+  const runRegistrations = new Map();
   const executionFrames = new Map();
   let fallbackScripts = [];
   let latestConnection;
@@ -141,8 +142,10 @@ export function createExecutor({ chrome, now = Date.now,
     if (method === 'Runtime.bindingCalled' && params?.name?.startsWith('__bezbrowserEmit:') && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
-        const script = params.name.slice('__bezbrowserEmit:'.length);
-        if (fallbackRegistrations.get(source.tabId)?.some(item => item.name === script) && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
+        const identity = params.name.slice('__bezbrowserEmit:'.length);
+        const script = fallbackRegistrations.get(source.tabId)?.some(item => item.name === identity) ? identity
+          : runRegistrations.get(source.tabId)?.get(identity);
+        if (script && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
           url: data.url, ts: data.ts,
           ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
           ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
@@ -627,8 +630,21 @@ export function createExecutor({ chrome, now = Date.now,
         result = await evaluate(command, connection, text(args.expression, 'expression'), args.awaitPromise ?? false);
         break;
       case 'script.run':
-        await cdp(command, connection, 'Runtime.addBinding', { name: '__bezbrowserEmit' }).catch(() => {});
-        result = await evaluate(command, connection, text(args.expression, 'expression'), true);
+        {
+          const script = text(args.script, 'script');
+          const identity = `run:${command.id}`;
+          const binding = `__bezbrowserEmit:${identity}`;
+          const registrations = runRegistrations.get(args.tabId) ?? new Map();
+          registrations.set(identity, script); runRegistrations.set(args.tabId, registrations);
+          const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
+          try {
+            await cdp(command, connection, 'Runtime.addBinding', { name: binding });
+            result = await evaluate(command, connection, `(()=>{${prelude}${text(args.code, 'code')}\n})()`, true);
+          } finally {
+            registrations.delete(identity); if (!registrations.size) runRegistrations.delete(args.tabId);
+            await cdp(command, connection, 'Runtime.removeBinding', { name: binding }, { cleanup: true }).catch(() => {});
+          }
+        }
         break;
       case 'navigate':
         result = await cdp(command, connection, 'Page.navigate', { url: text(args.url, 'url') });
