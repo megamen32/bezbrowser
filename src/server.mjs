@@ -37,6 +37,7 @@ export function normalizeConfig(input, { baseDir = process.cwd() } = {}) {
     stateDir: isAbsolute(input.stateDir) ? input.stateDir : resolve(baseDir, input.stateDir),
     mcpPath: input.mcpPath ?? '/mcp', bridgePath: input.bridgePath ?? '/bridge',
     requestTimeoutMs: input.requestTimeoutMs ?? 60000,
+    leaseTtlMs: input.leaseTtlMs ?? (process.env.BEZBROWSER_LEASE_TTL_MS === undefined ? undefined : Number(process.env.BEZBROWSER_LEASE_TTL_MS)),
     extensionProfiles: normalizeExtensionProfiles(input.extensionProfiles),
   };
 }
@@ -164,7 +165,7 @@ export async function startServer(input, { service: suppliedService, onError = e
     });
     unlock = acquireStateLock(config.stateDir);
     service = suppliedService ?? createBrowserService({ stateDir: config.stateDir, deviceKey: config.deviceKey,
-      requestTimeoutMs: config.requestTimeoutMs, extensionProfiles: config.extensionProfiles });
+      requestTimeoutMs: config.requestTimeoutMs, leaseTtlMs: config.leaseTtlMs, extensionProfiles: config.extensionProfiles });
     tasks = new TaskStore({ stateDir: config.stateDir });
     tasks.on('schedulerError', onError);
     const runtime = createMcpRuntime({ service, tasks, onError });

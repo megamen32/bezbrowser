@@ -1,5 +1,13 @@
 # bezbrowser
 
+### Durable tab leases
+
+Tab leases default to six hours (minimum one second). Set `leaseTtlMs` in the server config or `BEZBROWSER_LEASE_TTL_MS` in the environment, or supply `ttlMs` when claiming a tab. Config takes precedence over the environment; a per-claim value takes precedence over both.
+
+An idle owner can heartbeat by calling `browser_tab_claim` with the same `tabId` and `leaseId` before expiry. After losing its lease ID, the same authenticated principal can reclaim an unexpired tab by supplying the same non-empty `owner` label; this issues a new lease ID and fences the old one. `browser_tabs` list includes `leased` and `owner` on each tab to support discovery.
+
+Disconnects and server restarts do not themselves revoke leases. When a browser reconnects, leases for tabs absent from its live tab list are revoked. The extension does not currently expose a Chrome-lifetime identifier, so a restarted Chrome that reuses a tab ID cannot be distinguished from the original tab.
+
 ## Версия 0.4.2
 
 В 0.4.2 исправлены два пути установки: нативная factory использует разрешённый для `Extensions.loadUnpacked` pipe-транспорт, а обновление без перезапуска на macOS определяет единственный GUI-процесс Chrome среди процессов привязанного профиля. Дополнительный дочерний процесс больше не является самостоятельной причиной отказа. Factory проверена на настоящем Chrome 148; подробности — в [RELEASE-0.4.2](docs/RELEASE-0.4.2.md).

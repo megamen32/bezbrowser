@@ -12,11 +12,14 @@ export class BrowserError extends Error {
 export const fail = (code, message, details) => { throw new BrowserError(code, message, details); };
 const tokenEqual = (a, b) => typeof a === 'string' && typeof b === 'string' &&
   Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+export const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export class LeaseStore {
-  constructor(stateDir, { now = Date.now } = {}) {
+  constructor(stateDir, { now = Date.now, ttlMs = DEFAULT_LEASE_TTL_MS } = {}) {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.now = now;
+    this.ttlMs = ttlMs;
     this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS leases (
@@ -53,13 +56,14 @@ export class LeaseStore {
       fence: row.fence, owner: row.owner_label, expiresAt: row.expires_at, ttlMs: row.ttl_ms };
   }
 
-  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = 300000, leaseId, force = false }) {
+  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = this.ttlMs, leaseId, force = false }) {
     if (!Number.isSafeInteger(tabId) || tabId < 0) fail('INVALID_TAB', 'tabId must be a nonnegative integer.');
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     return this.transaction(() => {
       const current = this.row(browserId, tabId);
       const same = current && tokenEqual(current.lease_id, leaseId) && current.principal === principal;
-      if (current?.expires_at > this.now() && !same && !force)
+      const reclaim = current && owner && current.owner_label === owner && current.principal === principal;
+      if (current?.expires_at > this.now() && !same && !reclaim && !force)
         fail('TAB_LEASED', 'This tab has an active lease. Use its leaseId, wait for expiry, or explicitly request force:true.', this.publicLease(current, false));
       const next = {
         browser_id: browserId, tab_id: tabId,

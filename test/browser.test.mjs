@@ -131,6 +131,40 @@ test('leases use durable generations and opaque tokens, and cannot be renewed af
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
+test('default lease survives idle time, can heartbeat and be reclaimed by its owner label', () => {
+  const dir=mkdtempSync(join(tmpdir(),'bezbrowser-durable-')); let now=10000;
+  const store=new LeaseStore(dir,{now:()=>now});
+  try {
+    const a=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
+    now+=301000;
+    assert.equal(store.check({...a,principal:'p',renew:false}).leaseId,a.leaseId);
+    const heartbeat=store.acquire({browserId:'b',tabId:1,principal:'p',leaseId:a.leaseId});
+    assert.equal(heartbeat.leaseId,a.leaseId);
+    assert.ok(heartbeat.expiresAt>a.expiresAt);
+    assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'p',owner:'other'}),{code:'TAB_LEASED'});
+    assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'other',owner:'herder'}),{code:'TAB_LEASED'});
+    const reclaimed=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
+    assert.notEqual(reclaimed.leaseId,a.leaseId);
+    assert.equal(reclaimed.fence,a.fence+1);
+    assert.throws(()=>store.check({...a,principal:'p'}),{code:'LEASE_REQUIRED'});
+    assert.equal(store.acquire({browserId:'b',tabId:2,ttlMs:1000}).ttlMs,1000);
+    assert.throws(()=>store.acquire({browserId:'b',tabId:3,ttlMs:999}),{code:'INVALID_TTL'});
+  } finally {store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('reconnect reconciles live and missing tabs without dropping live leases', async t => {
+  const f=await fixture(t, async () => ({}));
+  const live=await f.service.callTool('browser_tab_claim',{tabId:1,owner:'herder'},{principal:'p'});
+  f.service.store.acquire({browserId:'test-browser',tabId:99,principal:'p',owner:'dead'});
+  await f.connect();
+  const result=await f.service.callTool('browser_tabs',{action:'list'},{principal:'p'});
+  assert.equal(result.tabs.find(tab=>tab.tabId===1).owner,'herder');
+  assert.equal(result.tabs.find(tab=>tab.tabId===1).leased,true);
+  assert.equal(result.tabs.find(tab=>tab.tabId===2).leased,false);
+  assert.equal(f.service.store.check({...live,principal:'p',renew:false}).leaseId,live.leaseId);
+  assert.equal(f.service.store.row('test-browser',99).expires_at,0);
+});
+
 test('independent tabs execute concurrently and foreign leases are rejected', async t => {
   let running=0,maximum=0;
   const f=await fixture(t,async frame=>{running++;maximum=Math.max(maximum,running);await new Promise(r=>setTimeout(r,30));running--;return {tabId:frame.args.tabId};});
@@ -166,7 +200,7 @@ test('lost response is durable unknown and never automatically replayed', async 
   const receipt=await f.service.callTool('browser_command_status',{commandId:captured.details.commandId},{principal:'a'});
   assert.equal(receipt.status,'unknown');assert.equal(actions,1);
   await f.connect();
-  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),{code:'LEASE_EXPIRED'});
+  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:lease.leaseId,expression:'sideEffect()',requestId:'exact-op'},{principal:'a'}),{code:'OUTCOME_UNKNOWN'});
   assert.equal(actions,1);
 });
 
