@@ -104,6 +104,21 @@ test('run-once emit uses its temporary registered identity and rejects unregiste
       ['Runtime.addBinding', '__bezbrowserEmit:run:c-1'], ['Runtime.removeBinding', '__bezbrowserEmit:run:c-1']]);
 });
 
+test('timed-out run-once removes its binding before debugger recovery', async t => {
+  const never = deferred();
+  const started = Date.now();
+  const s = setup({ now: () => 1000 + Date.now() - started, sendCommand: async (_target, method) =>
+    method === 'Runtime.evaluate' ? never.promise : {} });
+  t.after(() => s.executor.dispose());
+  const run = s.executor.execute(s.command('script.run', { code: 'await new Promise(()=>{})', script: 'stuck' },
+    { deadline: 1030 }), s.connection);
+  await assert.rejects(run, { code: 'OUTCOME_UNKNOWN' });
+  await until(() => s.calls.some(call => call.args[1] === 'Runtime.removeBinding'));
+  const remove = s.calls.findIndex(call => call.args[1] === 'Runtime.removeBinding');
+  const detach = s.calls.findIndex(call => call.api === 'debugger.detach');
+  assert.ok(remove >= 0 && detach > remove);
+});
+
 test('CDP fallback scopes scripts, handles wildcard ports, and is removed with the lease', async t => {
   let identifier = 0;
   const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'

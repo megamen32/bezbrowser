@@ -242,8 +242,10 @@ export function createExecutor({ chrome, now = Date.now,
     // This request belongs to the current runner, before its queue is released.
     // Chrome's detach also rejects its outstanding sendCommand requests.
     let detached;
-    try { detached = Promise.resolve(chrome.debugger.detach({ tabId: id })); }
-    catch (error) { detached = Promise.reject(error); }
+    try {
+      detached = Promise.resolve(runner.recoveryCleanup?.()).catch(() => {})
+        .then(() => chrome.debugger.detach({ tabId: id }));
+    } catch (error) { detached = Promise.reject(error); }
     void detached.then(() => completeRecovery(recovery), error => {
       if (recoveries.get(id) !== recovery) return;
       if (/Debugger is not attached|No tab with given id/i.test(error?.message ?? '')) {
@@ -639,6 +641,8 @@ export function createExecutor({ chrome, now = Date.now,
           const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
           try {
             await cdp(command, connection, 'Runtime.addBinding', { name: binding });
+            runners.get(command).recoveryCleanup = () => chrome.debugger.sendCommand(
+              { tabId: args.tabId }, 'Runtime.removeBinding', { name: binding });
             result = await evaluate(command, connection, `(()=>{${prelude}${text(args.code, 'code')}\n})()`, true);
           } finally {
             registrations.delete(identity); if (!registrations.size) runRegistrations.delete(args.tabId);
