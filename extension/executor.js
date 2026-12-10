@@ -106,6 +106,7 @@ export function createExecutor({ chrome, now = Date.now,
   const recoveries = new Map();
   const leaseTimers = new Map();
   const fallbackRegistrations = new Map();
+  const executionFrames = new Map();
   let fallbackScripts = [];
   let latestConnection;
   let disposed = false;
@@ -131,12 +132,18 @@ export function createExecutor({ chrome, now = Date.now,
   }
   const onDebuggerEvent = (source, method, params) => {
     dom.onEvent?.(source,method,params);features.onEvent?.(source,method,params);content.onEvent?.(source,method,params);
+    const contextKey = id => `${source.tabId}:${source.sessionId ?? ''}:${id}`;
+    if (method === 'Runtime.executionContextCreated' && params?.context?.id !== undefined && params.context.auxData?.frameId)
+      executionFrames.set(contextKey(params.context.id), params.context.auxData.frameId);
+    if (method === 'Runtime.executionContextDestroyed') executionFrames.delete(contextKey(params.executionContextId));
+    if (method === 'Runtime.executionContextsCleared')
+      for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:${source.sessionId ?? ''}:`)) executionFrames.delete(key);
     if (method === 'Runtime.bindingCalled' && params?.name === '__bezbrowserEmit' && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
         if (typeof data.script === 'string' && typeof data.name === 'string') emit('script', { ...data,
           ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
-          ...(params.executionContextId !== undefined ? { frameId: params.executionContextId } : {}) });
+          ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
       } catch {}
     }
     emit('cdp', { ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
@@ -149,6 +156,7 @@ export function createExecutor({ chrome, now = Date.now,
     pageInitialized.delete(source.tabId);
     heldInputs.delete(source.tabId);
     fallbackRegistrations.delete(source.tabId);
+    for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:`)) executionFrames.delete(key);
     const recovery = recoveries.get(source.tabId);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(source.tabId);
@@ -163,6 +171,7 @@ export function createExecutor({ chrome, now = Date.now,
     pageInitialized.delete(id);
     heldInputs.delete(id);
     fallbackRegistrations.delete(id);
+    for (const key of executionFrames.keys()) if (key.startsWith(`${id}:`)) executionFrames.delete(key);
     const recovery = recoveries.get(id);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(id);
@@ -180,6 +189,7 @@ export function createExecutor({ chrome, now = Date.now,
     pageInitialized.delete(removedTabId);
     heldInputs.delete(removedTabId);
     fallbackRegistrations.delete(removedTabId);
+    for (const key of executionFrames.keys()) if (key.startsWith(`${removedTabId}:`)) executionFrames.delete(key);
     const recovery = recoveries.get(removedTabId);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(removedTabId);
