@@ -1,6 +1,8 @@
 # bezbrowser
 
-## Версия 0.4.1
+## Версия 0.4.2
+
+В 0.4.2 исправлено создание нативного шаблона установки: временный Chrome запускается с разрешённым для `Extensions.loadUnpacked` pipe-транспортом. Это устраняет ошибку `Method not available` при штатном обновлении расширения. Исправление проверено на настоящем Chrome 148; подробности — в [RELEASE-0.4.2](docs/RELEASE-0.4.2.md).
 
 В 0.4.1 добавлены MCP-подписки на очередь бокового чата: события по существующему WebSocket, компактный ресурс inbox, устойчивая revision и чтение содержимого частями. Сервер не опрашивает очередь по таймеру. GPT Admin и Herder подключаются по общему контракту [CHAT-SUBSCRIPTIONS](docs/CHAT-SUBSCRIPTIONS.md).
 
@@ -10,9 +12,11 @@
 
 | Документ | Что читать |
 | --- | --- |
+| [RELEASE-0.4.2](docs/RELEASE-0.4.2.md) | Исправление нативного установщика |
+| [VERIFICATION-0.4.2](docs/VERIFICATION-0.4.2.md) | Проверки pipe-транспорта и настоящего Chrome |
 | [RELEASE-0.4.1](docs/RELEASE-0.4.1.md) | Подписки и совместимость |
 | [CHAT-SUBSCRIPTIONS](docs/CHAT-SUBSCRIPTIONS.md) | Точный контракт для GPT Admin и Herder |
-| [VERIFICATION-0.4.1](docs/VERIFICATION-0.4.1.md) | Проверки новой версии |
+| [VERIFICATION-0.4.1](docs/VERIFICATION-0.4.1.md) | Проверки подписок |
 | [RELEASE-0.4.0](docs/RELEASE-0.4.0.md) | Полный список изменений и обновление |
 | [FEATURE-MATRIX](docs/FEATURE-MATRIX.md) | Соответствие всем пунктам сравнения с Codex |
 | [DOM](docs/DOM.md) | Локаторы, refs, действия, ожидания и frames |

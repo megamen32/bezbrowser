@@ -27,8 +27,10 @@ later, matching the package engine requirement. Node.js 24 is also supported.
 ## Native procedure
 
 1. Resolve and hash the actual browser executable and extension manifest.
-2. Start that binary with a fresh private user-data directory, headless mode and a
-   loopback CDP port assigned by the operating system.
+2. Start that binary with a fresh private user-data directory, headless mode,
+   `--remote-debugging-pipe` and `--enable-unsafe-extension-debugging`. Extension
+   mutation commands require this explicitly enabled pipe connection. The flags
+   belong only to the factory's temporary browser; no debugging port is opened.
 3. Open its own `chrome://extensions/` page and read
    `chrome.developerPrivate.getProfileConfiguration()`. Proceed only if the native
    browser allows unpacked extensions and policy does not prohibit developer mode.
