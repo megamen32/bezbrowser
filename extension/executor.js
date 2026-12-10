@@ -11,7 +11,7 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
 
 const TAB_OPERATIONS = new Set([
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
-  'navigate', 'click', 'type', 'key',
+  'navigate', 'click', 'type', 'key', 'script.run',
   ...DOM_OPERATIONS,...TAB_FEATURE_OPERATIONS,...CONTENT_OPERATIONS,...CONTROL_TAB_OPERATIONS,
 ]);
 const PROFILE_MUTATIONS = new Set(['tabs.create', 'extensions.enable', 'extensions.uninstall',...PROFILE_FEATURE_OPERATIONS,...CHAT_OPERATIONS,'policy.manage']);
@@ -105,6 +105,8 @@ export function createExecutor({ chrome, now = Date.now,
   const runningTabs = new Map();
   const recoveries = new Map();
   const leaseTimers = new Map();
+  const fallbackRegistrations = new Map();
+  let fallbackScripts = [];
   let latestConnection;
   let disposed = false;
   const host={chrome,cdp,evaluate,guard,now,emit,keyDescription,dispatchKey,rememberInput,releaseInput,
@@ -129,11 +131,16 @@ export function createExecutor({ chrome, now = Date.now,
   }
   const onDebuggerEvent = (source, method, params) => {
     dom.onEvent?.(source,method,params);features.onEvent?.(source,method,params);content.onEvent?.(source,method,params);
-    emit('cdp', {
-    ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
-    ...(source.sessionId !== undefined ? { sessionId: source.sessionId } : {}),
-    method, params,
-    });
+    if (method === 'Runtime.bindingCalled' && params?.name === '__bezbrowserEmit' && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
+      try {
+        const data = JSON.parse(params.payload);
+        if (typeof data.script === 'string' && typeof data.name === 'string') emit('script', { ...data,
+          ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
+          ...(params.executionContextId !== undefined ? { frameId: params.executionContextId } : {}) });
+      } catch {}
+    }
+    emit('cdp', { ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
+      ...(source.sessionId !== undefined ? { sessionId: source.sessionId } : {}), method, params });
   };
   const onDetach = (source, reason) => {
     dom.forgetTab?.(source.tabId);features.forgetTab?.(source.tabId);content.forgetTab?.(source.tabId);control.forgetTab?.(source.tabId);
@@ -141,6 +148,7 @@ export function createExecutor({ chrome, now = Date.now,
     focusInitialized.delete(source.tabId);
     pageInitialized.delete(source.tabId);
     heldInputs.delete(source.tabId);
+    fallbackRegistrations.delete(source.tabId);
     const recovery = recoveries.get(source.tabId);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(source.tabId);
@@ -154,6 +162,7 @@ export function createExecutor({ chrome, now = Date.now,
     focusInitialized.delete(id);
     pageInitialized.delete(id);
     heldInputs.delete(id);
+    fallbackRegistrations.delete(id);
     const recovery = recoveries.get(id);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(id);
@@ -170,6 +179,7 @@ export function createExecutor({ chrome, now = Date.now,
     focusInitialized.delete(removedTabId);
     pageInitialized.delete(removedTabId);
     heldInputs.delete(removedTabId);
+    fallbackRegistrations.delete(removedTabId);
     const recovery = recoveries.get(removedTabId);
     if (recovery) completeRecovery(recovery);
     const runner = runningTabs.get(removedTabId);
@@ -407,9 +417,49 @@ export function createExecutor({ chrome, now = Date.now,
         await debuggerCall(command,connection,()=>chrome.debugger.sendCommand({tabId:id},'Page.enable',{}));
         pageInitialized.add(id);guard(command,connection,true);
       }
+      if (fallbackScripts.length && !fallbackRegistrations.has(id)) {
+        await applyFallback(id, (method, params) => debuggerCall(command, connection,
+          () => chrome.debugger.sendCommand({ tabId: id }, method, params)));
+      }
     })();
     try{await work.promise;guard(command,connection,true);}
     finally{if(attachments.get(id)===work)attachments.delete(id);}
+  }
+
+  const escapeRegex = value => value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
+  function matchRegex(pattern) {
+    if (pattern === '<all_urls>') return '^(?:https?|file|ftp|urn):';
+    const [, scheme, host, path] = /^(\*|http|https|file|ftp|urn):\/\/([^/]*)(\/.*)$/.exec(pattern);
+    const schemePart = scheme === '*' ? 'https?' : escapeRegex(scheme);
+    const hostPart = host === '*' ? '[^/]+' : host.startsWith('*.')
+      ? `(?:[^/]+\\.)?${escapeRegex(host.slice(2))}` : escapeRegex(host);
+    const pathPart = escapeRegex(path).replaceAll('*', '.*');
+    return `^${schemePart}:\\/\\/${hostPart}${pathPart}$`;
+  }
+  function fallbackExpression(script) {
+    const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
+    const prelude = `globalThis.bezbrowser=Object.freeze({script:${JSON.stringify(script.name)},url:location.href,emit(name,data){globalThis.__bezbrowserEmit(JSON.stringify({script:${JSON.stringify(script.name)},name,data,url:location.href,ts:Date.now()}))}});\n`;
+    return `(()=>{const u=location.href;if(${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
+  }
+  async function applyFallback(id, call) {
+    const previous = fallbackRegistrations.get(id) ?? [];
+    for (const identifier of previous) {
+      try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
+    }
+    try { await call('Runtime.addBinding', { name: '__bezbrowserEmit' }); } catch {}
+    const identifiers = [];
+    for (const script of fallbackScripts) {
+      const expression = fallbackExpression(script);
+      const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
+      if (added?.identifier) identifiers.push(added.identifier);
+      await call('Runtime.evaluate', { expression, returnByValue: true });
+    }
+    fallbackRegistrations.set(id, identifiers);
+  }
+  async function syncScripts(scripts) {
+    fallbackScripts = scripts;
+    await Promise.all([...attached].map(id => applyFallback(id,
+      (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)).catch(() => {})));
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {
@@ -550,6 +600,10 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       case 'evaluate':
         result = await evaluate(command, connection, text(args.expression, 'expression'), args.awaitPromise ?? false);
+        break;
+      case 'script.run':
+        await cdp(command, connection, 'Runtime.addBinding', { name: '__bezbrowserEmit' }).catch(() => {});
+        result = await evaluate(command, connection, text(args.expression, 'expression'), true);
         break;
       case 'navigate':
         result = await cdp(command, connection, 'Page.navigate', { url: text(args.url, 'url') });
@@ -770,5 +824,5 @@ export function createExecutor({ chrome, now = Date.now,
     chrome.tabs.onReplaced?.removeListener(onReplaced);
   }
 
-  return { createConnection, updateLease, execute, cancel, disconnect, dispose };
+  return { createConnection, updateLease, execute, cancel, disconnect, syncScripts, dispose };
 }

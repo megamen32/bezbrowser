@@ -22,7 +22,8 @@
     "sessions",
     "topSites",
     "notifications",
-    "declarativeNetRequestWithHostAccess"
+    "declarativeNetRequestWithHostAccess",
+    "userScripts"
   ],
   "host_permissions": [
     "<all_urls>"

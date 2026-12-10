@@ -18,6 +18,22 @@ const tool = (name, description, inputSchema, readOnly = false) => ({ name, desc
   annotations: { readOnlyHint: readOnly, openWorldHint: true, idempotentHint: readOnly } });
 
 export const definitions = [
+  tool('browser_script_save', 'Save a page script and return its metadata and revision. Chrome requires “Allow User Scripts” for primary injection.', schema({
+    name: { type: 'string', pattern: '^[a-z0-9._-]{1,64}$' }, code: { type: 'string', maxLength: 262144 },
+    matches: { type: 'array', minItems: 1, items: { type: 'string' } }, excludeMatches: { type: 'array', items: { type: 'string' } },
+    runAt: { type: 'string', enum: ['document_start','document_end','document_idle'] }, allFrames: { type: 'boolean' },
+    profiles: { type: 'array', minItems: 1, items: { type: 'string' } }, webhook: { type: 'string' }, enabled: { type: 'boolean' },
+  }, ['name','code','matches'])),
+  tool('browser_script_list', 'List saved page scripts without source code, including delivery status.', schema(), true),
+  tool('browser_script_get', 'Get one saved page script including source code.', schema({ name: { type: 'string' } }, ['name']), true),
+  tool('browser_script_delete', 'Delete one saved page script and return its new revision.', schema({ name: { type: 'string' } }, ['name'])),
+  tool('browser_script_run', 'Run saved or inline JavaScript once in an owned tab and return its evaluation result.', tabSchema({
+    name: { type: 'string' }, code: { type: 'string', maxLength: 262144 },
+  })),
+  tool('browser_script_events', 'Read or long-poll emitted page-script events and return events plus the next cursor.', schema({
+    since: { type: 'integer', minimum: 0 }, script: { type: 'string' }, name: { type: 'string' }, browserId: { type: 'string' },
+    waitMs: { type: 'integer', minimum: 0, maximum: 60000 }, limit: { type: 'integer', minimum: 1, maximum: 500 },
+  }), true),
   tool('browser_status', 'List connected bezbrowser extensions and current leases. Does not connect through Chrome autoConnect.', schema(), true),
   tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
     ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },

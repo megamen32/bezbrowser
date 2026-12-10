@@ -58,6 +58,22 @@ function setup(options = {}) {
   return { ...mock, executor, connection, lease, command };
 }
 
+test('CDP fallback installs only after a leased tab is already attached and forwards binding events', async t => {
+  let identifier = 0;
+  const s = setup({ sendCommand: async (_target, method) => method === 'Page.addScriptToEvaluateOnNewDocument'
+    ? { identifier: `script-${++identifier}` } : method === 'Runtime.evaluate' ? { result: { value: 2 } } : {} });
+  t.after(() => s.executor.dispose());
+  const events = [];
+  s.connection.emit = (name, data) => events.push({ name, data });
+  await s.executor.syncScripts([{ name: 'watch', code: 'bezbrowser.emit("ready", 1)', matches: ['<all_urls>'], excludeMatches: [] }]);
+  assert.equal(s.calls.some(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument'), false);
+  await s.executor.execute(s.command('evaluate', { expression: '1+1' }), s.connection);
+  assert.equal(s.calls.filter(call => call.args[1] === 'Page.addScriptToEvaluateOnNewDocument').length, 1);
+  s.chrome.debugger.onEvent.emit({ tabId: 1 }, 'Runtime.bindingCalled', { name: '__bezbrowserEmit',
+    payload: JSON.stringify({ script: 'watch', name: 'ready', data: 1, url: 'https://example.test/', ts: 2 }), executionContextId: 3 });
+  assert.equal(events.find(item => item.name === 'script').data.tabId, 1);
+});
+
 test('handoff interrupts remaining click steps and waits for the old accepted CDP call', async t => {
   const evaluation = deferred();
   const s = setup({ sendCommand: async (_target, method) => method === 'Runtime.evaluate' ? evaluation.promise : {} });
