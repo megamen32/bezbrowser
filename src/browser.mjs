@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
@@ -369,7 +370,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;
     }
     if (name === 'browser_script_events') return scripts.events(args);
-    if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1,
+    if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1, runtimeCodeVersion: RUNTIME_CODE_VERSION, runtimeVerification: 1,
       browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
       profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
     if (name === 'browser_command_status') {

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError, fail } from './leases.mjs';
 import { extensionIdFromKey, parseExtensionSource } from './extension-sources.mjs';
 import { profileReceipt, resolveProfileTargets } from './extension-fast.mjs';
+import { reloadOwnExtension, cleanupReloadTab } from './self-reload.mjs';
 import manifest from '../extension/manifest.json' with { type: 'json' };
 
 const bridgeExtensionId = extensionIdFromKey(manifest.key);
@@ -13,6 +14,13 @@ function validFileReceipt(native, expectedId) {
     (!expectedId || native.extensionId === expectedId) && native.reloadScope === 'extension' &&
     native.reloadEvidence && /^[0-9a-f]{64}$/.test(native.afterFingerprint ?? '');
 }
+function stagedFileReceipt(native, expectedId = bridgeExtensionId) {
+  return native?.action === 'update_files' && native.extensionId === bridgeExtensionId &&
+    native.extensionId === expectedId && native.reloadScope === 'extension' &&
+    native.requiresBridgeReload === true && /^[0-9a-f]{64}$/.test(native.afterFingerprint ?? '');
+}
+const ownUpdate = native => native?.extensionId === bridgeExtensionId && ['update_files', 'update', 'reload'].includes(native.action);
+const canResumeReload = result => ownUpdate(result?.native) && (!result.runtimeReload || ['opening', 'created'].includes(result.runtimeReload.phase));
 function fileUpdateRequested(args) {
   if (args.updateMode !== undefined && !['files', 'restart'].includes(args.updateMode))
     fail('INVALID_UPDATE_MODE', 'Choose updateMode files or restart.', { dispatched: false });
@@ -51,6 +59,8 @@ export function normalizeExtensionProfiles(input = []) {
     if (!item || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.id || '') || ids.has(item.id))
       throw new TypeError('Native profile IDs must be unique nonempty identifiers');
     ids.add(item.id);
+    if (item.nativeId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.nativeId))
+      throw new TypeError('nativeId must be a nonempty native profile identifier');
     if (item.browserId !== undefined) {
       if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(item.browserId) || browserIds.has(item.browserId))
         throw new TypeError('A browserId may bind to exactly one native profile');
@@ -176,11 +186,12 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   const flights = new Map();
   const holds = new Map();
   const statusReads = new Map();
+  const selfFinalizations = new Map();
   const recoveryAbort = new AbortController();
   let closing = false;
   const nativeProfile = profile => {
-    const { executor, stateDir, ...native } = profile;
-    return native;
+    const { executor, stateDir, nativeId, ...native } = profile;
+    return { ...native, id: nativeId ?? native.id };
   };
   const groupKey = profile => digest({ host: profile.expectedHost, uid: profile.expectedUid, userDataDir: profile.userDataDir });
   function selectMany(args) {
@@ -225,6 +236,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return {
       profiles: configured.map(profile => ({
         profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}),
+        ...(profile.nativeId ? { nativeId: profile.nativeId } : {}),
         host: profile.expectedHost, uid: profile.expectedUid, browser: profile.browser ?? 'chrome',
         userDataDir: profile.userDataDir, directory: profile.directory,
         nativeExecutorConfigured: true, browserConnected: Boolean(connected(profile.browserId)),
@@ -266,7 +278,10 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   }
   async function refreshFileResult(profile, prior, waitMs) {
     const result = prior.result;
-    if (result?.native?.action !== 'update_files' || !['pending', 'not_rechecked'].includes(result.verification?.live) ||
+    const own = result?.native?.extensionId === bridgeExtensionId;
+    if ((!own && result?.native?.action !== 'update_files') ||
+        (!['pending', 'not_rechecked'].includes(result.verification?.live) &&
+          !(own && result.verification?.runtimeCodeVersion !== result.native.version)) ||
         !connected(profile.browserId)) return result;
     const previousBootId = result.verification.previousBootId ?? (prior.connectionEpoch?.startsWith('native:') ? prior.connectionEpoch.slice(7) : undefined);
     const verification = await verifyLive(profile, result.native, waitMs, previousBootId);
@@ -275,20 +290,27 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     }
     return { ...result, verification };
   }
-  function reconcileReceipt(profile, prior, receipt) {
+  async function reconcileReceipt(profile, prior, receipt) {
     if (closing) return;
     const current = store.commandFind(prior.requestId, prior.principal);
     const existing = terminalStatus(profile, current, prior.requestId);
     if (existing) return existing;
     if (!current || current.commandId !== prior.commandId) return;
-    if (!receipt.error && prior.operation === 'extensions.native.update_files' && !validFileReceipt(receipt.result))
+    if (!receipt.error && prior.operation === 'extensions.native.update_files' && !validFileReceipt(receipt.result) && !stagedFileReceipt(receipt.result))
       return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId, status: 'unknown' };
     if (receipt.error) {
       store.commandReconcile(prior.commandId, prior.principal, undefined, workerError(receipt.error));
     } else {
-      const reconciled = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}),
+      let reconciled = { ...current.result, profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}),
         commandId: prior.commandId, requestId: prior.requestId, native: receipt.result,
-        verification: { nativeReceipt: true, live: 'not_rechecked' }, recovered: true };
+        verification: await verifyLive(profile, receipt.result, 1,
+          prior.connectionEpoch?.startsWith('native:') ? prior.connectionEpoch.slice(7) : undefined), recovered: true };
+      if (stagedFileReceipt(receipt.result) || reconciled.runtimeReload) {
+        const progressed = await finishOwnResult(profile, current, reconciled, { waitMs: 1 });
+        if (!progressed) return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId,
+          status: canResumeReload(reconciled) ? 'awaiting_reload' : 'unknown', result: reconciled };
+        reconciled = progressed;
+      }
       store.commandReconcile(prior.commandId, prior.principal, reconciled);
     }
     return terminalStatus(profile, store.commandFind(prior.requestId, prior.principal), prior.requestId);
@@ -334,10 +356,10 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const latest = prior && store.commandFind(requestId, principal);
       const completed = terminalStatus(profile, latest, requestId);
       if (completed) return completed;
-      if (prior && result?.status === 'completed' && result.result !== undefined)
+      if (prior && ['completed', 'awaiting_reload'].includes(result?.status) && result.result !== undefined)
         return reconcileReceipt(profile, prior, { result: result.result });
       if (prior && result?.status === 'failed') {
-        const reconciled = reconcileReceipt(profile, prior, { error: workerError(result.error) });
+        const reconciled = await reconcileReceipt(profile, prior, { error: workerError(result.error) });
         if (reconciled) return reconciled;
         return { profileId: profile.id, commandId: prior.commandId, requestId,
           status: 'unknown', error: store.commandFind(requestId, principal)?.error };
@@ -362,36 +384,54 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (!profile.browserId) return { nativeReceipt: true, live: 'unbound', reason: 'No browserId is bound to this native profile.' };
     const extensionId = native.extensionId ?? native.extension?.id ?? native.extension?.extensionId;
     if (!extensionId) return { nativeReceipt: true, live: 'not_requested' };
+    const own = extensionId === bridgeExtensionId && native.action !== 'uninstall' && native.uninstalled !== true;
+    const requireBoot = own && ['update_files', 'update', 'reload'].includes(native.action) && previousBootId;
     const deadline = Date.now() + timeoutMs;
     let lastError;
     do {
       const connection = connected(profile.browserId);
-      const selfReload = native.action === 'update_files' && extensionId === bridgeExtensionId;
-      if (connection && (!selfReload || (connection.bootId && connection.bootId !== previousBootId))) {
+      if (connection && (!requireBoot || (connection.bootId && connection.bootId !== previousBootId))) {
+        const sameConnection = () => connected(profile.browserId) === connection;
+        const read = async (operation, args = {}) => {
+          if (!sameConnection()) throw new BrowserError('BROWSER_RECONNECTED', 'The extension worker changed during verification.');
+          const value = await bridge.command({ browserId: profile.browserId, operation, args, principal: 'native-verifier',
+            recordReceipt: false, timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+          if (!sameConnection()) throw new BrowserError('BROWSER_RECONNECTED', 'The extension worker changed during verification.');
+          return value;
+        };
         try {
           if (native.action === 'uninstall' || native.uninstalled === true) {
-            const listed = await bridge.command({ browserId: profile.browserId, operation: 'extensions.list', args: {}, principal: 'native-verifier',
-              timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+            const listed = await read('extensions.list');
             const extensions = Array.isArray(listed) ? listed : listed.extensions ?? listed.value;
             if (!Array.isArray(extensions)) fail('EXTENSION_VERIFY_INVALID', 'The browser returned an invalid extension list.');
             if (extensions.some(extension => extension.id === extensionId))
               fail('EXTENSION_VERIFY_MISMATCH', 'The connected profile still reports the uninstalled extension.', { extensionId, actionMayHaveOccurred: true });
             return { nativeReceipt: true, live: 'verified', extensionId, absent: true, browserId: profile.browserId };
           }
-          const info = await bridge.command({ browserId: profile.browserId, operation: 'extensions.get', args: { extensionId }, principal: 'native-verifier',
-            timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+          const info = await read('extensions.get', { extensionId });
           const actual = info.extension ?? info;
           const expectedVersion = native.version ?? native.extension?.version;
           const expectedEnabled = native.enabled ?? native.extension?.enabled;
           if (actual.id !== extensionId || (expectedVersion !== undefined && actual.version !== expectedVersion)
             || (expectedEnabled !== undefined && actual.enabled !== expectedEnabled))
             fail('EXTENSION_VERIFY_MISMATCH', 'The connected profile reports a different extension ID, version or enabled state.', { expectedId: extensionId, actualId: actual.id, expectedVersion, actualVersion: actual.version, expectedEnabled, actualEnabled: actual.enabled, actionMayHaveOccurred: true });
-          if (selfReload && connected(profile.browserId)?.bootId !== connection.bootId)
-            throw new BrowserError('BROWSER_RECONNECTED', 'The extension worker changed while fetching its state.');
+          let runtime;
+          if (own) {
+            const status = await read('status');
+            if (typeof expectedVersion !== 'string' || status?.runtimeCodeVersion !== expectedVersion ||
+                status.extensionId !== extensionId || status.epoch !== connection.epoch || status.protocol !== 1)
+              throw new BrowserError('EXTENSION_RUNTIME_MISMATCH', 'The executing extension code does not match the installed release.');
+            const inbox = await read('chat.inbox');
+            if (inbox?.schemaVersion !== 1 || typeof inbox.queueId !== 'string' || !/^[\w.-]{1,128}$/.test(inbox.queueId) ||
+                !Number.isSafeInteger(inbox.revision) || inbox.revision < 0 || !Number.isSafeInteger(inbox.pending) || inbox.pending < 0)
+              throw new BrowserError('EXTENSION_RUNTIME_INVALID', 'The executing chat inbox returned an incompatible response.');
+            runtime = { runtimeCodeVersion: status.runtimeCodeVersion, epoch: connection.epoch,
+              chatInbox: { schemaVersion: 1, queueId: inbox.queueId, revision: inbox.revision, pending: inbox.pending } };
+          }
           return { nativeReceipt: true, live: 'verified', extension: actual, browserId: profile.browserId,
-            ...(selfReload ? { bootId: connection.bootId, ...(previousBootId ? { previousBootId } : {}) } : {}) };
+            ...(own ? { bootId: connection.bootId, ...(previousBootId ? { previousBootId } : {}), ...runtime } : {}) };
         } catch (error) {
-          if (error.code === 'EXTENSION_VERIFY_MISMATCH') throw error;
+          if (!own && error.code === 'EXTENSION_VERIFY_MISMATCH') throw error;
           lastError = error;
         }
       }
@@ -401,6 +441,42 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       ...(previousBootId ? { previousBootId } : {}),
       reason: lastError?.code || (previousBootId && connected(profile.browserId)?.bootId === previousBootId
         ? 'EXTENSION_WORKER_NOT_RELOADED' : 'BROWSER_NOT_CONNECTED') };
+  }
+  async function finishOwnResult(profile, prior, input, { start = false, waitMs = 30000 } = {}) {
+    const key = prior.commandId;
+    if (selfFinalizations.has(key)) return selfFinalizations.get(key);
+    const finish = (async () => {
+      // Re-read the last durable checkpoint. Status and a late worker receipt
+      // may race, but only one continuation can own this command at a time.
+      const current = store.commandFind(prior.requestId, prior.principal);
+      const result = { ...input, ...(current.result?.runtimeReload ? { runtimeReload: current.result.runtimeReload } : {}) };
+      const save = async () => { store.commandCheckpointNative(key, prior.principal, result); };
+      const previousBootId = result.runtimeReload?.previousBootId ??
+        (prior.connectionEpoch?.startsWith('native:') ? prior.connectionEpoch.slice(7) : undefined);
+      result.verification = await verifyLive(profile, result.native, start && canResumeReload(result) ? 1 : waitMs, previousBootId);
+      await save();
+      if (start && canResumeReload(result) && connected(profile.browserId) && result.verification.live !== 'verified') {
+        await reloadOwnExtension({ bridge, store, profile, extensionId: bridgeExtensionId,
+          principal: prior.principal, result, save });
+        result.verification = await verifyLive(profile, result.native, waitMs, result.runtimeReload.previousBootId);
+        await save();
+      }
+      if (stagedFileReceipt(result.native) || result.runtimeReload) {
+        if (result.verification.live !== 'verified') return undefined;
+        if (stagedFileReceipt(result.native)) {
+          const confirmed = await runWorker(profile, requestFor(profile, 'confirm_update_files', namespace(prior.principal, prior.requestId),
+            { extensionId: bridgeExtensionId, runtimeProof: result.verification }), { mutation: true });
+          if (!validFileReceipt(confirmed, bridgeExtensionId) || confirmed.afterFingerprint !== result.native.afterFingerprint)
+            fail('OUTCOME_UNKNOWN', 'The native runtime confirmation has no matching file receipt.', { outcomeUnknown: true });
+          result.native = confirmed; await save();
+        }
+        await cleanupReloadTab({ bridge, store, profile, principal: prior.principal, result, save });
+      }
+      return result;
+    })();
+    selfFinalizations.set(key, finish);
+    try { return await finish; }
+    finally { if (selfFinalizations.get(key) === finish) selfFinalizations.delete(key); }
   }
   async function ensureConnected(profile, extensionId, context, requestId) {
     if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding.', { dispatched: false });
@@ -480,7 +556,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           status: outcomeUnknown(error) ? 'unknown' : 'failed', error: { code: error.code || 'NATIVE_EXECUTOR_ERROR', message: error.message } });
       }
     }
-    return { action, requestId, profiles, complete: profiles.every(item => item.status === 'completed') };
+    return { action, requestId, profiles, complete: profiles.every(item => item.status === 'completed' && (!item.verification || item.verification.live === 'verified')) };
   }
   async function fleetUpdate(args, context) {
     const principal = context.principal || 'owner';
@@ -570,7 +646,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           lastError = undefined;
           break;
         }
-        if (prior?.status === 'unknown' || prior?.status === 'sent') {
+        if ((prior?.status === 'unknown' || prior?.status === 'sent') &&
+            !canResumeReload(prior.result)) {
           profiles.push({ profileId: profile.id, status: 'unknown', attempts: attempt + 1, requestId: request,
             error: prior.error ?? { code: 'OUTCOME_UNKNOWN', message: 'The native operation has no terminal receipt.', details: { outcomeUnknown: true } } });
           lastError = undefined;
@@ -605,8 +682,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return {
       action: 'fleet_update', requestId, profiles,
       complete: profiles.length === selected.length && profiles.every(profile =>
-        profile.status === 'completed' && (!fromFiles || profile.result?.verification?.live === 'verified'
-          || (profile.result?.verification?.live === 'unbound' && profile.result?.native.reloadEvidence))),
+        profile.status === 'completed' && profile.result?.verification?.live === 'verified'),
       connected: profiles.filter(profile => profile.result?.verification?.live === 'verified').map(profile => profile.profileId),
       pending: profiles.filter(profile => profile.result?.verification?.live === 'pending').map(profile => profile.profileId),
       failed: profiles.filter(profile => profile.status === 'failed').map(profile => profile.profileId),
@@ -656,7 +732,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
     const fromFiles = !connectedMutation && action === 'update' && fileUpdateRequested(args);
     const payload = connectedMutation?.payload ?? requestFor(profile, fromFiles ? 'update_files' : action, namespace(principal, requestId), {
-      ...(fromFiles ? { fileScope: context.fileScope ?? [profile.directory] } : {}),
+      ...(fromFiles ? { fileScope: context.fileScope ?? [profile.directory],
+        ...(args.extensionId === bridgeExtensionId && profile.browserId ? { bridgeReload: true } : {}) } : {}),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
       ...(profile.browserId ? { browserConnected: Boolean(connected(profile.browserId)) } : {}),
@@ -680,6 +757,13 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         : await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
       if (status.status === 'completed') return compactReceipt
         ? compactStoredResult(profile, status.result, prior?.createdAt) : status.result;
+      if (status.status === 'awaiting_reload' && canResumeReload(status.result)) {
+        const resumed = await finishOwnResult(profile, prior, status.result, { start: true, waitMs: args.verificationTimeoutMs ?? 30000 });
+        if (resumed) {
+          store.commandReconcile(prior.commandId, principal, resumed); releaseHold(prior);
+          return compactReceipt ? compactStoredResult(profile, resumed, prior.createdAt) : resumed;
+        }
+      }
       if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
       fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
         { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
@@ -714,14 +798,14 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         { affectedBrowserIds: browserIds, leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false });
       const commandId = randomUUID();
       gate.commandId = commandId;
-      const previousBootId = fromFiles && args.extensionId === bridgeExtensionId ? connected(profile.browserId)?.bootId : undefined;
+      const previousBootId = ['update', 'reload'].includes(action) && args.extensionId === bridgeExtensionId ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
         operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
       gate.since = store.commandFind(requestId, principal).createdAt;
       let lateReceipt;
       const onTerminal = receipt => {
         lateReceipt = receipt;
-        if (!closing && holds.has(flightKey)) reconcileReceipt(profile, store.commandFind(requestId, principal), receipt);
+        if (!closing && holds.has(flightKey)) void reconcileReceipt(profile, store.commandFind(requestId, principal), receipt).catch(() => {});
       };
       try {
         const startedAt = Date.now();
@@ -731,20 +815,30 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           return result;
         }
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
-        if (fromFiles && !validFileReceipt(native, args.extensionId))
+        if (fromFiles && !validFileReceipt(native, args.extensionId) && !stagedFileReceipt(native, args.extensionId))
           fail('OUTCOME_UNKNOWN', 'The native worker did not return a file-update reload receipt.', { outcomeUnknown: true, actionMayHaveOccurred: true });
-        const verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000, previousBootId);
-        const result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native, verification };
+        let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native };
+        if (ownUpdate(native)) {
+          store.commandCheckpointNative(commandId, principal, result);
+          result = await finishOwnResult(profile, store.commandFind(requestId, principal), result,
+            { start: args.autoReload !== false, waitMs: args.verificationTimeoutMs ?? 30000 });
+          if (!result) fail('OUTCOME_UNKNOWN', 'The own-extension reload has no confirmed runtime proof.', { outcomeUnknown: true, actionMayHaveOccurred: true });
+        } else result.verification = await verifyLive(profile, native, args.verificationTimeoutMs ?? 30000, previousBootId);
         store.commandFinish(commandId, result);
         return args.compactReceipt ? profileReceipt(profile, result, startedAt) : result;
       } catch (error) {
-        const wrapped = workerError(error);
+        const partial = store.commandFind(requestId, principal)?.result;
+        let wrapped = workerError(error);
+        if (ownUpdate(partial?.native) && !outcomeUnknown(wrapped))
+          wrapped = new BrowserError('OUTCOME_UNKNOWN', 'The accepted own-extension update requires reconciliation before the profile gate can be released.',
+            { cause: wrapped.code, outcomeUnknown: true, actionMayHaveOccurred: true });
         wrapped.details = { ...wrapped.details, commandId, requestId, profileId: profile.id };
-        store.commandFinish(commandId, undefined, wrapped);
+        store.commandFinish(commandId, partial, wrapped);
         if (outcomeUnknown(wrapped)) {
           const prior = store.commandFind(requestId, principal);
           retainHold(profile, prior);
-          if (lateReceipt) reconcileReceipt(profile, prior, lateReceipt);
+          if (lateReceipt && !partial?.native)
+            await reconcileReceipt(profile, prior, lateReceipt).catch(() => {});
         }
         throw wrapped;
       }

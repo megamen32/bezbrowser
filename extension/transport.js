@@ -1,6 +1,6 @@
 import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
   serializeError, hmacProof, verifyHmacProof } from './common.js';
-import { createExecutor } from './executor.js';
+import { createExecutor, RUNTIME_CODE_VERSION } from './executor.js';
 import { createPageScripts } from './page-scripts.js';
 
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used. */
@@ -36,7 +36,7 @@ export function createTransport({
   function isAuthenticated(context) { return isCurrent(context) && context.authenticated; }
   function getStatus() {
     return { state, serverUrl: config.serverUrl, browserId, browserLabel: config.browserLabel,
-      bootId, protocol: PROTOCOL, extensionVersion: chrome.runtime.getManifest().version,
+      bootId, protocol: PROTOCOL, runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version,
       hasDeviceKey: Boolean(config.deviceKey),
       ...(current?.authenticated ? { epoch: current.epoch, connectedSince: current.connectedSince } : {}),
       ...(lastError ? { error: lastError } : {}) };
@@ -157,7 +157,7 @@ export function createTransport({
         `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
       send(context, { type: 'hello', protocol: PROTOCOL, browserId,
         browserLabel: config.browserLabel, bootId,
-        extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), proof });
+        runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), proof });
       return;
     }
     if (message.type === 'welcome') {

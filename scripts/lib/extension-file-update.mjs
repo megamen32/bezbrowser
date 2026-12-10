@@ -77,6 +77,12 @@ async function packageSnapshot(root, { copyTo, signal, protectBootstrap }) {
   return hash.digest('hex');
 }
 
+// The initial adoption pin uses the same public package digest as a subsequent
+// bridge file update. It never reads or hashes the profile's bootstrap secrets.
+export function fingerprintBridgeFiles(root, { signal } = {}) {
+  return packageSnapshot(root, { signal, protectBootstrap: true });
+}
+
 async function copyBootstrap(target, stage) {
   const file = path.join(target, 'bootstrap.json');
   let handle;
@@ -95,8 +101,10 @@ function expectedId(manifest, target) {
 }
 
 export async function promoteExtensionFiles({
-  prepared, target, extensionId, checkWritableScope, reload, signal, journal, save,
+  prepared, target, extensionId, checkWritableScope, reload, signal, journal, save, awaitBridgeReload = false,
 }) {
+  if (awaitBridgeReload && extensionId !== bridgeExtensionId)
+    throw fail('SELF_RELOAD_REQUIRED', 'Only this bridge extension can defer its reload to its own leased runtime.');
   const currentManifest = JSON.parse(await fs.readFile(path.join(target, 'manifest.json'), 'utf8'));
   if (expectedId(currentManifest, target) !== extensionId || expectedId(prepared.manifest, target) !== extensionId)
     throw fail('EXTENSION_ID_MISMATCH', 'The installed and replacement manifests must produce the registered ID at its final path.');
@@ -145,6 +153,15 @@ export async function promoteExtensionFiles({
     if (JSON.stringify(finalManifest) !== JSON.stringify(prepared.manifest) || expectedId(finalManifest, target) !== extensionId)
       throw fail('PACKAGE_CHANGED', 'The installed manifest differs from the validated source identity.');
     signal?.throwIfAborted();
+    if (awaitBridgeReload) {
+      // The physical profile gate and backup survive the one-shot executor.
+      // A separate confirmation checks executing code before releasing them.
+      keepStage = swapped;
+      operator.awaitingReload = true;
+      journal.phase = 'awaiting-runtime-reload';
+      await save();
+      return { beforeFingerprint, afterFingerprint, changed, backupPath: stage, requiresBridgeReload: true };
+    }
     journal.phase = 'reloading-extension';
     await save();
     let reloadEvidence;
@@ -192,4 +209,15 @@ export async function promoteExtensionFiles({
   } finally {
     if (stage && !keepStage) await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function verifyPromotedExtensionFiles(journal, extensionId) {
+  const operator = journal.fileUpdate;
+  if (extensionId !== bridgeExtensionId || !operator?.awaitingReload ||
+      typeof operator.target !== 'string' || !/^[0-9a-f]{64}$/.test(operator.afterFingerprint ?? ''))
+    throw fail('RUNTIME_PROOF_REQUIRED', 'There is no own-extension file stage awaiting confirmation.');
+  const manifest = JSON.parse(await fs.readFile(path.join(operator.target, 'manifest.json'), 'utf8'));
+  if (expectedId(manifest, operator.target) !== extensionId || manifest.version !== journal.result?.version ||
+      await packageSnapshot(operator.target, { protectBootstrap: true }) !== operator.afterFingerprint)
+    throw fail('PACKAGE_CHANGED', 'The promoted extension files changed before runtime confirmation.');
 }

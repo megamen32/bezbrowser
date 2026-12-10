@@ -639,3 +639,57 @@ test('unpacked Git sources and read-only checkout reloads work, while writes ret
   assert.equal(await fs.readFile(nested, 'utf8'), 'gitdir: protected-worktree');
   assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 2;');
 });
+
+test('portable own-extension file stage preserves bootstrap and waits for bridge reload proof', async t => {
+  const { key } = JSON.parse(await fs.readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  const f = await fileUpdateFixture(t, key), journal = {};
+  let reloads = 0;
+  const staged = await f.run({ journal, awaitBridgeReload: true, reload: async () => { reloads++; } });
+  assert.equal(staged.requiresBridgeReload, true);
+  assert.equal(reloads, 0);
+  assert.equal(journal.phase, 'awaiting-runtime-reload');
+  assert.equal(journal.fileUpdate.reloadConfirmed, undefined);
+  assert.equal(await fs.readFile(path.join(f.target, 'bootstrap.json'), 'utf8'), '{"profile":"mine"}');
+  assert.equal(await fs.readFile(path.join(staged.backupPath, 'worker.js'), 'utf8'), 'const generation = 1;');
+});
+test('portable file stage cannot defer a foreign extension reload', async t => {
+  const f = await fileUpdateFixture(t);
+  await assert.rejects(f.run({ awaitBridgeReload: true }), { code: 'SELF_RELOAD_REQUIRED' });
+  assert.equal(await fs.readFile(path.join(f.target, 'worker.js'), 'utf8'), 'const generation = 1;');
+});
+test('native portable update keeps physical lock until exact runtime proof finalizes its receipt', async t => {
+  const { key } = JSON.parse(await fs.readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  const f = await fileUpdateFixture(t, key);
+  f.profile.browserId = 'bound-browser';
+  const binding = await verifyProfileBinding(f.profile);
+  const profileRoot = path.join(f.request.stateDir, 'profiles', binding.key), target = path.join(profileRoot, 'installed');
+  await fs.mkdir(profileRoot, { recursive: true });
+  await fs.rename(f.target, target);
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { settings: {
+    [f.extensionId]: { location: 4, creation_flags: 38, path: target },
+  } } }));
+  await fs.writeFile(path.join(profileRoot, 'extensions.json'), JSON.stringify({ extensions: {
+    [f.extensionId]: { path: target, managed: true },
+  } }), { mode: 0o600 });
+  const input = { ...f.request, profile: f.profile, action: 'update_files', extensionId: f.extensionId,
+    source: f.prepared.directory, requestId: 'portable', bridgeReload: true, browserConnected: true };
+  const staged = await runExtensionWorker(input);
+  assert.equal(staged.ok, true, JSON.stringify(staged));
+  assert.equal(staged.result.requiresBridgeReload, true);
+  const status = await runExtensionWorker({ ...input, action: 'status' });
+  assert.equal(status.result.status, 'awaiting_reload');
+  const other = await runExtensionWorker({ ...input, requestId: 'other' });
+  assert.equal(other.error.code, 'PROFILE_OPERATION_IN_PROGRESS');
+  const invalid = await runExtensionWorker({ ...input, action: 'confirm_update_files', runtimeProof: {} });
+  assert.equal(invalid.error.code, 'RUNTIME_PROOF_REQUIRED');
+  const proof = { live: 'verified', extension: { id: f.extensionId }, browserId: 'bound-browser',
+    runtimeCodeVersion: staged.result.version, previousBootId: 'before', bootId: 'after', epoch: 'after-epoch',
+    chatInbox: { schemaVersion: 1, queueId: 'queue', revision: 0, pending: 0 } };
+  const done = await runExtensionWorker({ ...input, action: 'confirm_update_files', runtimeProof: proof });
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(done.result.requiresBridgeReload, false);
+  assert.equal(done.result.reloadEvidence.runtimeCodeVersion, staged.result.version);
+  const replay = await runExtensionWorker({ ...input, action: 'confirm_update_files', runtimeProof: proof });
+  assert.equal(replay.ok, true);
+  assert.equal((await runExtensionWorker({ ...input, action: 'status' })).result.status, 'completed');
+});

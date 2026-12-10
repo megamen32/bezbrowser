@@ -1,6 +1,6 @@
 {
   "name": "bezbrowser-server-mcp",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "type": "module",
   "description": "Standalone browser MCP server with an outbound Chrome extension bridge, durable tasks, and tab leases",

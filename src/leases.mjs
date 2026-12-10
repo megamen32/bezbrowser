@@ -144,10 +144,20 @@ export class LeaseStore {
 
   commandVerifyNative(id, principal, result) {
     this.db.prepare(`UPDATE commands SET result_json=?, updated_at=? WHERE id=? AND principal=?
-      AND operation IN ('extensions.native.update_files', 'extensions.native.update') AND status='completed'
-      AND json_extract(result_json,'$.native.action')='update_files'
-      AND json_extract(result_json,'$.verification.live') IN ('pending','not_rechecked')`)
+      AND operation LIKE 'extensions.native.%' AND status='completed'
+      AND json_extract(result_json,'$.verification.live') IN ('pending','not_rechecked','verified')`)
       .run(JSON.stringify(result), this.now(), id, principal);
+  }
+
+  commandCheckpointNative(id, principal, result) {
+    return this.transaction(() => {
+      const prior = this.commandGet(id, principal);
+      if (!prior.operation.startsWith('extensions.native.') || !['sent', 'unknown'].includes(prior.status))
+        fail('INVALID_RECONCILIATION', 'Only an unfinished native command may record a runtime checkpoint.');
+      this.db.prepare('UPDATE commands SET result_json=?,updated_at=? WHERE id=? AND principal=?')
+        .run(JSON.stringify(result), this.now(), id, principal);
+      return this.commandGet(id, principal);
+    });
   }
 
   /** Reconcile only native operations from the authenticated worker's durable receipt. */

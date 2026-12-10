@@ -1,4 +1,5 @@
 import test from 'node:test';
+import packageInfo from '../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { createExecutor } from '../extension/executor.js';
 import { deferred, mockChrome, until } from './extension-fixtures.mjs';
@@ -315,4 +316,15 @@ test('snapshots bound accessibility output and full-page capture uses CSS metric
   assert.equal(screenshot.data, 'base64-test');
   assert.deepEqual(s.calls.find(call => call.args[1] === 'Page.captureScreenshot').args[2].clip,
     { x: 0, y: 0, width: 800, height: 1600, scale: 1 });
+});
+
+test('executor status reports its code version independently of the manifest', async t => {
+  const s = setup();
+  t.after(() => s.executor.dispose());
+  s.chrome.runtime.getManifest = () => ({ version: '99.0.0' });
+  const result = await s.executor.execute(s.command('status'), s.connection);
+  assert.equal(result.runtimeCodeVersion, packageInfo.version);
+  assert.equal(result.extensionId, s.chrome.runtime.id);
+  assert.equal(result.extensionVersion, '99.0.0');
+  assert.equal(s.calls.some(call => call.api === 'debugger.attach'), false);
 });
