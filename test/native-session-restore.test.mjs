@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildSessionLaunchPlan, createSessionRestoreMarker } from '../scripts/install-extension.mjs';
+import { buildSessionLaunchPlan, createSessionRestoreMarker, registrationOutcome, persistenceVerdict, settleRegistration } from '../scripts/install-extension.mjs';
 
 const buildPlan = options => buildSessionLaunchPlan({ restoreMarker: createSessionRestoreMarker(), ...options });
 const userDataDir = '/tmp/Chrome profile root';
@@ -86,4 +86,50 @@ test('custom arguments preserve native launch behavior, and conflicting profile 
   }
   assert.throws(() => buildSessionLaunchPlan({ userDataDir, profileNames: active,
     localState: { profile: { last_active_profiles: active } } }), error => error.code === 'INVALID_RESTORE_MARKER');
+});
+
+const ID = 'a'.repeat(32);
+const storeFor = (entry, settings = {[ID]: entry}) => ({extensions: {settings}});
+
+test('a registration is judged by what Chrome still holds after startup', () => {
+  for (const [label, store, expectedPath, expected] of [
+    ['enabled record', storeFor({path: '/ext', location: 4}), '/ext', 'enabled'],
+    ['enabled with an empty disable list', storeFor({path: '/ext', disable_reasons: []}), '/ext', 'enabled'],
+    ['legacy disable flag set', storeFor({path: '/ext', disable_reasons: true}), '/ext', 'disabled'],
+    ['disabled by reason', storeFor({path: '/ext', disable_reasons: [16777216]}), '/ext', 'disabled'],
+    ['erased by Chrome', storeFor({disable_reasons: [16777216]}), '/ext', 'replaced'],
+    ['record gone', storeFor(undefined), '/ext', 'missing'],
+    ['no extension table', {extensions: {ui: {developer_mode: true}}}, '/ext', 'missing'],
+    ['no store', undefined, '/ext', 'missing'],
+    ['other path', storeFor({path: '/other'}), '/ext', 'replaced'],
+    ['path not required', storeFor({}), undefined, 'enabled'],
+    ['other extension ignored', {extensions: {settings: {['b'.repeat(32)]: {path: '/ext'}}}}, '/ext', 'missing'],
+  ]) assert.equal(registrationOutcome(store, ID, expectedPath), expected, label);
+});
+
+test('the worst observed state decides persistence and an unreadable store verifies nothing', () => {
+  for (const [samples, expected] of [
+    [['enabled', 'enabled', 'enabled'], 'enabled'],
+    [['enabled', 'disabled'], 'disabled'],
+    [['enabled', 'replaced', 'missing'], 'missing'],
+    [['unreadable'], 'unverified'],
+    [['enabled', 'unreadable'], 'unverified'],
+    [[], 'unverified'],
+    [['unknown-value'], 'unverified'],
+  ]) assert.equal(persistenceVerdict(samples), expected, JSON.stringify(samples));
+});
+
+test('settling samples the whole window without sleeping or touching files', async () => {
+  for (const [script, settleMs, stepMs, expectedSamples, expectedWaited] of [
+    [['enabled', 'enabled', 'missing'], 2000, 1000, ['enabled', 'enabled', 'missing'], 2000],
+    [['enabled', 'missing', 'missing'], 1500, 1000, ['enabled', 'missing', 'missing'], 1500],
+    [['unreadable'], 20000, 1000, ['unreadable'], 0],
+    [['enabled'], 0, 1000, ['enabled'], 0],
+  ]) {
+    const waits = [];
+    let reads = 0;
+    const samples = await settleRegistration({settleMs, stepMs, read: async () => script[reads++], pause: async ms => { waits.push(ms); }});
+    assert.deepEqual(samples, expectedSamples, JSON.stringify(script));
+    assert.equal(waits.reduce((sum, ms) => sum + ms, 0), expectedWaited, JSON.stringify(script));
+  }
 });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createChatStore, createUserInterfaceBridge, installUserInterface, isTrustedUiSender,
   validateChatProvider, runDirectChat, CHAT_STORAGE_KEY, CHAT_PROVIDER_KEY, PAUSED_TABS_KEY } from '../extension/user-interface.js';
 import { event, deferred, until } from './extension-fixtures.mjs';
+import { runtimeInboxArgs, verifiedRuntimeProof } from '../src/extension-manager-policy.mjs';
 
 function fixture() {
   const values = {}; const session = {}; const listeners = new Set(); let sequence = 0;
@@ -27,6 +28,17 @@ function fixture() {
   });
   return { chrome, values, session, store, tab, send };
 }
+
+test('the runtime proof read is accepted by the real chat bridge, and a bare inbox read is not', async () => {
+  const { chrome } = fixture(); const bridge = createUserInterfaceBridge({ chrome, guard() {} });
+  await assert.rejects(bridge.run({ operation: 'chat.inbox', args: {} }, {}), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(bridge.run({ operation: 'chat.inbox', args: { agentId: ' ' } }, {}), { code: 'INVALID_ARGUMENT' });
+  const inbox = await bridge.run({ operation: 'chat.inbox', args: runtimeInboxArgs() }, {});
+  // The same bytes must satisfy the server's proof validator, or no self update can ever be confirmed.
+  const status = { extensionId: 'extension-id', runtimeCodeVersion: '0.4.4', protocol: 1 };
+  assert.deepEqual(verifiedRuntimeProof(status, inbox, 'epoch'), { runtimeCodeVersion: '0.4.4', epoch: 'epoch',
+    chatInbox: { schemaVersion: 1, queueId: inbox.queueId, revision: inbox.revision, pending: inbox.pending } });
+});
 
 test('concurrent chat messages and competing claims share one worker mutex', async () => {
   const fixture1 = fixture(); const { store, tab, chrome } = fixture1;

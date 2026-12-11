@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
-import {FORMAT, machineBinding, validateTemplate, mergeStore, inspectProfile, installTemplate, profileProcessState} from '../scripts/install-native-profile-template.mjs';
+import {FORMAT, machineBinding, validateTemplate, mergeStore, templateAppliesTo, FOREIGN_AUTHENTICATORS_SINCE, inspectProfile, installTemplate, profileProcessState} from '../scripts/install-native-profile-template.mjs';
 
 const ID = 'a'.repeat(32);
 const OTHER = 'b'.repeat(32);
@@ -243,4 +243,51 @@ test('existing protected values in another store remain conflicts, even when fal
       }
     }
   }
+});
+
+test('a template feeds only the directory kind that shares its authenticators', () => {
+  for (const [label, input, expected] of [
+    ['temporary directory, any Chrome', {defaultDataDir: false, browserMajor: 159}, true],
+    ['default directory, Chrome 158', {defaultDataDir: true, browserMajor: 158}, true],
+    ['default directory, Chrome 159', {defaultDataDir: true, browserMajor: 159}, false],
+    ['default directory, a later Chrome', {defaultDataDir: true, browserMajor: 200}, false],
+    ['unknown directory', {defaultDataDir: undefined, browserMajor: 159}, true],
+    ['unknown Chrome version', {defaultDataDir: true, browserMajor: NaN}, false],
+  ]) assert.equal(templateAppliesTo(input), expected, label);
+  assert.equal(FOREIGN_AUTHENTICATORS_SINCE, 159);
+});
+
+test('the default user-data directory refuses a foreign template on Chrome 159 and takes it unchanged on Chrome 158', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'native-profile-default-dir-')));
+  const home = process.env.HOME;
+  // defaultDataDirs() is derived from the home directory, so the fixture home stands in for it.
+  process.env.HOME = root;
+  t.after(async () => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; await fs.rm(root, {recursive: true, force: true}); });
+  const f = await fixture(t);
+  const profile = path.join(root, 'Library', 'Application Support', 'Google', 'Chrome', 'Default');
+  await fs.mkdir(profile, {recursive: true, mode: 0o700});
+  await fs.copyFile(f.store, path.join(profile, 'Secure Preferences'));
+  const options = {templatePath: f.templatePath, profilePath: profile, receiptPath: path.join(root, 'receipt.json')};
+  const before = await fs.readFile(path.join(profile, 'Secure Preferences'));
+  // The fixture executable reports the Chrome version the template is bound to.
+  const bindBrowser = async version => {
+    await fs.writeFile(f.template.browser.executable, "#!/bin/sh\nprintf '%s\\n' 'Chrome " + version + "'\n", {mode: 0o700});
+    f.template.browser.version = version;
+    f.template.browser.executableSha256 = hash(await fs.readFile(f.template.browser.executable));
+    await fs.writeFile(f.templatePath, JSON.stringify(f.template));
+  };
+  for (const [version, applies] of [['157.0.8103.51', true], ['158.0.8127.38', true], ['159.0.8154.58', false], ['160.0.8000.1', false]]) {
+    await bindBrowser(version);
+    const plan = await inspectProfile(options);
+    assert.equal(plan.defaultDataDir, true, version);
+    assert.equal(plan.blockers.some(item => item.code === 'NATIVE_TEMPLATE_FOREIGN_AUTHENTICATORS'), !applies, version);
+    if (applies) continue;
+    await assert.rejects(installTemplate(options), new RegExp('Chrome ' + version.split('.')[0] + ' binds the encrypted authenticators'));
+    assert.deepEqual(await fs.readFile(path.join(profile, 'Secure Preferences')), before, 'a refusal writes nothing');
+    await assert.rejects(fs.access(options.receiptPath), 'a refusal leaves no receipt');
+  }
+  await bindBrowser('158.0.8127.38');
+  assert.equal((await installTemplate(options)).status, 'installed');
+  const after = JSON.parse(await fs.readFile(path.join(profile, 'Secure Preferences'), 'utf8'));
+  assert.deepEqual(after, mergeStore(f.initial, f.values), 'before Chrome 159 every authenticator still travels');
 });

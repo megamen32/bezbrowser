@@ -26,6 +26,9 @@ const digest = value => createHash('sha256').update(typeof value === 'string' ? 
 const validString = value => typeof value === 'string' && value.length > 0 && !value.includes('\0');
 const namespace = (principal, requestId) => digest(principal + '\0' + requestId);
 const MAX_OUTPUT = 8 * 1024 * 1024;
+// Every recovery pass observes a dispatched self reload again; one pass gives the
+// bridge this long to answer.
+const RECOVERED_RELOAD_VERIFICATION_MS = 5000;
 const outcomeUnknown = error => Boolean(error?.details?.outcomeUnknown
   || ['OUTCOME_UNKNOWN', 'OPERATION_OUTCOME_UNKNOWN', 'OPERATION_IN_PROGRESS'].includes(error?.code));
 const deferred = () => {
@@ -275,7 +278,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     }
     return { ...result, verification };
   }
-  async function reconcileReceipt(profile, prior, receipt) {
+  async function reconcileReceipt(profile, prior, receipt, { waitMs = RECOVERED_RELOAD_VERIFICATION_MS } = {}) {
     if (closing) return;
     const current = store.commandFind(prior.requestId, prior.principal);
     const existing = terminalStatus(profile, current, prior.requestId);
@@ -292,7 +295,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         verification: await verifyLive(profile, receipt.result, 1,
           updatePolicy.previousNativeBoot(prior.connectionEpoch)), recovered: true };
       if (updatePolicy.ownFinalizationRequired(reconciled, bridgeExtensionId)) {
-        const progressed = await finishOwnResult(profile, current, reconciled, { waitMs: 1 });
+        const progressed = await finishOwnResult(profile, current, reconciled,
+          { waitMs: updatePolicy.recoveryVerificationMs(reconciled, waitMs) });
         if (!progressed) return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId,
           status: updatePolicy.incompleteReloadStatus(reconciled, bridgeExtensionId), result: reconciled };
         reconciled = progressed;
@@ -342,10 +346,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const latest = prior && store.commandFind(requestId, principal);
       const completed = terminalStatus(profile, latest, requestId);
       if (completed) return completed;
+      const recovery = { waitMs: context.verificationTimeoutMs ?? RECOVERED_RELOAD_VERIFICATION_MS };
       if (updatePolicy.canReconcileNativeStatus(prior, result))
-        return reconcileReceipt(profile, prior, { result: result.result });
+        return reconcileReceipt(profile, prior, { result: result.result }, recovery);
       if (prior && result?.status === 'failed') {
-        const reconciled = await reconcileReceipt(profile, prior, { error: workerError(result.error) });
+        const reconciled = await reconcileReceipt(profile, prior, { error: workerError(result.error) }, recovery);
         if (reconciled) return reconciled;
         return { profileId: profile.id, commandId: prior.commandId, requestId,
           status: 'unknown', error: store.commandFind(requestId, principal)?.error };
@@ -392,7 +397,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           if (plan.own) {
             const status = await read('status');
             updatePolicy.validateExecutingRuntime(status, expectedVersion, plan.extensionId, connection.epoch);
-            const inbox = await read('chat.inbox');
+            const inbox = await read('chat.inbox', updatePolicy.runtimeInboxArgs());
             runtime = updatePolicy.verifiedRuntimeProof(status, inbox, connection.epoch);
           }
           return updatePolicy.verifiedLiveResult(plan, actual, connection, previousBootId, runtime);
@@ -713,7 +718,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       if (prior?.requestHash !== requestHash) fail('IDEMPOTENCY_CONFLICT', 'This requestId was used for different arguments.', { commandId: prior?.commandId });
       const status = connectedMutation
         ? await connectedReadback(action, args, profile, prior, principal)
-        : await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs });
+        : await nativeStatus(profile, requestId, principal, { ...context, timeoutMs: args.timeoutMs,
+          verificationTimeoutMs: args.verificationTimeoutMs });
       if (status.status === 'completed') return compactReceipt
         ? compactStoredResult(profile, status.result, prior?.createdAt) : status.result;
       if (updatePolicy.canContinueOwnReload(status, bridgeExtensionId)) {
@@ -742,7 +748,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         if (prior.status === 'unknown' || prior.status === 'sent') {
           const status = connectedMutation
             ? await connectedReadback(action, args, profile, prior, principal)
-            : await nativeStatus(profile, requestId, principal, context);
+            : await nativeStatus(profile, requestId, principal, { ...context, verificationTimeoutMs: args.verificationTimeoutMs });
           if (status.status === 'completed') return compactReceipt
             ? compactStoredResult(profile, status.result, prior.createdAt) : status.result;
           if (status.status === 'failed') priorError(store.commandFind(requestId, principal));
