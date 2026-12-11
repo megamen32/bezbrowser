@@ -257,7 +257,10 @@ test('a template feeds only the directory kind that shares its authenticators', 
   assert.equal(FOREIGN_AUTHENTICATORS_SINCE, 159);
 });
 
-test('the default user-data directory refuses a foreign template on Chrome 159 and takes it unchanged on Chrome 158', async t => {
+// The fixture stands in for the macOS default user-data directory; the decision itself
+// is covered by the templateAppliesTo table on every platform.
+test('the default user-data directory refuses a foreign template on Chrome 159 and takes it unchanged on Chrome 158',
+  { skip: process.platform === 'darwin' ? false : 'uses the macOS default user-data directory' }, async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'native-profile-default-dir-')));
   const home = process.env.HOME;
   // defaultDataDirs() is derived from the home directory, so the fixture home stands in for it.
