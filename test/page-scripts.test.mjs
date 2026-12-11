@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
-import { PageScriptStore } from '../src/page-scripts.mjs';
+import { PageScriptStore, scriptsFrameSupported } from '../src/page-scripts.mjs';
 import { createBrowserService } from '../src/browser.mjs';
 import { createPageScripts } from '../extension/page-scripts.js';
 import { event } from './extension-fixtures.mjs';
@@ -123,7 +123,7 @@ test('extension clears CDP fallback when userScripts becomes available', async (
 test('service syncs profile-filtered scripts on connect and change, and exposes tools', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bezbrowser-script-service-'));
   const bridge = new EventEmitter(); const frames = [];
-  const connection = { browserId: 'browser-1', browserLabel: 'work', epoch: 'epoch-1', userScripts: 'available' };
+  const connection = { browserId: 'browser-1', browserLabel: 'work', epoch: 'epoch-1', userScripts: 'available', runtimeCodeVersion: '0.4.4' };
   bridge.list = () => [connection]; bridge.resolve = () => connection;
   bridge.send = (_connection, frame) => frames.push(frame);
   bridge.close = async () => {};
@@ -153,4 +153,25 @@ test('service syncs profile-filtered scripts on connect and change, and exposes 
   assert.equal(listed.find(script => script.name === 'other').deliveredTo.length, 0);
   await service.callTool('browser_script_delete', { name: 'work-only' });
   assert.deepEqual(frames.at(-1).scripts, []);
+});
+
+test('scriptsFrameSupported table', () => {
+  assert.deepEqual([undefined, null, {}, { runtimeCodeVersion: 7 }, { runtimeCodeVersion: '' }].map(scriptsFrameSupported),
+    [false, false, false, false, false]);
+  assert.deepEqual(['0.4.4', '0.5.0-beta'].map(version => scriptsFrameSupported({ runtimeCodeVersion: version })), [true, true]);
+});
+
+test('a legacy client without a runtime announcement keeps its connection and gets no scripts frame', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'bezbrowser-script-legacy-'));
+  const bridge = new EventEmitter(); const frames = [];
+  const connection = { browserId: 'legacy-1', browserLabel: 'old', epoch: 'epoch-old', userScripts: 'available' };
+  bridge.list = () => [connection]; bridge.resolve = () => connection;
+  bridge.send = (_connection, frame) => frames.push(frame);
+  bridge.close = async () => {};
+  const service = createBrowserService({ stateDir: dir, deviceKey: 'a'.repeat(64), bridge });
+  t.after(async () => { await service.close(); rmSync(dir, { recursive: true, force: true }); });
+  bridge.emit('connected', connection);
+  assert.deepEqual(frames, [], 'no frame on connect');
+  await service.callTool('browser_script_save', { name: 'silent', code: '1', matches: ['<all_urls>'], profiles: ['old'] });
+  assert.deepEqual(frames, [], 'no frame on save either');
 });
