@@ -79,6 +79,33 @@ test('verification plans use binding and supplied connection observations before
   }
 });
 
+test('the runtime proof read names the verifier identically to the bridge and to the chat store', () => {
+  assert.deepEqual(policy.runtimeInboxArgs(), { agentId: policy.runtimeVerifier });
+  const request = policy.verificationReadRequest(profile.browserId, 'chat.inbox', policy.runtimeInboxArgs(), 20000, 0);
+  assert.equal(request.principal, request.args.agentId);
+  assert.equal(request.operation, 'chat.inbox');
+  assert.equal(request.recordReceipt, false);
+});
+
+test('only an observed reload gets a real verification window, and it is never resumed', () => {
+  for (const [phase, dispatched] of [[undefined, false], ['opening', false], ['created', false], ['dispatching', true],
+    ['dispatched', true], ['dispatch_unknown', true]]) {
+    const result = { native: staged, ...(phase ? { runtimeReload: { phase } } : {}) };
+    assert.equal(policy.reloadWasDispatched(result), dispatched, String(phase));
+    assert.equal(policy.recoveryVerificationMs(result, 5000), dispatched ? 5000 : 1, String(phase));
+    // Observing a sent reload and sending it are separate decisions that never overlap.
+    assert.equal(policy.canResumeReload(result, ownId), !dispatched, String(phase));
+  }
+  assert.equal(policy.reloadWasDispatched(undefined), false);
+  assert.equal(policy.reloadWasDispatched({ native: staged }), false);
+  assert.equal(policy.reloadWasDispatched({ runtimeReload: {} }), false);
+  // An unrecognised phase is neither observed at length nor resumed.
+  assert.equal(policy.recoveryVerificationMs({ native: staged, runtimeReload: { phase: 'unrecognised' } }, 5000), 1);
+  assert.equal(policy.canResumeReload({ native: staged, runtimeReload: { phase: 'unrecognised' } }, ownId), false);
+  assert.equal(policy.recoveryVerificationMs({ runtimeReload: { phase: 'dispatched' } }, 30000, 7), 30000);
+  assert.equal(policy.recoveryVerificationMs({ native: staged }, 30000, 7), 7);
+});
+
 test('native continuation and payload plans admit only original proven stages', () => {
   for (const [operation, receipt, expected] of [
     ['extensions.native.update_files', { result: {} }, 'unknown'],

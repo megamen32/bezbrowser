@@ -31,6 +31,11 @@ export const canContinueOwnReload = (status, bridgeExtensionId) =>
   status.status === 'awaiting_reload' && canResumeReload(status.result, bridgeExtensionId);
 export const blocksNativeReplay = (prior, bridgeExtensionId) =>
   (prior?.status === 'unknown' || prior?.status === 'sent') && !canResumeReload(prior.result, bridgeExtensionId);
+// The reload command has left, or may have left: it is never issued again. From here the
+// outcome is only observed, and observing means real bridge round trips, never a 1 ms window.
+export const reloadWasDispatched = result => ['dispatching', 'dispatched', 'dispatch_unknown'].includes(result?.runtimeReload?.phase);
+export const recoveryVerificationMs = (result, dispatchedMs, awaitingMs = 1) =>
+  reloadWasDispatched(result) ? dispatchedMs : awaitingMs;
 export function nativeReceiptPlan(operation, receipt, bridgeExtensionId) {
   if (!receipt.error && operation === 'extensions.native.update_files' && !acceptsFileReceipt(receipt.result, bridgeExtensionId))
     return 'unknown';
@@ -67,8 +72,11 @@ export const readyVerificationConnection = (plan, connection, previousBootId) =>
 export function validateVerificationConnection(sameConnection) {
   if (!sameConnection) throw new BrowserError('BROWSER_RECONNECTED', 'The extension worker changed during verification.');
 }
+// The extension's chat bridge refuses every chat operation that carries no trusted agentId.
+export const runtimeVerifier = 'native-verifier';
+export const runtimeInboxArgs = () => ({ agentId: runtimeVerifier });
 export function verificationReadRequest(browserId, operation, args, deadline, now) {
-  return { browserId, operation, args, principal: 'native-verifier', recordReceipt: false,
+  return { browserId, operation, args, principal: runtimeVerifier, recordReceipt: false,
     timeoutMs: Math.min(10000, Math.max(1, deadline - now)) };
 }
 export function verifyAbsentExtension(plan, listed) {

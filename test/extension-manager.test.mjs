@@ -15,6 +15,12 @@ const profile = overrides => ({ id: 'fixture', expectedHost: 'browser-host', exp
   userDataDir: '/profiles/chrome', directory: 'Default', browser: 'chrome',
   executor: { command: process.execPath, args: [] }, ...overrides });
 
+// Mirrors the extension's chat bridge: every chat operation needs a trusted agentId.
+function trustedInbox(args) {
+  if (typeof args?.agentId !== 'string' || !args.agentId.trim())
+    throw new BrowserError('INVALID_ARGUMENT', 'trusted agentId must be a nonempty string of at most 256 characters.');
+  return { schemaVersion: 1, queueId: 'fixture', revision: 0, pending: 0 };
+}
 class Bridge extends EventEmitter {
   constructor(ids = []) { super(); this.connections = new Map(ids.map(browserId => [browserId, { browserId, epoch: 'fixture' }])); }
   resolve(id) { if (!id && this.connections.size === 1) return [...this.connections.values()][0];
@@ -27,7 +33,7 @@ class Bridge extends EventEmitter {
     if (operation === 'tabs.list') return [{ tabId: 1 }];
     if (operation === 'status') return { extensionId: 'gobhoocjlpfamhhjpnckaclmedbidoha',
       runtimeCodeVersion: '1.0', protocol: 1, epoch: this.connections.get('b1')?.epoch };
-    if (operation === 'chat.inbox') return { schemaVersion: 1, queueId: 'fixture', revision: 0, pending: 0 };
+    if (operation === 'chat.inbox') return trustedInbox(args);
     return { ok: true };
   }
   async close() {}
@@ -647,6 +653,7 @@ function runtimeBridge({ version = selfVersion, inbox = inboxProof, switchEpoch 
     if (request.operation === 'status') return { extensionId: selfId, runtimeCodeVersion: version,
       extensionVersion: selfVersion, epoch: bridge.resolve('b1').epoch, protocol: 1 };
     if (request.operation === 'chat.inbox') {
+      trustedInbox(request.args);
       if (inbox instanceof Error) throw inbox;
       if (switchEpoch) bridge.connections.set('b1', { browserId: 'b1', bootId: 'another', epoch: 'another-epoch' });
       return inbox;
@@ -831,3 +838,115 @@ test('a rejected native confirmation preserves the accepted update checkpoint an
   assert.equal(bridge.reloads, 1);
   assert.equal(confirmations, 1);
 });
+
+// A bridge that answers only after a few milliseconds and, like the real one, loses a
+// response that arrives after the request deadline. The worker answers like the native
+// worker does after a file stage: awaiting a runtime reload until it is confirmed.
+function observedReload(t, { lost = false, latencyMs = 4, executor } = {}) {
+  const bridge = reloadBridge({ lost });
+  const staged = { ...selfNative(), requiresBridgeReload: true, reloadEvidence: undefined };
+  const base = bridge.command;
+  bridge.command = async request => {
+    await delay(latencyMs);
+    if (request.timeoutMs !== undefined && request.timeoutMs < latencyMs)
+      throw new BrowserError('OUTCOME_UNKNOWN', 'The response arrived after the deadline.', { outcomeUnknown: true });
+    return base(request);
+  };
+  const worker = async (_, request) => {
+    if (request.action === 'status') return { status: 'awaiting_reload', result: staged };
+    if (request.action === 'confirm_update_files') return { ...selfNative(), requiresBridgeReload: false };
+    return staged;
+  };
+  const bridgeFor = (service) => { bridge.store = service.store; bridge.checkpoint = () => service.store.commandFind('observed-reload', 'owner').result; };
+  const { manager, store } = managerFixture(t, worker, [profile({ browserId: 'b1' })], bridge);
+  bridgeFor({ store });
+  return { bridge, worker, bridgeFor, manager, store };
+}
+const observedArgs = { extensionId: selfId, source: '/package', requestId: 'observed-reload', verificationTimeoutMs: 1 };
+const replacementWorker = (bridge, store) => {
+  bridge.connections.set('b1', { browserId: 'b1', bootId: 'later-reloaded', epoch: 'later-epoch' });
+  bridge.runtimeVersion = selfVersion; store.revokeBrowser('b1');
+};
+
+test('a sent self reload is never sent again while the previous worker is still there', { timeout: 10000 }, async t => {
+  const { bridge, manager, store } = observedReload(t, { lost: true });
+  await assert.rejects(manager.call('update', observedArgs), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(store.commandFind(observedArgs.requestId, 'owner').result.runtimeReload.phase, 'dispatch_unknown');
+  const short = { requestId: observedArgs.requestId, verificationTimeoutMs: 30 };
+  for (let attempt = 0; attempt < 3; attempt++) assert.equal((await manager.call('status', short)).status, 'unknown');
+  await assert.rejects(manager.call('update', observedArgs), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(store.commandFind(observedArgs.requestId, 'owner').status, 'unknown');
+  assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 0]);
+});
+
+for (const [label, lost, phase] of [['lost response', true, 'dispatch_unknown'], ['confirmed response', false, 'dispatched']]) {
+  test('a sent self reload with a ' + label + ' is completed by observation alone once the replacement worker answers', { timeout: 10000 }, async t => {
+    const { bridge, manager, store } = observedReload(t, { lost });
+    await assert.rejects(manager.call('update', observedArgs), { code: 'OUTCOME_UNKNOWN' });
+    assert.equal(store.commandFind(observedArgs.requestId, 'owner').result.runtimeReload.phase, phase);
+    assert.equal(store.commandFind(observedArgs.requestId, 'owner').status, 'unknown');
+    if (!lost) { bridge.connections.set('b1', { browserId: 'b1', bootId: 'old', epoch: 'old-epoch' }); bridge.runtimeVersion = '0.2.0'; }
+    assert.equal((await manager.call('status', { requestId: observedArgs.requestId, verificationTimeoutMs: 30 })).status, 'unknown',
+      'a window shorter than the bridge round trips proves nothing');
+    replacementWorker(bridge, store);
+    const recovered = await manager.call('status', { requestId: observedArgs.requestId });
+    assert.equal(recovered.status, 'completed');
+    assert.equal(recovered.result.verification.live, 'verified');
+    assert.equal(recovered.result.verification.runtimeCodeVersion, selfVersion);
+    assert.equal(recovered.result.verification.bootId, 'later-reloaded');
+    assert.deepEqual(recovered.result.verification.chatInbox, { schemaVersion: 1, queueId: 'queue-fixture', revision: 3, pending: 0 });
+    assert.equal(recovered.result.native.requiresBridgeReload, false);
+    assert.equal(recovered.result.runtimeReload.cleanup, 'closed');
+    assert.equal(store.commandFind(observedArgs.requestId, 'owner').status, 'completed');
+    const replay = await manager.call('update', observedArgs);
+    assert.equal(replay.verification.live, 'verified');
+    assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1], 'one create, one reload, one close in total');
+  });
+}
+
+test('a restarted service lifts the host gate of a sent self reload by observation once the replacement worker answers', { timeout: 20000 }, async t => {
+  const stateDir = dir(t), mutations = join(dir(t), 'mutations');
+  const script = String.raw`
+    const fs = require('node:fs');
+    let input = ''; process.stdin.on('data', c => input += c);
+    process.stdin.on('end', () => {
+      const request = JSON.parse(input), [mutations] = process.argv.slice(1);
+      const id = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+      const receipt = staged => ({ action: 'update_files', extensionId: id, version: '0.4.3', enabled: true, persistent: true,
+        reloadScope: 'extension', afterFingerprint: 'b'.repeat(64),
+        ...(staged ? { requiresBridgeReload: true } : { reloadEvidence: { method: 'fixture' } }) });
+      if (request.action === 'update_files') fs.appendFileSync(mutations, request.requestId + '\n');
+      process.stdout.write(JSON.stringify({ ok: true, result: request.action === 'confirm_update_files' ? receipt(false)
+        : request.action === 'status' ? { status: 'awaiting_reload', result: receipt(true) } : receipt(true) }));
+    });`;
+  const fixture = observedReload(t, { lost: true });
+  const executor = { command: process.execPath, args: ['-e', script, mutations] };
+  const profiles = [profile({ browserId: 'b1', executor }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1', executor })];
+  fixture.bridge.connections.set('b2', { browserId: 'b2', bootId: 'sibling', epoch: 'sibling-epoch' });
+  const make = () => { const service = createBrowserService({ stateDir, deviceKey: 'a'.repeat(64), bridge: fixture.bridge, extensionProfiles: profiles });
+    fixture.bridgeFor(service); return service; };
+  // Tab 7 is the user's tab in the fixture; the updater's own options tab is closed during cleanup.
+  const claimOn = (service, browserId) => service.callTool('browser_tab_claim', { browserId, tabId: 7 }, { principal: 'bob' })
+    .then(lease => { assert.equal(lease.browserId, browserId); return 'claimed'; }, error => error.code);
+  let service = make();
+  const args = { action: 'update', profileId: 'fixture', extensionId: selfId, source: '/package', requestId: 'observed-reload', verificationTimeoutMs: 1 };
+  await assert.rejects(service.callTool('browser_extensions', args, { principal: 'owner' }), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(service.store.commandFind(args.requestId, 'owner').status, 'unknown');
+  // While the request is alive the gate covers the directories of the file update.
+  let claim = claimOn(service, 'b1');
+  await delay(50);
+  assert.equal(await Promise.race([claim, delay(1).then(() => 'queued')]), 'queued', 'the sent reload keeps the updated profile gated');
+  await service.close();
+  service = make();
+  // After a restart the restored hold covers every profile of the host.
+  claim = claimOn(service, 'b2');
+  await delay(50);
+  assert.equal(await Promise.race([claim, delay(1).then(() => 'queued')]), 'queued', 'a restart restores the gate before the first tab command');
+  replacementWorker(fixture.bridge, service.store);
+  assert.equal(await within(claim, 15000), 'claimed', 'recovery releases the gate by observation, without an operator');
+  assert.equal(service.store.commandFind(args.requestId, 'owner').status, 'completed');
+  assert.deepEqual([fixture.bridge.creates, fixture.bridge.reloads, fixture.bridge.closes], [1, 1, 1]);
+  assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1, 'recovery never stages the files again');
+  await service.close();
+});
+
