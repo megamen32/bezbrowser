@@ -105,6 +105,17 @@ export function validateTemplate(template) {
   }
   return template;
 }
+// A plain MAC is bound to the machine and survives the move out of the temporary
+// template profile. An `*_encrypted_hash` authenticator is bound to the profile
+// directory that produced it, and Chrome 159+ demands trustworthy ones for an
+// unpacked extension in the default user-data directory: it turns Developer Mode
+// off and erases the extension about ten seconds after startup, without any
+// visible error. A template is always made in a temporary directory, so there it
+// can only ever feed another temporary directory.
+export const FOREIGN_AUTHENTICATORS_SINCE = 159;
+export function templateAppliesTo({defaultDataDir, browserMajor}) {
+  return !defaultDataDir || browserMajor < FOREIGN_AUTHENTICATORS_SINCE;
+}
 export function mergeStore(original, values) {
   if (!object(original)) throw new Error('Preference store must be a JSON dictionary');
   const result = clone(original);
@@ -196,11 +207,14 @@ async function planInstall({templatePath, profilePath}) {
   const snapshots = Object.fromEntries(await Promise.all(STORES.map(async store => [store, await snapshot(path.join(profile, store))])));
   const template = loaded.template;
   const state = await profileProcessState(profile, template.browser);
+  const defaultDataDir = defaultDataDirs(template.browser).includes(state.userDataDir);
+  const browserMajor = Number(String(template.browser.version).split('.')[0]);
   const accountDeveloperModeFalse = STORES.some(store => get(snapshots[store].value, ACCOUNT_MODE) === false);
   const hasAccountTemplate = Object.values(template.stores).some(item => item.values[ACCOUNT_MODE.join('.')] === true);
   const missingAccountScope = accountDeveloperModeFalse && !hasAccountTemplate;
   const blockers = [...state.blockers];
   if (missingAccountScope) blockers.push({code: 'ACCOUNT_DEVELOPER_MODE_FALSE', message: 'The profile has account-scope Developer Mode FALSE. Supply native account_values.extensions.ui.developer_mode TRUE with its exact same-scope authenticators from this browser; ordinary-scope signatures cannot replace it'});
+  if (!templateAppliesTo({defaultDataDir, browserMajor})) blockers.push({code: 'NATIVE_TEMPLATE_FOREIGN_AUTHENTICATORS', message: 'Chrome ' + browserMajor + ' binds the encrypted authenticators of an unpacked extension to the profile that created them, and a template is created in a temporary profile. Chrome would erase the extension about ten seconds after startup. Load the unpacked extension once from chrome://extensions in this profile, or update the files at the path it is already registered at'});
   const writes = [];
   for (const [store, item] of Object.entries(template.stores)) {
     const before = snapshots[store];
@@ -223,7 +237,7 @@ async function planInstall({templatePath, profilePath}) {
     const changedPaths = Object.keys(item.values).filter(key => !equal(get(before.value, key.split('.')), item.values[key]));
     if (changedPaths.length) writes.push({store, before, after, bytes: Buffer.from(JSON.stringify(after)), paths: changedPaths});
   }
-  const publicPlan = {profilePath: profile, userDataDir: state.userDataDir, closed: state.closed, blockers: [...new Map(blockers.map(item => [item.code + ':' + item.message, item])).values()], processes: state.processes, accountDeveloperModeFalse, missingAccountScope, noop: writes.length === 0, changes: writes.map(item => ({store: item.store, paths: item.paths}))};
+  const publicPlan = {profilePath: profile, userDataDir: state.userDataDir, defaultDataDir, closed: state.closed, blockers: [...new Map(blockers.map(item => [item.code + ':' + item.message, item])).values()], processes: state.processes, accountDeveloperModeFalse, missingAccountScope, noop: writes.length === 0, changes: writes.map(item => ({store: item.store, paths: item.paths}))};
   return {...loaded, profile, snapshots, writes, publicPlan};
 }
 export async function inspectProfile(options) { return (await planInstall(options)).publicPlan; }

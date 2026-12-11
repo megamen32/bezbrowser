@@ -31,6 +31,8 @@ const HELP = [
   'matching Developer Mode values. Browser policy and integrity checks remain active.',
   '--restart sends one SIGINT to verified main browser processes, waits for exit,',
   'and restores the previous session before opening any additional selected profile.',
+  'With --restart the registration is then observed for 20 seconds: Chrome 159+',
+  'erases an unpacked extension whose authenticators it does not trust after startup.',
   'Use --launch-arg for custom launch flags. A supervised browser should be',
   'stopped and restarted by its supervisor.',
 ].join('\n');
@@ -239,6 +241,29 @@ export function canRecoverAfterLaunchFailure(error, launched = []) {
     ['submitting', 'acknowledged', 'uncertain'].includes(item.launchStatus));
 }
 
+// Chrome 159+ erases an unpacked extension whose authenticators it does not trust
+// about ten seconds after startup, without any visible error. A registration
+// therefore counts only when it is still present after the browser has settled.
+export const REGISTRATION_SETTLE_MS = 20000;
+export function registrationOutcome(store, extensionId, expectedPath) {
+  const entry = store?.extensions?.settings?.[extensionId];
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'missing';
+  if (expectedPath !== undefined && entry.path !== expectedPath) return 'replaced';
+  const disabled = Array.isArray(entry.disable_reasons) ? entry.disable_reasons.some(reason => reason !== 0) : Boolean(entry.disable_reasons);
+  return disabled ? 'disabled' : 'enabled';
+}
+// The worst observation during the whole window decides; an unreadable store verifies nothing.
+export function persistenceVerdict(samples) {
+  if (!samples.length || samples.includes('unreadable')) return 'unverified';
+  return ['missing', 'replaced', 'disabled', 'enabled'].find(outcome => samples.includes(outcome)) ?? 'unverified';
+}
+export async function settleRegistration({read, settleMs = REGISTRATION_SETTLE_MS, stepMs = 1000, pause = delay}) {
+  const samples = [await read()];
+  if (samples[0] === 'unreadable') return samples;
+  for (let waited = 0; waited < settleMs; waited += stepMs) { await pause(Math.min(stepMs, settleMs - waited)); samples.push(await read()); }
+  return samples;
+}
+
 export async function launchProfiles(browser, root, profileNames, extraArgs, runDir, progress, verifyOwner) {
   // Capture the browser's own restore selection immediately before its first
   // process starts. Selecting one profile here prevents native multi-profile
@@ -385,10 +410,22 @@ export async function main(argv = process.argv.slice(2)) {
       receipt.launched = await launchProfiles(browser, root, receipt.restoreProfiles, extraArgs, runDir,
         async (launched, plan) => { receipt.launchPlan = plan; receipt.launched = [...launched]; await save(); }, verifyOwner);
       receipt.status = 'installed-and-started'; checkInterrupted();
+      // Observe the registration for longer than Chrome needs to reject it.
+      const samples = await settleRegistration({read: async () => {
+        try { return registrationOutcome(JSON.parse(await fs.readFile(path.join(profile, 'Secure Preferences'), 'utf8')), receipt.extensionId, template.extension?.path); }
+        catch { return 'unreadable'; }
+      }});
+      receipt.registrationSamples = samples; receipt.registration = persistenceVerdict(samples); await save();
+      if (['missing', 'replaced'].includes(receipt.registration)) throw fail('REGISTRATION_NOT_PERSISTED',
+        'Chrome removed the registration after startup (observed: ' + receipt.registration + '). Chrome binds the ' +
+        'encrypted authenticators of an unpacked extension to the profile that created them, so a record moved from ' +
+        'another profile is erased about ten seconds after startup. Load the unpacked extension from ' +
+        'chrome://extensions in this profile, or update the files at the path it is registered at.');
     }
     receipt.finishedAt = new Date().toISOString(); await save();
     console.log(JSON.stringify({ status: receipt.status, receiptPath, extensionId: receipt.extensionId, profile,
-      persistence: 'native registration written; verify normal browser startup', launched: receipt.launched }, null, 2));
+      persistence: 'native registration written; verify normal browser startup',
+      ...(receipt.registration ? {registration: receipt.registration} : {}), launched: receipt.launched }, null, 2));
   } catch (error) {
     receipt.status = 'failed'; receipt.error = { code: error.code || 'INSTALL_FAILED', message: error.message };
     if (error.receiptPath) receipt.importReceiptPath = error.receiptPath;
