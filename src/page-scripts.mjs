@@ -10,6 +10,13 @@ const MATCH = /^(\*|http|https|file|ftp|urn):\/\/(\*|\*\.[^/*]+|[^/*]*)(\/.*)$/;
 const MAX_CODE = 256 * 1024;
 const MAX_EVENTS = 10_000;
 
+// The scripts frame arrived after the first releases: runtimes that predate it treat any
+// unknown frame type as a protocol error and drop the connection. They never announce a
+// runtimeCodeVersion in their hello, so that field is the capability signal; a silent
+// client keeps its connection and simply receives no script sync.
+export const scriptsFrameSupported = connection =>
+  typeof connection?.runtimeCodeVersion === 'string' && connection.runtimeCodeVersion.length > 0;
+
 export function validMatchPattern(pattern) {
   if (pattern === '<all_urls>') return true;
   if (typeof pattern !== 'string') return false;

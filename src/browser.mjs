@@ -4,7 +4,7 @@ import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
-import { PageScriptStore } from './page-scripts.mjs';
+import { PageScriptStore, scriptsFrameSupported } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -148,6 +148,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   const scripts = new PageScriptStore(stateDir);
   const delivered = new Map();
   function syncScripts(connection) {
+    if (!scriptsFrameSupported(connection)) return;
     const revision = scripts.revision();
     bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
       scripts: scripts.forBrowser(connection) });
