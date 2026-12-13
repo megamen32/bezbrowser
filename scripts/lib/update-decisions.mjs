@@ -6,10 +6,10 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 const assert = (condition, code) => { if (!condition) fail(code); };
 
 export function validatePolicy(value) {
-  assert(value?.enabled === true && ['central', 'client'].includes(value.role), 'AUTO_UPDATE_NOT_ENABLED');
+  assert(value?.enabled === true && ['central', 'client', 'local'].includes(value.role), 'AUTO_UPDATE_NOT_ENABLED');
   githubAsset(value.channel || DEFAULT_CHANNEL, true);
   assert(Array.isArray(value.profileIds) && value.profileIds.length <= 1000 && value.profileIds.every(id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)) && new Set(value.profileIds).size === value.profileIds.length, 'UPDATE_PROFILE_IDS_REQUIRED');
-  assert(value.role === 'central' || value.profileIds.length > 0, 'UPDATE_PROFILE_IDS_REQUIRED');
+  assert(value.role !== 'client' || value.profileIds.length > 0, 'UPDATE_PROFILE_IDS_REQUIRED');
   const intervalSeconds = value.intervalSeconds ?? 900;
   assert(Number.isSafeInteger(intervalSeconds) && intervalSeconds >= 60 && intervalSeconds <= 86400, 'INVALID_UPDATE_INTERVAL');
   return { ...value, channel: value.channel || DEFAULT_CHANNEL, intervalSeconds };
@@ -24,13 +24,13 @@ export function nativeBindings(list, policy, { hostname, uid }) {
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function runtimeServerReady(state, policy, version) {
-  try { return state?.runtimeVerification === 1 && (policy.role === 'central'
+  try { return state?.runtimeVerification === 1 && (policy.role !== 'client'
     ? compareVersions(state.runtimeCodeVersion, version) === 0 : compareVersions(state.runtimeCodeVersion, version) >= 0); }
   catch { return false; }
 }
 export function busy(state, policy, bindings) {
   const ids = new Set(bindings.map(profile => profile.browserId));
-  return policy.role === 'central' ? state.pendingCommands > 0 || state.profileGates?.length > 0 || state.leases?.length > 0
+  return policy.role !== 'client' ? state.pendingCommands > 0 || state.profileGates?.length > 0 || state.leases?.length > 0
     : state.profileGates?.some(gate => gate.browserIds?.some(id => ids.has(id))) || state.leases?.some(lease => ids.has(lease.browserId));
 }
 export function runtimeComplete(result, version, binding, extensionId) {
@@ -80,6 +80,13 @@ export function validateCentralOrigin(auth) {
   assert(new URL(auth.publicUrl).origin === 'https://bezbrowser.bezrabotnyi.com', 'CENTRAL_ORIGIN_MISMATCH');
 }
 export function centralBootstrapPath(installed, config, policy) {
+  if (policy.role === 'local') {
+    const origin = localOrigin(config);
+    assert(installed.receipt.serverUrl === origin.replace(/^http/, 'ws') + '/bridge' &&
+      /^[a-f0-9]{64}$/i.test(config.deviceKey ?? ''), 'LOCAL_ENDPOINT_MISMATCH');
+    assert(['auto', 'systemd', 'launchd'].includes(installed.receipt.service), 'LOCAL_MANAGED_SERVICE_REQUIRED');
+    return path.join(installed.current, 'extension/bootstrap.json');
+  }
   const origin = 'https://bezbrowser.bezrabotnyi.com';
   assert(config.publicUrl === origin && installed.receipt.serverUrl === 'wss://bezbrowser.bezrabotnyi.com/bridge', 'CENTRAL_BOOTSTRAP_MIGRATION_REQUIRED');
   assert(/^[a-f0-9]{64}$/i.test(config.deviceKey ?? ''), 'CENTRAL_BOOTSTRAP_MIGRATION_REQUIRED');
@@ -271,7 +278,18 @@ export function completedUpdateResult(journal, manifest) {
 }
 export const updateFailurePlan = error => error.code === 'PROFILE_OPERATION_IN_PROGRESS'
   ? { action: 'return', result: { status: 'busy' } } : { action: 'throw', error };
-export const authConfigurationPlan = (policy, config) => policy.authConfigPath
+export function localOrigin(config) {
+  assert(['127.0.0.1', '::1', 'localhost'].includes(config.host) && Number.isInteger(config.port) &&
+    config.port > 0 && config.port <= 65535 && !config.autoUpdate?.authConfigPath, 'LOCAL_ENDPOINT_MISMATCH');
+  const origin = `http://${config.host === '::1' ? '[::1]' : config.host}:${config.port}`;
+  assert((config.publicUrl === undefined || config.publicUrl === origin) &&
+    (config.serverUrl === undefined || config.serverUrl === origin + '/mcp') &&
+    (config.bridgePath === undefined || config.bridgePath === '/bridge') &&
+    (config.mcpPath === undefined || config.mcpPath === '/mcp'), 'LOCAL_ENDPOINT_MISMATCH');
+  return origin;
+}
+export const authConfigurationPlan = (policy, config) => policy.role === 'local'
+  ? { action: 'inline', config: { ...config, publicUrl: localOrigin(config) } } : policy.authConfigPath
   ? { action: 'read', path: policy.authConfigPath } : { action: 'inline', config };
 export const ignoreMissingFile = error => error.code === 'ENOENT';
 export function recoverJournalProfile(recovery, index, status, version, bindings, expectedExtensionId) {

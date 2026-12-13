@@ -60,7 +60,8 @@ export function publicAssetRequest(url) {
 export function centralEndpoint(config) {
   assert(typeof config.bearerToken === 'string' && config.bearerToken.length >= 32, 'CENTRAL_AUTH_REQUIRED');
   const base = new URL(config.publicUrl), endpoint = new URL(config.mcpPath || '/mcp', base);
-  assert(base.protocol === 'https:' && endpoint.origin === base.origin && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash, 'CENTRAL_HTTPS_REQUIRED');
+  const local = config.autoUpdate?.role === 'local' && base.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname);
+  assert((base.protocol === 'https:' || local) && endpoint.origin === base.origin && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash, 'CENTRAL_HTTPS_REQUIRED');
   return endpoint;
 }
 export function centralToolRequest({ endpoint, bearerToken, clientId, sequence, name, args = {} }) {

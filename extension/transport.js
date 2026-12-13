@@ -100,14 +100,14 @@ export function createTransport({
 
   async function loadConfiguration({ refreshBootstrap = false } = {}) {
     const stored = await chrome.storage.local.get([
-      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision',
+      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision', 'explicitOptions',
     ]);
     const writes = {};
     if (!stored.browserId || typeof stored.browserId !== 'string') {
       writes.browserId = crypto.randomUUID();
     }
     browserId = writes.browserId ?? stored.browserId;
-    if (refreshBootstrap && fetch) {
+    if (refreshBootstrap && fetch && !stored.explicitOptions) {
       try {
         const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
         if (response.ok) {
@@ -115,9 +115,7 @@ export function createTransport({
           const bootstrap = normalizeConfig(document);
           const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
             ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
-          // The packaged bootstrap is authoritative. Reapply its values on
-          // every refresh so a browser that kept a service worker alive cannot
-          // remain on a stale endpoint after a native update or restart.
+          // Repair stale managed bindings until the user explicitly saves options.
           for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
             if (bootstrap[key]) writes[key] = bootstrap[key];
           }

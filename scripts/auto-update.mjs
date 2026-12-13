@@ -111,7 +111,7 @@ export async function checkForUpdate(prefixInput, { fetchImpl = fetch, run = run
   const config = await privateJson(installed.receipt.configPath), policy = decisions.validatePolicy(config.autoUpdate);
   const authPlan = decisions.authConfigurationPlan(policy, config);
   const auth = authPlan.action === 'read' ? await privateJson(absolutePath(authPlan.path)) : authPlan.config;
-  decisions.validateCentralOrigin(auth);
+  if (policy.role !== 'local') decisions.validateCentralOrigin(auth);
   await assertCentralBinding(installed, config, policy);
   await verifyRetirement(installed.receipt, policy);
   const tool = centralClient(auth, 'auto-update-' + digest(prefix).slice(0, 12), fetchImpl);

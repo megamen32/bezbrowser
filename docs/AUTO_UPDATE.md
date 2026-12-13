@@ -5,7 +5,26 @@ program invoked by a user systemd timer or a LaunchAgent with `StartInterval`.
 It uses the existing installer, service activation compare-and-swap, native
 extension worker, and durable profile gates. It does not run another MCP server.
 
-## Roles and initial migration
+## Local installations (0.4.5 and later)
+
+For a managed daemon on the same machine, keep the protected `server.json`
+and add `"autoUpdate": {"enabled": true, "role": "local", "profileIds": ["chrome-default"]}`
+using the actual configured profile IDs. Use `[]` for a daemon-only installation.
+The installer defaults to `127.0.0.1:17865`. The local updater requires a matching
+loopback host, port, installed bridge URL and key, and a managed systemd or
+launchd service. Conflicting explicit endpoints, separate authentication files
+and `service: "none"` are rejected. It never retires the local service. GPTAdmin
+can supervise the stdio client; the OS service owns the persistent bridge.
+Options saved in the extension from 0.4.5 onward take precedence over bootstrap.
+Older profiles do not record manual provenance; verify their binding before opting in.
+
+For versions without local scheduling, download and verify the stable archive
+as described in PUBLIC_RELEASES.md. Run its `scripts/auto-update.mjs check`
+with the existing managed `--prefix` after configuring the local role. Once
+the upgrade is verified, use `schedule` from `current` as shown below. Merely
+publishing a release does not install a timer or update an unmanaged unpacked copy.
+
+## Central and client roles (optional remote topology)
 
 The central host serves the WSS bridge and MCP at
 `https://bezbrowser.bezrabotnyi.com`. A client host retains the installed native

@@ -106,6 +106,35 @@ async function fixture(t) {
   return f;
 }
 
+test('local update keeps the owned daemon, protected config and loopback bridge', async t => {
+  const f = await fixture(t), local = 'http://127.0.0.1:17865';
+  Object.assign(f.config, { host: '127.0.0.1', port: 17865, publicUrl: local, serverUrl: local + '/mcp' });
+  f.config.autoUpdate.role = 'local';
+  Object.assign(f.receipt, { serverUrl: 'ws://127.0.0.1:17865/bridge', service: 'systemd' });
+  await write(path.join(f.old, 'install.json'), f.receipt);
+  await write(path.join(f.old, 'extension/bootstrap.json'), { serverUrl: f.receipt.serverUrl, deviceKey: f.config.deviceKey });
+  await write(f.configPath, f.config);
+  const check = () => checkForUpdate(f.prefix, {
+    fetchImpl: (url, opts) => {
+      if (String(url).startsWith('https://github.com/')) return f.fetchImpl(url, opts);
+      assert.equal(String(url), local + '/mcp');
+      return f.fetchImpl(origin + '/mcp', opts);
+    },
+    run: (exe, args) => {
+      assert.equal(args[args.indexOf('--service') + 1], 'systemd');
+      return f.run(exe, args);
+    }
+  });
+  for (const patch of [{ publicUrl: origin }, { serverUrl: origin + '/mcp' }, { host: '0.0.0.0' }]) {
+    await write(f.configPath, { ...f.config, ...patch });
+    await assert.rejects(check(), { code: 'LOCAL_ENDPOINT_MISMATCH' });
+  }
+  assert.equal(f.publicFetches, 0);
+  await write(f.configPath, f.config);
+  assert.equal((await check()).status, 'completed');
+  assert.deepEqual(JSON.parse(await fs.readFile(f.configPath)), f.config);
+});
+
 test('one host updater preserves shared profile scope and waits for offline extension proof', async t => {
   const f = await fixture(t); f.offlineSecond = true;
   assert.equal((await f.check()).status, 'pending');
