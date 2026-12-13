@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod/v4';
 import { ProtocolError, ProtocolErrorCode, SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/server';
 import { TasksServer } from './mcp-tasks-server.mjs';
+import { extensionUpdateHint } from './browser-tools.mjs';
 import {
   TASKS_EXTENSION, SERVER_INFO, PROTOCOL_VERSION, taskCapability, requireTaskCapability,
   legacyTask, createdTask, detailedTask, asProtocolError, toolResult, toolErrorResult,
@@ -37,6 +38,7 @@ export function createMcpRuntime({ service, tasks, onError = () => {} }) {
 
   function createServer({ era = 'legacy', principal = 'owner', requestInfo } = {}) {
     const server = new TasksServer(SERVER_INFO, {
+      instructions: extensionUpdateHint,
       supportedProtocolVersions: [PROTOCOL_VERSION, ...SUPPORTED_PROTOCOL_VERSIONS],
       capabilities: {
         tools: { listChanged: true },

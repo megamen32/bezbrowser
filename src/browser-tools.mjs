@@ -17,6 +17,10 @@ const tabSchema = (properties = {}, required = []) => schema({ ...leasePropertie
 const tool = (name, description, inputSchema, readOnly = false) => ({ name, description, inputSchema,
   annotations: { readOnlyHint: readOnly, openWorldHint: true, idempotentHint: readOnly } });
 
+export const extensionUpdateHint = 'browser_extensions action:"update" updates BezBrowser itself on demand, separate from scheduled GitHub updates. '
+  + 'For extension-only reload use a local package, native executor and managed unpacked profile. BezBrowser needs a connected bridge; other extensions need running macOS Chrome, an unlocked session, developer Reload and Automation access. '
+  + 'After reconnect check action:"status" with the original requestId and verify the new BezBrowser version and changed boot ID.';
+
 export const definitions = [
   tool('browser_script_save', 'Save a page script and return its metadata and revision. Chrome requires “Allow User Scripts” for primary injection.', schema({
     name: { type: 'string', pattern: '^[a-z0-9._-]{1,64}$' }, code: { type: 'string', maxLength: 262144 },
@@ -90,7 +94,7 @@ export const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'Manage extensions across Chrome profiles with per-profile receipts, native restart by default for installs, and macOS UI install via lifecycle:\"ui\".', schema({
+  tool('browser_extensions', 'Manage extensions with per-profile receipts. Installs default to browser restart; macOS supports lifecycle:"ui". ' + extensionUpdateHint, schema({
     ...browserProperty, profile: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Profile name, directory, profileId, browserId, * or an array of selectors.' },
     profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
