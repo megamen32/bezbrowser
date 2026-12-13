@@ -39,8 +39,8 @@ class Bridge extends EventEmitter {
   async close() {}
 }
 function dir(t) { const path = mkdtempSync(join(tmpdir(), 'bez-native-manager-')); t.after(() => rmSync(path, { recursive: true, force: true })); return path; }
-function managerFixture(t, runWorker, profiles = [profile()], bridge = new Bridge()) {
-  const store = new LeaseStore(dir(t));
+function managerFixture(t, runWorker, profiles = [profile()], bridge = new Bridge(), options = {}) {
+  const store = new LeaseStore(dir(t), options);
   const manager = createExtensionManager({ profiles, store, bridge, runWorker, profileOperation: (_ids, run) => Promise.resolve().then(run) });
   t.after(async () => { await manager.close(); store.close(); });
   return { manager, store, bridge };
@@ -171,6 +171,35 @@ test('connect opens an exact native profile and verifies its existing extension'
   const result = await manager.call('connect', { extensionId, requestId: 'connect-profile' }, { principal: 'alice' });
   assert.equal(result.native.action, 'connect');
   assert.equal(result.verification.live, 'verified');
+});
+
+test('connect opens a sibling while its group lease remains intact and install stays blocked', async t => {
+  let now = 10000; const calls = [];
+  const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 4' })];
+  const { manager, store } = managerFixture(t, async (p, request) => { calls.push([p.id, request.action]); return nativeResult; }, profiles, new Bridge(['b1', 'b2']), { now: () => now });
+  const lease = store.acquire({ browserId: 'b1', tabId: 1, principal: 'bob' });
+  const result = await manager.call('connect', { profileId: 'sibling', extensionId, requestId: 'connect-sibling', lifecycle: 'restart', updateMode: 'restart' }, { principal: 'alice' });
+  assert.equal(result.verification.live, 'verified');
+  assert.deepEqual(calls, [['sibling', 'connect']]);
+  assert.deepEqual(store.owned('b1', 1, 'bob'), lease);
+  await assert.rejects(manager.call('install', { profileId: 'sibling', source: '/package', requestId: 'install-sibling' }, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
+  assert.equal(calls.length, 1);
+  now++;
+  assert.ok(store.check({ browserId: 'b1', tabId: 1, leaseId: lease.leaseId, principal: 'bob' }).expiresAt > lease.expiresAt);
+});
+
+test('supervised connect permits a target lease but restart still checks ownership and expiry', async t => {
+  let now = 10000; const calls = [];
+  const profiles = [profile({ browserId: 'b1', lifecycle: { mode: 'supervised' } })];
+  const { manager, store } = managerFixture(t, async (_, request) => { calls.push(request.action); return nativeResult; }, profiles, new Bridge(['b1']), { now: () => now });
+  const lease = store.acquire({ browserId: 'b1', tabId: 1, principal: 'bob' });
+  const result = await manager.call('connect', { extensionId, requestId: 'connect-target' }, { principal: 'alice' });
+  assert.equal(result.verification.live, 'verified');
+  await assert.rejects(manager.call('update', { extensionId, updateMode: 'restart', requestId: 'blocked' }, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
+  await manager.call('update', { extensionId, updateMode: 'restart', requestId: 'own' }, { principal: 'bob' });
+  now = lease.expiresAt;
+  await manager.call('update', { extensionId, updateMode: 'restart', requestId: 'expired' }, { principal: 'alice' });
+  assert.deepEqual(calls, ['connect', 'update', 'update']);
 });
 
 test('bootstrap sync is a durable native action with live extension verification', async t => {

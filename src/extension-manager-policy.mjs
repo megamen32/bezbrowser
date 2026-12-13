@@ -150,3 +150,8 @@ export const fleetManagementComplete = profiles => profiles.every(item =>
   item.status === 'completed' && (!item.verification || item.verification.live === 'verified'));
 export const fleetUpdateComplete = (profiles, selectedCount) => profiles.length === selectedCount &&
   profiles.every(profile => profile.status === 'completed' && profile.result?.verification?.live === 'verified');
+export function leaseGuardDecision({ action, affectedBrowserIds, foreignLeases, force }) {
+  if (action === 'connect' || force || !foreignLeases.length) return { allow: true };
+  return { allow: false, code: 'PROFILE_IN_USE', details: { affectedBrowserIds,
+    leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false } };
+}
