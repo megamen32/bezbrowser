@@ -25,6 +25,22 @@ const proof = { live: 'verified', runtimeCodeVersion: version, browserId: bindin
 const journal = () => ({ ...d.createUpdateJournal(prefix, installed, manifest, policy, bindings), release });
 const runtime = { runtimeVerification: 1, runtimeCodeVersion: version, pendingCommands: 0, profileGates: [], leases: [] };
 
+test('local policy binds only the installed loopback service and waits for all its callers', () => {
+  const local = { role: 'local', enabled: true, profileIds: [] };
+  for (const [host, authority] of [['127.0.0.1', '127.0.0.1'], ['localhost', 'localhost'], ['::1', '[::1]']]) {
+    const cfg = { host, port: 17865, deviceKey: config.deviceKey, autoUpdate: local };
+    assert.equal(d.localOrigin(cfg), `http://${authority}:17865`);
+    const owner = { ...receipt, serverUrl: `ws://${authority}:17865/bridge`, service: 'launchd' };
+    assert.equal(d.centralBootstrapPath({ current, receipt: owner }, cfg, local), current + '/extension/bootstrap.json');
+    assert.throws(() => d.centralBootstrapPath({ current, receipt: { ...owner, service: 'none' } }, cfg, local),
+      { code: 'LOCAL_MANAGED_SERVICE_REQUIRED' });
+    for (const patch of [{ port: 0 }, { bridgePath: '/other' }, { mcpPath: '//remote.test' }, { autoUpdate: { ...local, authConfigPath: '/remote' } }])
+      assert.throws(() => d.localOrigin({ ...cfg, ...patch }), { code: 'LOCAL_ENDPOINT_MISMATCH' });
+  }
+  assert.equal(d.busy({ ...runtime, leases: [{ browserId: 'other' }] }, local, []), true);
+  assert.equal(d.runtimeServerReady(runtime, local, '0.4.2'), false);
+});
+
 test('policy and release plans preserve downgrade, version reuse and same-version proof requirements', () => {
   assert.deepEqual(d.validatePolicy(policy), { ...policy, channel: DEFAULT_CHANNEL, intervalSeconds: 900 });
   assert.equal(d.validatePolicy({ enabled: true, role: 'central', profileIds: [] }).role, 'central');

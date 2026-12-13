@@ -32,7 +32,7 @@ form.addEventListener('submit', async event => {
       deviceKey: $('deviceKey').value || existing.deviceKey,
       browserLabel: $('browserLabel').value });
     if (!config.serverUrl || !config.deviceKey) throw new Error('Введите адрес сервера и ключ подключения.');
-    await chrome.storage.local.set(config);
+    await chrome.storage.local.set({ ...config, explicitOptions: true });
     hasDeviceKey = true;
     $('deviceKey').value = '';
     $('deviceKey').placeholder = 'Ключ сохранён; введите новый для замены';
