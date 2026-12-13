@@ -57,6 +57,12 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() =
   return true;
 })()`;
 const evaluated = response => response?.result?.value;
+export function submissionConfirmationPlan(selector, text, before, timeoutMs = 3000) {
+  if (!selector) return null;
+  if (!Number.isSafeInteger(before) || before < 0)
+    fail('CONFIRMATION_BASELINE_UNAVAILABLE', 'Cannot establish the page confirmation baseline; submission was not attempted.', { dispatched: false });
+  return `new Promise(resolve => { const end=Date.now()+${timeoutMs}; const check=()=>{ const items=[...document.querySelectorAll(${JSON.stringify(selector)})]; if(items.length>${before} && items.slice(${before}).some(el=>el.textContent.includes(${JSON.stringify(text)}))) return resolve(true); if(Date.now()>=end)return resolve(false); setTimeout(check,50); }; check(); })`;
+}
 const LOGIN_STATE = `(() => {
   const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
   const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
@@ -670,9 +676,16 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       await step('evaluate', { expression: focusExpression(args.selector), awaitPromise: false });
       return step('key', { key: args.key, ...(args.code !== undefined ? { code: args.code } : {}), ...(args.modifiers !== undefined ? { modifiers: args.modifiers } : {}) });
     });
+    if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
+      fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
     if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
+      const count = args.confirmationSelector ? `document.querySelectorAll(${JSON.stringify(args.confirmationSelector)}).length` : null;
+      const before = count ? evaluated(await step('evaluate', { expression: count, awaitPromise: false })) : null;
+      const expression = submissionConfirmationPlan(args.confirmationSelector, args.text, before, 3000);
       const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
-      return { ...typed, submitted: await submit(step, args.selector ?? null) };
+      const submitMethod = await submit(step, args.selector ?? null);
+      const submitted = expression ? evaluated(await step('evaluate', { expression, awaitPromise: true })) === true : false;
+      return { ...typed, submitAttempted: true, submitted, submitMethod };
     });
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',

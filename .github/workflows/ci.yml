@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test-and-package:
     name: Node 24 tests and package
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out source
@@ -34,6 +34,22 @@ jobs:
 
       - name: Run full test suite
         run: npm test
+
+      - name: Exercise isolated browser submit and synthetic downloads
+        env:
+          BEZBROWSER_SUBMIT_ONLY: '1'
+        run: |
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/bezbrowser-browsers" npx --yes --package=playwright@1.58.2 playwright install chromium
+          find "$RUNNER_TEMP/bezbrowser-browsers" -maxdepth 3 -type f -name chrome -printf '%P\n'
+          BEZBROWSER_CHROME=$(find "$RUNNER_TEMP/bezbrowser-browsers" -type f \( -path '*/chrome-linux64/chrome' -o -path '*/chrome-linux/chrome' \) -print -quit)
+          test -x "$BEZBROWSER_CHROME"
+          export BEZBROWSER_CHROME
+          mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
+          BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || {
+            echo 'Isolated browser acceptance failed; synthetic assertion locations:'
+            grep -E '^test at test/chrome-integration.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-browser-test.log" | head -1 || true
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash

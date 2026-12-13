@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, cpSync, writeFileSync, rmSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { randomBytes, createHash } from 'node:crypto';
+import { spawn, execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { startServer } from '../src/server.mjs';
 
@@ -19,7 +20,7 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     const chromeArgs = [
       '--headless=new','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-background-networking',
       '--disable-component-update','--disable-sync','--no-first-run','--no-default-browser-check',
-      `--user-data-dir=${join(root,'profile')}`,`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,'about:blank',
+      `--user-data-dir=${join(root,'profile')}`,'--profile-directory=Profile 4',`--disable-extensions-except=${extension}`,`--load-extension=${extension}`,'about:blank',
     ];
     let chromeLog='';
     const launchChrome = () => {
@@ -73,6 +74,71 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     const b=(await call('browser_tabs',{action:'create',url:html('Agent B'),owner:'agent-b'},'agent-b')).structuredContent;
     const argsA={tabId:a.lease.tabId,leaseId:a.lease.leaseId};
     const argsB={tabId:b.lease.tabId,leaseId:b.lease.leaseId};
+    await call('browser_evaluate',{...argsA,expression:`document.body.insertAdjacentHTML('beforeend',
+      '<form id="synthetic-form"><input id="synthetic-input"><button type="submit">Send</button></form><div id="accepted"></div>');
+      document.querySelector('#synthetic-form').onsubmit = e => { e.preventDefault(); if (window.acceptSubmission) setTimeout(() => {
+        const el=document.createElement('span');el.textContent=document.querySelector('#synthetic-input').value;document.querySelector('#accepted').append(el); }, 100); }; true`});
+    const ignored=await call('browser_type',{...argsA,selector:'#synthetic-input',text:'synthetic',submit:true,confirmationSelector:'#accepted span',requestId:'synthetic-ignored'});
+    assert.equal(ignored.structuredContent.submitted,false);
+    assert.equal(ignored.structuredContent.submitAttempted,true);
+    const ignoredCount=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#accepted").childElementCount'})).structuredContent;
+    assert.equal(ignoredCount.result.value,0);
+    await call('browser_evaluate',{...argsA,expression:'document.querySelector("#accepted").innerHTML="<span>synthetic</span>"'});
+    await call('browser_evaluate',{...argsA,expression:'window.acceptSubmission=true'});
+    const accepted=await call('browser_type',{...argsA,selector:'#synthetic-input',text:'synthetic',clear:true,submit:true,confirmationSelector:'#accepted span',requestId:'synthetic-delayed'});
+    assert.equal(accepted.structuredContent.submitted,true);
+    await call('browser_type',{...argsA,selector:'#synthetic-input',text:'synthetic',clear:true,submit:true,confirmationSelector:'#accepted span',requestId:'synthetic-delayed'});
+    const replayCount=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#accepted").childElementCount'})).structuredContent;
+    assert.equal(replayCount.result.value,2);
+    if(process.env.BEZBROWSER_ARTIFACT_DIR){
+      const target=process.env.BEZBROWSER_ARTIFACT_DIR;
+      assert.ok(target.startsWith('/'));
+      const downloads=join(root,'downloads');mkdirSync(downloads);
+      const web=createServer((req,res)=>{const n=Number(req.url.slice(1));if(!Number.isInteger(n)||n<0||n>12){res.writeHead(404).end();return}
+        res.writeHead(200,{'content-type':'application/octet-stream','content-disposition':`attachment; filename="result-${n}.txt"`});res.end(`synthetic-response-${n}\n`)});
+      await new Promise(resolve=>web.listen(0,'127.0.0.1',resolve));
+      t.after(()=>new Promise(resolve=>web.close(resolve)));
+      const origin=`http://127.0.0.1:${web.address().port}`;
+      const items=[];
+      for(let n=0;n<13;n++){
+        const page=html(`Synthetic ${n}`);
+        const tab=(await call('browser_tabs',{action:'create',url:page})).structuredContent;
+        const own={tabId:tab.lease.tabId,leaseId:tab.lease.leaseId};
+        await call('browser_evaluate',{...own,expression:`document.body.innerHTML='<form><input id="q"><input id="file" type="file"><button>Send</button></form><div id="accepted"></div>';document.querySelector('form').onsubmit=e=>{e.preventDefault();let x=document.createElement('span');x.textContent=document.querySelector('#q').value;document.querySelector('#accepted').append(x)};true`});
+        const file=`upload-${n}.txt`,content=`synthetic-upload-${n}`;
+        await call('browser_files_upload',{...own,selector:'#file',files:[{name:file,data:Buffer.from(content).toString('base64')}]});
+        const attachment=await call('browser_evaluate',{...own,expression:'document.querySelector("#file").files[0].name'});
+        assert.equal(attachment.structuredContent.result.value,file);
+        const prompt=`synthetic-prompt-${n}`;
+        const sent=await call('browser_type',{...own,selector:'#q',text:prompt,submit:true,confirmationSelector:'#accepted span',requestId:`synthetic-send-${n}`});
+        assert.equal(sent.structuredContent.submitAttempted,true);assert.equal(sent.structuredContent.submitted,true);
+        const observed=await call('browser_evaluate',{...own,expression:'[...document.querySelectorAll("#accepted span")].map(e=>e.textContent)'});
+        assert.deepEqual(observed.structuredContent.result.value,[prompt]);
+        items.push({tab:`synthetic-tab-${n}`,file:`result-${n}.txt`,own,downloadUrl:`${origin}/${n}`});
+      }
+      await runtime.close();runtime=await startServer({...config,port});await waitFor(()=>runtime.service.bridge.list().length===1);
+      for(const entry of items){
+        const lease=(await call('browser_tab_claim',{tabId:entry.own.tabId,leaseId:entry.own.leaseId})).structuredContent;
+        entry.own.leaseId=lease.leaseId;
+        const count=await call('browser_evaluate',{...entry.own,expression:'document.querySelectorAll("#accepted span").length'});
+        assert.equal(count.structuredContent.result.value,1);
+        const started=(await call('browser_files_download',{...entry.own,url:entry.downloadUrl,filename:entry.file})).structuredContent;
+        const completed=(await call('browser_files_status',{...entry.own,downloadId:started.downloads[0].id,kind:'download',waitMs:10000})).structuredContent;
+        assert.equal(completed.downloads[0].state,'complete');
+        const bytes=readFileSync(completed.downloads[0].filename);
+        assert.equal(bytes.toString(),`synthetic-response-${Number(entry.tab.split('-').at(-1))}\n`);
+        writeFileSync(join(downloads,entry.file),bytes,{flag:'wx',mode:0o600});
+        entry.size=bytes.length;entry.sha256=createHash('sha256').update(bytes).digest('hex');
+        await call('browser_tabs',{action:'close',...entry.own});delete entry.own;delete entry.downloadUrl;
+      }
+      writeFileSync(join(downloads,'manifest.json'),JSON.stringify(items),{flag:'wx',mode:0o600});
+      const tmp=join(target,'bundle.tar.tmp');
+      execFileSync('tar',['-cf',tmp,'-C',downloads,'manifest.json',...items.map(x=>x.file)]);
+      renameSync(tmp,join(target,'bundle.tar'));
+      writeFileSync(join(target,'READY.tmp'),'ready\n',{flag:'wx',mode:0o600});renameSync(join(target,'READY.tmp'),join(target,'READY'));
+      t.diagnostic('Verified 13 synthetic uploads, submissions, reconnects and downloads; archive ready.');
+    }
+    if(process.env.BEZBROWSER_SUBMIT_ONLY) return;
     await Promise.all([
       call('browser_type',{...argsA,selector:'#value',text:'value-a'}),
       call('browser_type',{...argsB,selector:'#value',text:'value-b'},'agent-b'),
