@@ -74,6 +74,8 @@ export function createAccountTools({ bridge, stateDir, requestTimeoutMs, now = D
     const sender = queue.device(record.envelope.senderKeyId);
     if (!sender)
       fail('SENDER_UNTRUSTED', 'The source device is no longer trusted; pair it again and save a fresh snapshot.');
+    // Claim happens outside the dispatch try: a failed claim (someone else
+    // claimed first) must never release their claim.
     if (!dryRun) queue.claim(snapshotId);
     let result;
     try {
