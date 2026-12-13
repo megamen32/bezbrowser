@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBrowserFeatures, TAB_FEATURE_OPERATIONS, PROFILE_FEATURE_OPERATIONS } from '../extension/browser-features.js';
+import { createBrowserFeatures, TAB_FEATURE_OPERATIONS, PROFILE_FEATURE_OPERATIONS, resourceSavePlan } from '../extension/browser-features.js';
 import { FEATURE_TOOL_OPERATIONS, featureOperationMutates, featureToolDefinitions } from '../src/feature-tools.mjs';
 
 function event() {
@@ -8,6 +8,12 @@ function event() {
   return { addListener: fn => handlers.add(fn), removeListener: fn => handlers.delete(fn),
     emit: (...args) => { for (const fn of handlers) fn(...args); }, get count() { return handlers.size; } };
 }
+test('resource save planning rejects unsafe or ambiguous targets without effects', () => {
+  assert.deepEqual(resourceSavePlan({selector:'#image',filename:'original.png'}),{selector:'#image',backendNodeId:undefined,transform:null});
+  for (const args of [{filename:'x'}, {selector:'#x',backendNodeId:1,filename:'x'}, {selector:'#x',filename:'../x'},
+    {selector:'#x',filename:'x',transform:'png',transformedFilename:'x'}, {selector:'#x',filename:'x',transform:'jpeg'}])
+    assert.throws(()=>resourceSavePlan(args));
+});
 function fixture({ cdpHandler, storageFailure = false, storedAudit = [] } = {}) {
   const calls = [], persisted = {}, native = [];
   let downloadId = 40;

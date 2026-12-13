@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, cpSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -40,6 +40,9 @@ test('real Chrome extension feature lifecycle: files, virtual clipboard, dialog,
         response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8',
           'content-disposition': 'attachment; filename="feature-result.txt"', 'content-length': bytes.length });
         response.end(bytes);
+      } else if (url.pathname === '/pixel.svg') {
+        response.writeHead(200, { 'content-type':'image/svg+xml' });
+        response.end('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>');
       } else if (url.pathname === '/trace') {
         request.resume();
         response.writeHead(200, { 'content-type': 'application/json' });
@@ -196,6 +199,31 @@ test('real Chrome extension feature lifecycle: files, virtual clipboard, dialog,
     const filename = completed.downloads[0].filename;
     assert.equal(dirname(filename), downloads);
     assert.deepEqual(readFileSync(filename), bytes);
+    await evaluate(`document.body.insertAdjacentHTML('beforeend', '<img id="fixture-resource" src="/pixel.svg">'); true`);
+    const saved = await call('browser_files_save_resource', { ...own, selector:'#fixture-resource', filename:'fixture-copy.svg' });
+    assert.equal(saved.original.download.state,'complete');
+    assert.equal(saved.original.size,readFileSync(saved.original.download.filename).length);
+    assert.equal(saved.original.sha256,createHash('sha256').update(readFileSync(saved.original.download.filename)).digest('hex'));
+    await evaluate(`(() => {const blob=new Blob(['synthetic blob'],{type:'text/plain'});document.body.insertAdjacentHTML('beforeend','<a id="blob-resource">blob</a><a id="data-resource">data</a>');document.querySelector('#blob-resource').href=URL.createObjectURL(blob);document.querySelector('#data-resource').href='data:text/plain;base64,c3ludGhldGljIGRhdGE=';return true})()`);
+    for (const [selector, expected] of [['#blob-resource','synthetic blob'],['#data-resource','synthetic data']]) {
+      const result=await call('browser_files_save_resource',{...own,selector,filename:selector.slice(1)+'.txt'});
+      const output=readFileSync(result.original.download.filename);
+      assert.equal(output.toString(),expected);
+      assert.equal(result.original.sha256,createHash('sha256').update(output).digest('hex'));
+    }
+    const transformed=await call('browser_files_save_resource',{...own,selector:'#fixture-resource',filename:'original.svg',transform:'png',transformedFilename:'converted.png'});
+    const png=readFileSync(transformed.transformed.download.filename);
+    assert.deepEqual(png.subarray(0,8),Buffer.from('89504e470d0a1a0a','hex'));
+    assert.equal(transformed.transformed.sha256,createHash('sha256').update(png).digest('hex'));
+    assert.deepEqual([transformed.transformed.width,transformed.transformed.height],[2,2]);
+    const rootNode=await call('browser_cdp',{...own,method:'DOM.getDocument',params:{}});
+    const node=await call('browser_cdp',{...own,method:'DOM.querySelector',params:{nodeId:rootNode.root.nodeId,selector:'#data-resource'}});
+    const described=await call('browser_cdp',{...own,method:'DOM.describeNode',params:{nodeId:node.nodeId}});
+    const byElement=await call('browser_files_save_resource',{...own,backendNodeId:described.node.backendNodeId,filename:'element.txt'});
+    assert.equal(readFileSync(byElement.original.download.filename,'utf8'),'synthetic data');
+    const deniedSave=await rpc('browser_files_save_resource',{...own,selector:'#fixture-resource',filename:'denied.svg'},'other-agent');
+    assert.equal(deniedSave.isError,true);
+    assert.match(JSON.stringify(deniedSave),/LEASE_REQUIRED/);
     const audit = await call('browser_audit');
     assert.ok(audit.entries.some(entry => entry.operation === 'files.upload' && entry.status === 'completed'));
     assert.ok(audit.entries.some(entry => entry.operation === 'files.download' && entry.status === 'completed'));
