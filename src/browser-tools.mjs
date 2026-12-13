@@ -76,9 +76,10 @@ export const definitions = [
   tool('browser_click', 'Click a CSS selector or viewport coordinates in the owned tab.', tabSchema({
     selector: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' }, button: { type: 'string', enum: ['left','right','middle'], default: 'left' },
   })),
-  tool('browser_type', 'Insert text into the owned page, optionally focusing and clearing a CSS selector. submit:true presses Enter afterwards. Does not use the shared clipboard.', tabSchema({
+  tool('browser_type', 'Insert text into the owned page. submit:true attempts submission; provide confirmationSelector to verify a new matching page element contains the submitted text. submitted:false means acceptance was not confirmed. Reuse requestId on retries.', tabSchema({
     text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
     submit: { type: 'boolean', default: false, description: 'Submit after typing: the form\'s submit button, else Enter.' },
+    confirmationSelector: { type: 'string', minLength: 1, description: 'Page elements representing accepted messages. A new matching element containing the submitted text confirms acceptance.' },
   }, ['text'])),
   tool('browser_key', 'Dispatch a keyboard key (Enter, Tab, Escape, ctrl+a, ...) to the owned tab, optionally focusing a CSS selector first.', tabSchema({
     key: { type: 'string' }, selector: { type: 'string', description: 'Focus this element before the key.' },

@@ -499,16 +499,34 @@ test('browser_key focuses a selector and browser_type submit presses Enter in on
   assert.match(seen[0].args.expression,/#q/);
   assert.equal(seen[1].args.key,'Enter');
   assert.equal(seen[1].args.selector,undefined);
+  await assert.rejects(f.service.callTool('browser_type',{tabId:1,text:'hi',submit:true},{principal:'a',requestId:'auto-generated'}),
+    {code:'REQUEST_ID_REQUIRED'});
   seen.length=0;
-  const typed=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t1'});
+  const typed=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true,requestId:'t1'},{principal:'a',requestId:'t1'});
   assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','evaluate','key']);
   assert.equal(seen[0].args.submit,undefined);
-  assert.equal(typed.submitted,'key');
+  assert.equal(typed.submitted,false);
+  assert.equal(typed.submitAttempted,true);
   seen.length=0; submitMode='click';
-  const clicked=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true},{principal:'a',requestId:'t2'});
+  const clicked=await f.service.callTool('browser_type',{tabId:1,text:'hi',selector:'#q',submit:true,requestId:'t2'},{principal:'a',requestId:'t2'});
   assert.deepEqual(seen.map(x=>x.operation),['type','evaluate','click']);
   assert.equal(seen[2].args.selector,'[data-bezbrowser-submit]');
-  assert.equal(clicked.submitted,'click');
+  assert.equal(clicked.submitted,false);
+  assert.equal(clicked.submitAttempted,true);
+});
+
+test('a disconnected submission is never sent twice with the same operation key', async t => {
+  let clicks=0;
+  const f=await fixture(t, async (frame,socket)=>{
+    if(frame.operation==='type') return {typed:true};
+    if(frame.operation==='evaluate') return {result:{value:'click'}};
+    if(frame.operation==='click'){clicks++;socket.terminate();return Symbol.for('no-response');}
+  });
+  const args={tabId:1,selector:'#q',text:'synthetic',submit:true,requestId:'same-operation'};
+  await assert.rejects(f.service.callTool('browser_type',args,{principal:'a'}),{code:'OUTCOME_UNKNOWN'});
+  await f.connect('worker-2');
+  await assert.rejects(f.service.callTool('browser_type',args,{principal:'a'}));
+  assert.equal(clicks,1);
 });
 
 test('browser_login uses a Chrome suggestion only when Chrome previews it', async t => {

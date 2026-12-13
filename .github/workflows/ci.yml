@@ -35,6 +35,14 @@ jobs:
       - name: Run full test suite
         run: npm test
 
+      - name: Exercise isolated browser submit and synthetic downloads
+        env:
+          BEZBROWSER_CHROME: /usr/bin/google-chrome
+          BEZBROWSER_SUBMIT_ONLY: '1'
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
+          BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || { echo 'Isolated browser acceptance failed.'; exit 1; }
+
       - name: Package and verify public source
         shell: bash
         run: |
