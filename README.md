@@ -79,6 +79,8 @@ Local directories, ZIPs, CRXs and Web Store IDs or URLs use the macOS UI install
 Нужен Node.js 22.13 или новее. На Mac Intel со старым Node установщик умеет подготовить собственный зафиксированный runtime.
 
 ```bash
+git clone https://github.com/megamen32/bezbrowser.git
+cd bezbrowser
 npm ci
 npm test
 node --test scripts/install.test.mjs
