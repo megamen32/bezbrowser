@@ -136,6 +136,23 @@ export const definitions = [
   tool('take_snapshot', 'Read the explicitly owned tab accessibility tree.', tabSchema(), true),
   tool('take_screenshot', 'Capture the explicitly owned tab.', tabSchema({ format: { type: 'string', enum: ['png','jpeg','webp'] }, fullPage: { type: 'boolean' } }), true),
   tool('evaluate_script', 'Evaluate a JavaScript expression in the explicitly owned tab.', tabSchema({ expression: { type: 'string' }, awaitPromise: { type: 'boolean' } }, ['expression'])),
+  tool('browser_account_save', 'Collect cookies (including HttpOnly and partitioned) plus localStorage and sessionStorage for ONE explicit HTTPS origin in the connected source profile, encrypt them locally for each trusted device and queue the encrypted snapshot. The server never sees plaintext. Pair the target devices first with browser_account_list {browserId}.', schema({
+    ...browserProperty, origin: { type: 'string', description: 'Exact HTTPS origin, no path or query, e.g. https://app.example.com' },
+    ttlMs: { type: 'integer', minimum: 60000, maximum: 86400000, description: 'Snapshot lifetime, default 15 minutes.' },
+    timeoutMs: { type: 'integer', minimum: 1 },
+  }, ['origin'])),
+  tool('browser_account_list', 'List paired device keys (with fingerprints for visual verification) and live snapshots. Supply browserId to pair that connected browser as a trusted device and return its fingerprint.', schema({
+    ...browserProperty,
+  }), true),
+  tool('browser_account_apply', 'Apply a queued encrypted snapshot on the target profile. dry_run (default true) decrypts locally and reports the diff without changing anything. A real apply consumes the snapshot once and stores a rollback copy of the replaced state on the target.', schema({
+    ...browserProperty, snapshot_id: { type: 'string', description: 'snapshotId from browser_account_save or browser_account_list' },
+    target_profile: { type: 'string', description: 'Target browserId (or unique browser label) from browser_status' },
+    dry_run: { type: 'boolean', description: 'Preview the diff without applying. Default true.' },
+    timeoutMs: { type: 'integer', minimum: 1 },
+  }, ['snapshot_id', 'target_profile'])),
+  tool('browser_account_revoke_device', 'Remove a device key from the trusted list. Future snapshots will not be readable by it; already saved snapshots stay protected by their own TTL and one-shot delivery.', schema({
+    key_id: { type: 'string', description: 'keyId from browser_account_list' },
+  }, ['key_id'])),
 ];
 
 definitions.push(...domToolDefinitions({tool,tabSchema}),
