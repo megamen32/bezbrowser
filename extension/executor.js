@@ -613,7 +613,9 @@ export function createExecutor({ chrome, now = Date.now,
       case 'tabs.list':
         await waitForLeaseGroups(chrome);
         {
-          const observed = routeEpochs ? await routeEpochs.snapshot(() => chrome.tabs.query(args)) : await chrome.tabs.query(args);
+          let observed;
+          try { observed = routeEpochs ? await routeEpochs.snapshot(() => chrome.tabs.query(args), () => guard(command, connection, false)) : await chrome.tabs.query(args); }
+          catch { guard(command, connection, false); observed = await chrome.tabs.query(args); }
           result = observed.map(tab => ({ ...metadata(tab), ...(tab.tabEpoch ? { tabEpoch: tab.tabEpoch } : {}) }));
         }
         break;

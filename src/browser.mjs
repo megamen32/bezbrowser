@@ -180,9 +180,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   const routeSnapshot = (browserId, tab) => ({ browserId, tabId: tab?.tabId ?? tab?.id, windowId: tab?.windowId,
     origin: tabOrigin(tab?.url), epoch: tab?.tabEpoch,
     reliable: Number.isSafeInteger(tab?.windowId) && typeof tab?.tabEpoch === 'string' && /^https?:\/\//i.test(tab?.url ?? '') && Boolean(tabOrigin(tab?.url)) });
-  async function routeTabs(connection, context) {
+  async function routeTabs(connection, context, timeoutMs) {
     if (connection.routeLabelsVersion !== 1) fail('UNSUPPORTED', 'The connected extension does not support route labels.');
-    const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, recordReceipt: false, signal: context.signal });
+    const tabs = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, recordReceipt: false, signal: context.signal, timeoutMs });
     if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed during tab observation.');
     if (!Array.isArray(tabs) || tabs.some(tab => !Number.isSafeInteger(tab?.tabId ?? tab?.id))) fail('INVALID_TAB_LIST', 'The browser returned an incomplete tab list.');
     store.reconcileRoutes(connection.browserId, tabs.map(tab => routeSnapshot(connection.browserId, tab)));
@@ -524,7 +524,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (remaining < 1) fail('PROFILE_BUSY', 'The claim deadline expired before dispatch.', {
           dispatched: false, browserId: connection.browserId, tabId: args.tabId,
         });
-        const tabs = args.expectedRoute ? await routeTabs(connection, context) : await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {},
+        const tabs = args.expectedRoute ? await routeTabs(connection, context, remaining) : await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {},
           signal: context.signal, principal: caller(context), timeoutMs: remaining, recordReceipt: false });
         const list = Array.isArray(tabs) ? tabs : tabs?.tabs;
         const tab = Array.isArray(list) && list.find(tab => (tab.tabId ?? tab.id) === args.tabId);
@@ -555,7 +555,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const snapshot = routeSnapshot(connection.browserId, tab);
       if (snapshot.windowId !== args.windowId) fail('ROUTE_MISMATCH', 'The requested window does not match the observed tab.');
       return store.bindRoute({ snapshot, principal: caller(context), routeKey: args.routeKey, leaseId: args.leaseId });
-    });
+    }, { signal: context.signal });
 
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
@@ -566,7 +566,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const action = args.action || 'list';
       if (action === 'list') {
         if (connection.routeLabelsVersion === 1) return profileOperation(connection.browserId, async () => {
-          const tabs = await routeTabs(connection, context);
+          const tabs = await routeTabs(connection, context, args.timeoutMs);
           let leases = store.list(connection.browserId);
           const byTab = new Map(leases.map(lease => [lease.tabId, lease]));
           const annotated = tabs.map(tab => {
@@ -579,7 +579,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
           leases = leases.filter(lease => { const record = membership?.get(lease.tabId); return record?.fence === lease.fence && record.session.sessionGroup.id === sessionGroup.id; });
           const ids = new Set(leases.map(lease => lease.tabId));
           return { browserId: connection.browserId, routeLabelsVersion: 1, tabs: annotated.filter(tab => ids.has(tab.tabId ?? tab.id)), leases };
-        });
+        }, { signal: context.signal, timeoutMs: args.timeoutMs });
         const tabs = await dispatch(connection, 'tabs.list', {}, context, undefined,
           { requestId: args.requestId ?? context.requestId, timeoutMs: args.timeoutMs });
         let leases = store.list(connection.browserId);

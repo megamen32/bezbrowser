@@ -59,8 +59,9 @@ export function createRouteEpochs(chrome, uuid = () => crypto.randomUUID()) {
   listen(chrome.tabs.onDetached, tabId => change(tabId, { type: 'detached' }));
   listen(chrome.tabs.onReplaced, (added, removed) => Promise.all([change(added, { type: 'replaced' }), change(removed, { type: 'replaced' })]));
   listen(chrome.webNavigation?.onCommitted, event => change(event.tabId, { type: 'committed', ...event }));
-  return { async snapshot(query) {
+  return { async snapshot(query, guard = () => {}) {
     for (;;) {
+      guard();
       const observed = revision;
       const result = await run(async () => {
         const tabs = [];
