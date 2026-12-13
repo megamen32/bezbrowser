@@ -39,6 +39,13 @@ export const definitions = [
     waitMs: { type: 'integer', minimum: 0, maximum: 60000 }, limit: { type: 'integer', minimum: 1, maximum: 500 },
   }), true),
   tool('browser_status', 'List connected bezbrowser extensions and current leases. Does not connect through Chrome autoConnect.', schema(), true),
+  tool('browser_events_wait_many', 'Wait concurrently for events in up to 32 tabs. Arm browser_events on each tab before the action; supply its cursor and lease. Returns independent event, timeout or error outcomes. One bounded wait does not claim another owner’s tab.', schema({
+    ...browserProperty,
+    tabs: {type:'array',minItems:1,maxItems:32,items:schema({tabId:{type:'integer',minimum:0},leaseId:{type:'string'},cursor:{type:'integer',minimum:0},epoch:{type:'string'},generation:{type:'string'}},['tabId','cursor'])},
+    methods:{type:'array',minItems:1,maxItems:32,items:{type:'string',minLength:1,maxLength:128}},
+    domains:{type:'array',maxItems:4,uniqueItems:true,items:{type:'string',enum:['Page','Runtime','Log','Network']}},
+    waitMs:{type:'integer',minimum:1,maximum:29000,default:5000},
+  },['tabs','methods']), true),
   tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
     ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },
     url: { type: 'string' }, active: { type: 'boolean', default: false }, windowId: { type: 'integer' },

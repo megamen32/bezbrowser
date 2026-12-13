@@ -8,11 +8,19 @@ import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
-import { createBrowserService, submissionConfirmationPlan } from '../src/browser.mjs';
+import { createBrowserService, submissionConfirmationPlan, multiEventWaitPlan } from '../src/browser.mjs';
 import { LeaseStore } from '../src/leases.mjs';
 
 const key = 'a'.repeat(64);
 const proof = text => createHmac('sha256', key).update(text).digest('hex');
+
+test('multi-event plan is deterministic and rejects duplicate tabs and unbounded deadlines', () => {
+  const args={tabs:[{tabId:1,cursor:0}],methods:['Page.loadEventFired'],waitMs:500};
+  assert.deepEqual(multiEventWaitPlan(args),multiEventWaitPlan(args));
+  assert.equal(multiEventWaitPlan(args)[0].timeoutMs,1500);
+  for(const patch of [{waitMs:0},{waitMs:30000},{tabs:[{tabId:1,cursor:0},{tabId:1,cursor:0}]}])
+    assert.throws(()=>multiEventWaitPlan({...args,...patch}),{code:'INVALID_ARGUMENT'});
+});
 
 test('submission confirmation planning is pure and fails closed on invalid observations', () => {
   assert.equal(submissionConfirmationPlan(undefined, 'x', null, 50), null);
@@ -494,6 +502,47 @@ test('tab actions without leaseId reuse the caller lease or claim an unleased ta
   await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,expression:'3'},{principal:'b'}),{code:'TAB_LEASED'});
   await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:'wrong',expression:'4'},{principal:'a'}),{code:'LEASE_REQUIRED'});
   assert.equal(seen.length,2);
+});
+
+test('multi-tab event waits return independent outcomes and do not claim foreign leases', async t => {
+  const seen=[];
+  const f=await fixture(t,async frame=>{
+    seen.push(frame);
+    if(frame.operation==='events.read') return frame.args.tabId===1 ? {events:[{method:'Page.loadEventFired'}],cursor:1} : {events:[],cursor:0};
+    return {};
+  });
+  await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  await f.service.callTool('browser_tab_claim',{tabId:2},{principal:'b'});
+  const result=await f.service.callTool('browser_events_wait_many',{tabs:[{tabId:1,cursor:0},{tabId:2,cursor:0}],methods:['Page.loadEventFired'],waitMs:200},{principal:'a'});
+  assert.equal(result.outcomes[0].status,'event');
+  assert.equal(result.outcomes[1].error.code,'TAB_LEASED');
+  assert.equal(seen.filter(x=>x.operation==='events.read').length,1);
+  const timeout=await f.service.callTool('browser_events_wait_many',{tabs:[{tabId:1,cursor:0}],methods:['Page.loadEventFired'],waitMs:200},{principal:'b'});
+  assert.equal(timeout.outcomes[0].status,'error');
+});
+
+test('multi-tab waits settle on disconnect and do not leave pending commands', async t => {
+  let started;
+  const ready=new Promise(resolve=>{started=resolve;});
+  const f=await fixture(t,async(frame,socket)=>{
+    if(frame.operation==='events.read'){started();socket.terminate();return Symbol.for('no-response');}
+    return {};
+  });
+  await f.service.callTool('browser_tab_claim',{tabId:1},{principal:'a'});
+  const waiting=f.service.callTool('browser_events_wait_many',{tabs:[{tabId:1,cursor:0}],methods:['Page.loadEventFired'],waitMs:500},{principal:'a'});
+  await ready;
+  const result=await waiting;
+  assert.equal(result.outcomes[0].status,'error');
+  assert.equal(result.outcomes[0].error.code,'OUTCOME_UNKNOWN');
+  assert.equal(f.service.bridge.pending.size,0);
+});
+
+test('one timed-out tab does not hide another tab event', async t => {
+  const f=await fixture(t,async frame=>frame.operation==='events.read'
+    ? {events:frame.args.tabId===1?[{method:'Page.loadEventFired'}]:[],cursor:0} : {});
+  const result=await f.service.callTool('browser_events_wait_many',{
+    tabs:[{tabId:1,cursor:0},{tabId:2,cursor:0}],methods:['Page.loadEventFired'],waitMs:100},{principal:'a'});
+  assert.deepEqual(result.outcomes.map(outcome=>outcome.status),['event','timeout']);
 });
 
 test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
