@@ -4,6 +4,16 @@ import assert from 'node:assert/strict';
 import { createExecutor } from '../extension/executor.js';
 import { deferred, mockChrome, until } from './extension-fixtures.mjs';
 
+test('tab list falls back to ordinary metadata if epoch storage fails', async t => {
+  const mock = mockChrome();
+  const executor = createExecutor({ chrome: mock.chrome, routeEpochs: { async snapshot() { throw Error('storage failed'); } } });
+  t.after(() => executor.dispose());
+  const connection = executor.createConnection('epoch', () => true);
+  const tabs = await executor.execute({ id: 'list', epoch: 'epoch', operation: 'tabs.list', args: {} }, connection);
+  assert.ok(Array.isArray(tabs));
+  assert.ok(tabs.every(tab => !('tabEpoch' in tab)));
+});
+
 test('dialog control can resolve an accepted blocked CDP call without resetting its input',async t=>{
   const accepted=deferred();let s;
   s=setup({sendCommand:async(_target,method,params)=>{

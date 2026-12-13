@@ -3,8 +3,10 @@ import { cleanupOtherEpochs, forgetSessionGroup, reconcileLeaseTab } from './ses
 import { listenForLeaseExpiry } from './session-expiry.js';
 import { RECONNECT_ALARM } from './common.js';
 import {installUserInterface} from './user-interface.js';
+import { createRouteEpochs } from './route-epochs.js';
 
-const transport = createTransport();
+const routeEpochs = createRouteEpochs(chrome);
+const transport = createTransport({ routeEpochs });
 installUserInterface({chrome,transport});
 listenForLeaseExpiry(chrome, tabId => reconcileLeaseTab(chrome, tabId));
 // The previous worker's socket and its server leases ended with that worker.

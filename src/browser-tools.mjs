@@ -44,9 +44,13 @@ export const definitions = [
   })),
   tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
     ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
+    expectedRoute: schema({ windowId: { type: 'integer', minimum: 0 }, routeKey: { type: 'string', pattern: '^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$' } }, ['windowId', 'routeKey']),
     sessionId: sessionIdProperty, owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000 }, force: { type: 'boolean', default: false },
     timeoutMs: { type: 'integer', minimum: 1, description: 'Total waiting deadline, including profile admission and tab verification.' },
   }, ['tabId'])),
+  tool('browser_tab_label_set', 'Bind an immutable route key to an explicitly leased tab.', schema({ ...browserProperty,
+    tabId: { type: 'integer', minimum: 0 }, windowId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string', minLength: 1 },
+    routeKey: { type: 'string', pattern: '^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$' } }, ['tabId', 'windowId', 'leaseId', 'routeKey'])),
   tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
   tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
   tool('browser_highlight', 'Temporarily highlight a CSS selector in the owned tab main document without scrolling or clicking.', tabSchema({

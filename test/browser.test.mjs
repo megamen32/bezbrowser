@@ -75,7 +75,7 @@ test('dialog control bypasses the blocked tab action without allowing ordinary a
   assert.deepEqual(order,['evaluate','dialogs.get','dialogs.handle','navigate']);
 });
 
-async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'}]) {
+async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://example.com/a'},{tabId:2,url:'https://example.com/b'}], routeLabelsVersion) {
   const stateDir = mkdtempSync(join(tmpdir(), 'bezbrowser-core-'));
   const service = createBrowserService({ stateDir, deviceKey: key, requestTimeoutMs: 3000 });
   const http = createServer(); service.bridge.attach(http); http.listen(0, '127.0.0.1'); await once(http, 'listening');
@@ -92,7 +92,7 @@ async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://exampl
         const frame = JSON.parse(raw); frames.push(frame);
         if (frame.type === 'challenge') {
           nonce = frame.nonce;
-          socket.send(JSON.stringify({ type:'hello',protocol:1,browserId:'test-browser',bootId,browserLabel:'fixture',extensionVersion:'0.1.0',
+          socket.send(JSON.stringify({ type:'hello',protocol:1,browserId:'test-browser',bootId,browserLabel:'fixture',extensionVersion:'0.1.0', ...(routeLabelsVersion ? { routeLabelsVersion } : {}),
             proof:proof(`bezbrowser:v1:${nonce}:test-browser:${bootId}`) }));
         } else if (frame.type === 'welcome') {
           epoch=frame.epoch;
@@ -118,6 +118,59 @@ async function fixture(t, handler, tabList = () => [{tabId:1,url:'https://exampl
   await connect();
   return {service,frames,connect,get extension(){return extension;}};
 }
+
+test('route labels survive release, remain private, and guard claims', async t => {
+  let epoch = 'one';
+  const f = await fixture(t, async frame => frame.operation === 'tabs.create' ? { tabId: 1, windowId: 7, url: 'https://example.com/' } : { ok: true },
+    () => [{ tabId: 1, windowId: 7, url: 'https://example.com/', tabEpoch: epoch }], 1);
+  const alice = { principal: 'alice' }, bob = { principal: 'bob' };
+  const created = await f.service.callTool('browser_tabs', { action: 'create', url: 'https://example.com/' }, alice);
+  await f.service.callTool('browser_tab_label_set', { tabId: 1, windowId: 7, leaseId: created.lease.leaseId, routeKey: 'chat:one' }, alice);
+  await f.service.callTool('browser_tab_release', { tabId: 1, leaseId: created.lease.leaseId }, alice);
+  const listed = await f.service.callTool('browser_tabs', { action: 'list' }, alice);
+  assert.equal(listed.routeLabelsVersion, 1); assert.equal(listed.tabs[0].routeKey, 'chat:one'); assert.equal(listed.tabs[0].tabEpoch, undefined);
+  assert.equal((await f.service.callTool('browser_tabs', { action: 'list' }, bob)).tabs[0].routeKey, undefined);
+  const competitor = await f.service.callTool('browser_tab_claim', { tabId: 1 }, bob);
+  const claim = { tabId: 1, expectedRoute: { windowId: 7, routeKey: 'chat:one' } };
+  await assert.rejects(f.service.callTool('browser_tab_claim', claim, alice), { code: 'LEASE_BUSY' });
+  await assert.rejects(f.service.callTool('browser_tab_label_set', { tabId: 1, windowId: 7, leaseId: competitor.leaseId, routeKey: 'other' }, bob), { code: 'ROUTE_CONFLICT' });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { ...claim, force: true }, alice), { code: 'INVALID_ARGUMENT' });
+  await f.service.callTool('browser_tab_release', { tabId: 1, leaseId: competitor.leaseId }, bob);
+  const lease = await f.service.callTool('browser_tab_claim', claim, alice);
+  assert.equal(lease.tabId, 1);
+  epoch = 'two';
+  assert.equal((await f.service.callTool('browser_tabs', { action: 'list' }, alice)).tabs[0].routeKey, undefined);
+  await assert.rejects(f.service.callTool('browser_tab_claim', claim, alice), { code: 'ROUTE_MISMATCH' });
+});
+
+test('old extensions fail closed for route operations while legacy claims still work', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const ctx = { principal: 'alice' };
+  const list = await f.service.callTool('browser_tabs', { action: 'list' }, ctx);
+  assert.equal(list.routeLabelsVersion, undefined);
+  const lease = await f.service.callTool('browser_tab_claim', { tabId: 1 }, ctx);
+  await assert.rejects(f.service.callTool('browser_tab_label_set', { tabId: 1, windowId: 1, leaseId: lease.leaseId, routeKey: 'route' }, ctx), { code: 'UNSUPPORTED' });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, expectedRoute: { windowId: 1, routeKey: 'route' } }, ctx), { code: 'UNSUPPORTED' });
+});
+
+test('a release during label observation cannot bind an expired lease', async t => {
+  let block = false, enter, release;
+  const seen = new Promise(resolve => { enter = resolve; });
+  const wait = new Promise(resolve => { release = resolve; });
+  const f = await fixture(t, async () => ({ ok: true }), async () => {
+    if (block) { enter(); await wait; }
+    return [{ tabId: 1, windowId: 7, url: 'https://example.com/', tabEpoch: 'epoch' }];
+  }, 1);
+  const alice = { principal: 'alice' };
+  const lease = await f.service.callTool('browser_tab_claim', { tabId: 1 }, alice);
+  block = true;
+  const binding = f.service.callTool('browser_tab_label_set', { tabId: 1, windowId: 7, leaseId: lease.leaseId, routeKey: 'route' }, alice);
+  await seen;
+  await f.service.callTool('browser_tab_release', { tabId: 1, leaseId: lease.leaseId }, alice);
+  block = false; release();
+  await assert.rejects(binding, { code: 'LEASE_REQUIRED' });
+  assert.equal((await f.service.callTool('browser_tabs', { action: 'list' }, alice)).tabs[0].routeKey, undefined);
+});
 
 test('one-time scripts use a lexical bezbrowser binding', async t => {
   let args;

@@ -15,7 +15,8 @@ export function createTransport({
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
   setInterval = globalThis.setInterval.bind(globalThis),
   clearInterval = globalThis.clearInterval.bind(globalThis),
-  executor = createExecutor({ chrome, now, setTimeout, clearTimeout }),
+  routeEpochs,
+  executor = createExecutor({ chrome, now, setTimeout, clearTimeout, routeEpochs }),
 } = {}) {
   const bootId = crypto.randomUUID();
   let browserId;
@@ -157,7 +158,7 @@ export function createTransport({
         `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
       send(context, { type: 'hello', protocol: PROTOCOL, browserId,
         browserLabel: config.browserLabel, bootId,
-        runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), proof });
+        runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), ...(routeEpochs ? { routeLabelsVersion: 1 } : {}), proof });
       return;
     }
     if (message.type === 'welcome') {
