@@ -8,11 +8,20 @@ import { createHash, createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
-import { createBrowserService } from '../src/browser.mjs';
+import { createBrowserService, submissionConfirmationPlan } from '../src/browser.mjs';
 import { LeaseStore } from '../src/leases.mjs';
 
 const key = 'a'.repeat(64);
 const proof = text => createHmac('sha256', key).update(text).digest('hex');
+
+test('submission confirmation planning is pure and fails closed on invalid observations', () => {
+  assert.equal(submissionConfirmationPlan(undefined, 'x', null, 50), null);
+  assert.throws(() => submissionConfirmationPlan('.message', 'x', null, 50), { code: 'CONFIRMATION_BASELINE_UNAVAILABLE' });
+  const plan=submissionConfirmationPlan('.message', 'hello', 2, 50);
+  assert.equal(plan,submissionConfirmationPlan('.message', 'hello', 2, 50));
+  assert.match(plan,/Date\.now\(\)\+50/);
+  assert.match(plan,/items\.slice\(2\)/);
+});
 
 test('session finalization closes only its created temporary tabs and releases retained tabs',async t=>{
   let next=2;const closed=[];
