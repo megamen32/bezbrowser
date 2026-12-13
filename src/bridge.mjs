@@ -91,6 +91,7 @@ export class BrowserBridge extends EventEmitter {
           bootId: message.bootId, extensionVersion: String(message.extensionVersion || ''),
           runtimeCodeVersion: typeof message.runtimeCodeVersion === 'string' ? message.runtimeCodeVersion.slice(0, 64) : undefined,
           userScripts: message.userScripts === 'available' ? 'available' : 'disabled',
+          routeLabelsVersion: message.routeLabelsVersion === 1 ? 1 : undefined,
           epoch: randomUUID(), connectedAt: Date.now(), lastSeen: Date.now() };
         if (previous) {
           this.disconnect(previous, 'Browser connection replaced; an in-flight outcome may be unknown.');
@@ -150,7 +151,7 @@ export class BrowserBridge extends EventEmitter {
 
   publicConnection(c) {
     return { browserId: c.browserId, browserLabel: c.browserLabel, bootId: c.bootId, epoch: c.epoch,
-      extensionVersion: c.extensionVersion, runtimeCodeVersion: c.runtimeCodeVersion, userScripts: c.userScripts, connectedAt: c.connectedAt, lastSeen: c.lastSeen, status: 'connected' };
+      extensionVersion: c.extensionVersion, runtimeCodeVersion: c.runtimeCodeVersion, userScripts: c.userScripts, ...(c.routeLabelsVersion ? { routeLabelsVersion: c.routeLabelsVersion } : {}), connectedAt: c.connectedAt, lastSeen: c.lastSeen, status: 'connected' };
   }
 
   list() { return [...this.connections.values()].map(c => this.publicConnection(c)); }

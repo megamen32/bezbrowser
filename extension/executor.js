@@ -94,6 +94,7 @@ export function createExecutor({ chrome, now = Date.now,
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
   recoveryTimeoutMs = 5000,
   inputCleanupTimeoutMs = 1000,
+  routeEpochs,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
@@ -611,7 +612,10 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       case 'tabs.list':
         await waitForLeaseGroups(chrome);
-        result = (await chrome.tabs.query(args)).map(metadata);
+        {
+          const observed = routeEpochs ? await routeEpochs.snapshot(() => chrome.tabs.query(args)) : await chrome.tabs.query(args);
+          result = observed.map(tab => ({ ...metadata(tab), ...(tab.tabEpoch ? { tabEpoch: tab.tabEpoch } : {}) }));
+        }
         break;
       case 'tabs.create': {
         const { tab, groupingError } = await createSessionTab(chrome, { ...args, active: args.active ?? false },

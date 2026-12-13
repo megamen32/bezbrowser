@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { bindingState, bindDecision, claimGuard } from './tab-routes.mjs';
 
 export class BrowserError extends Error {
   constructor(code, message, details = {}) {
@@ -33,7 +34,9 @@ export class LeaseStore {
         task_id TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL, result_json TEXT, error_json TEXT, connection_epoch TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS command_request ON commands(principal,request_id)
-        WHERE request_id IS NOT NULL;`);
+        WHERE request_id IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS tab_routes (browser_id TEXT NOT NULL, window_id INTEGER NOT NULL, tab_id INTEGER NOT NULL,
+        epoch TEXT NOT NULL, origin TEXT NOT NULL, principal TEXT NOT NULL, route_key TEXT NOT NULL, PRIMARY KEY(browser_id,tab_id));`);
     if (!this.db.prepare('PRAGMA table_info(commands)').all().some(column => column.name === 'connection_epoch'))
       this.db.exec('ALTER TABLE commands ADD COLUMN connection_epoch TEXT');
     if (!this.db.prepare('PRAGMA table_info(leases)').all().some(column => column.name === 'origin'))
@@ -52,17 +55,52 @@ export class LeaseStore {
     return this.db.prepare('SELECT * FROM leases WHERE browser_id=? AND tab_id=?').get(browserId, tabId);
   }
 
+  route(browserId, tabId) {
+    const row = this.db.prepare('SELECT * FROM tab_routes WHERE browser_id=? AND tab_id=?').get(browserId, tabId);
+    return row && { browserId: row.browser_id, windowId: row.window_id, tabId: row.tab_id, epoch: row.epoch,
+      origin: row.origin, principal: row.principal, routeKey: row.route_key };
+  }
+
+  reconcileRoutes(browserId, snapshots) {
+    this.transaction(() => {
+      for (const row of this.db.prepare('SELECT tab_id FROM tab_routes WHERE browser_id=?').all(browserId)) {
+        const snapshot = snapshots.find(item => item.tabId === row.tab_id);
+        if (!snapshot || bindingState(this.route(browserId, row.tab_id), snapshot) === 'stale')
+          this.db.prepare('DELETE FROM tab_routes WHERE browser_id=? AND tab_id=?').run(browserId, row.tab_id);
+      }
+    });
+  }
+
+  bindRoute({ snapshot, principal, routeKey, leaseId }) {
+    return this.transaction(() => {
+      const lease = this.row(snapshot.browserId, snapshot.tabId);
+      const leaseOK = lease && tokenEqual(lease.lease_id, leaseId) && lease.principal === principal &&
+        lease.expires_at > this.now() && lease.origin === snapshot.origin;
+      const row = this.route(snapshot.browserId, snapshot.tabId);
+      const decision = bindDecision(bindingState(row, snapshot), row, principal, routeKey, leaseOK);
+      if (decision === 'deny') fail('LEASE_REQUIRED', 'A live lease at the observed origin is required.');
+      if (decision === 'conflict') fail('ROUTE_CONFLICT', 'This tab already has an immutable route.');
+      if (decision === 'insert') this.db.prepare('INSERT OR REPLACE INTO tab_routes VALUES (?,?,?,?,?,?,?)')
+        .run(snapshot.browserId, snapshot.windowId, snapshot.tabId, snapshot.epoch, snapshot.origin, principal, routeKey);
+      return { bound: true };
+    });
+  }
+
   publicLease(row, includeToken = true) {
     if (!row) return null;
     return { browserId: row.browser_id, tabId: row.tab_id, ...(includeToken ? { leaseId: row.lease_id } : {}),
       fence: row.fence, owner: row.owner_label, expiresAt: row.expires_at, ttlMs: row.ttl_ms };
   }
 
-  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = this.ttlMs, leaseId, force = false, origin = null }) {
+  acquire({ browserId, tabId, principal = 'owner', owner = '', ttlMs = this.ttlMs, leaseId, force = false, origin = null, expectedRoute, snapshot }) {
     if (!Number.isSafeInteger(tabId) || tabId < 0) fail('INVALID_TAB', 'tabId must be a nonnegative integer.');
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     return this.transaction(() => {
       const current = this.row(browserId, tabId);
+      const guard = claimGuard(expectedRoute, snapshot, expectedRoute ? this.route(browserId, tabId) : null, principal, current, this.now(), { force, leaseId });
+      if (guard === 'invalid') fail('INVALID_ARGUMENT', 'Conditional claim cannot use force or leaseId.');
+      if (guard === 'mismatch') fail('ROUTE_MISMATCH', 'The expected route is not present on this tab.');
+      if (guard === 'busy') fail('LEASE_BUSY', 'This tab has an active lease.');
       const same = current && tokenEqual(current.lease_id, leaseId) && current.principal === principal;
       const reclaim = current && owner && current.owner_label === owner && current.principal === principal;
       if (current?.expires_at > this.now() && !same && !reclaim && !force)

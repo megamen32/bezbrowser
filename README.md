@@ -157,3 +157,23 @@ trusted keyboard/pointer events still need the native executor.
 
 Build the bundle with:
 `node --input-type=module -e 'import {buildPageBundle} from "./src/webmcp-page.mjs";process.stdout.write(buildPageBundle())'`
+# Tab route labels
+
+When `browser_tabs` list returns `routeLabelsVersion: 1`, a client can bind an
+opaque `routeKey` with `browser_tab_label_set` using the exact browser, window,
+tab and an explicit live lease. A binding cannot be changed for the lifetime of
+its observed tab epoch. List without `sessionId` to find your own label after
+release; other principals do not see it. A stable client ID is required across
+calls. Shared bearer credentials and client IDs are coordination namespaces, not
+isolation between mutually untrusted clients.
+
+Use `browser_tab_claim` with `expectedRoute: { windowId, routeKey }` to claim
+only a matching, currently unleased tab. This cannot be combined with `force`
+or `leaseId`. After claiming, recheck the live tab and URL before acting: a
+human can navigate or close a tab at any time. Old extensions do not advertise
+the capability and reject these operations; ordinary claims are unchanged.
+
+For fail-closed recovery, restarting or waking the extension service worker
+invalidates its tab epochs, even if Chrome continues running. Labels then become
+unavailable until a new tab is explicitly bound. This is stricter than the
+original design, which intended to preserve epochs across worker suspension.
