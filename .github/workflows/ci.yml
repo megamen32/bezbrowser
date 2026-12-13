@@ -50,6 +50,10 @@ jobs:
             grep -E '^test at test/chrome-integration.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-browser-test.log" | head -1 || true
             exit 1
           }
+          node --test test/features-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-resource-test.log" 2>&1 || {
+            echo 'Isolated browser resource acceptance failed.'
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash

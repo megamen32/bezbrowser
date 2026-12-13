@@ -3,7 +3,7 @@ import { ExecutorError } from './common.js';
 export const TAB_FEATURE_OPERATIONS = new Set([
   'events.read', 'logs.read', 'dialogs.get', 'dialogs.handle',
   'clipboard.read', 'clipboard.write', 'clipboard.paste',
-  'files.arm', 'files.status', 'files.upload', 'files.download',
+  'files.arm', 'files.status', 'files.upload', 'files.download', 'files.saveResource',
 ]);
 export const PROFILE_FEATURE_OPERATIONS = new Set([
   'browser.history', 'browser.bookmarks', 'browser.windows', 'browser.groups',
@@ -34,6 +34,55 @@ function redactText(value) {
   return String(value).slice(0, TEXT_LIMIT)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, '$1 [redacted]')
     .replace(/\b(password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]');
+}
+export function resourceSavePlan(args) {
+  if ((typeof args.selector === 'string') === Number.isSafeInteger(args.backendNodeId))
+    fail('INVALID_ARGUMENT', 'Provide exactly one selector or backendNodeId.');
+  if (typeof args.selector === 'string' && (!args.selector || args.selector.length > 16384) ||
+      args.backendNodeId !== undefined && (!Number.isSafeInteger(args.backendNodeId) || args.backendNodeId < 1))
+    fail('INVALID_ARGUMENT', 'Invalid resource selector or element.');
+  for (const name of [args.filename, ...(args.transform ? [args.transformedFilename] : [])]) {
+    if (typeof name !== 'string' || !name || name.length > 1024 || /^(?:[/\\]|[A-Za-z]:)/.test(name) || name.split(/[\\/]/).some(part => part === '..'))
+      fail('INVALID_PATH', 'Resource filenames must be relative to Chrome’s download directory.');
+  }
+  if (args.transform && args.transform !== 'png') fail('INVALID_ARGUMENT', 'Only PNG transformation is supported.');
+  if (!args.transform && args.transformedFilename !== undefined) fail('INVALID_ARGUMENT', 'A transformed filename requires a transformation.');
+  if (args.transform && args.filename === args.transformedFilename) fail('INVALID_PATH', 'Original and transformed filenames must differ.');
+  return { selector: args.selector ?? null, backendNodeId: args.backendNodeId, transform: args.transform ?? null };
+}
+async function selectedResource(selector, transform, maxBytes) {
+  const element = selector == null ? this : document.querySelector(selector);
+  if (!element) throw new Error('Resource element not found');
+  const source = element.currentSrc || element.src || element.href;
+  if (!source) throw new Error('Element has no resource URL');
+  const url = new URL(source, document.baseURI);
+  if (!['http:', 'https:', 'blob:', 'data:'].includes(url.protocol) || url.username || url.password) throw new Error('Unsupported resource URL');
+  const response = await fetch(url.href, { credentials:'same-origin', redirect:'error' });
+  if (!response.ok) throw new Error('Resource fetch failed');
+  if (Number(response.headers.get('content-length')) > maxBytes) throw new Error('Resource exceeds size limit');
+  const reader = response.body?.getReader(), chunks = []; let size = 0;
+  if (!reader) throw new Error('Resource response has no body');
+  try { for (;;) { const {value,done}=await reader.read(); if(done) break; size+=value.length;
+    if(size>maxBytes) throw new Error('Resource exceeds size limit'); chunks.push(value); } }
+  catch(error) { await reader.cancel(); throw error; }
+  const blob = new Blob(chunks,{type:response.headers.get('content-type')?.split(';')[0] || 'application/octet-stream'});
+  const serialize = async value => {
+    const bytes = new Uint8Array(await value.arrayBuffer());
+    if (bytes.length > maxBytes) throw new Error('Resource exceeds size limit');
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(x => x.toString(16).padStart(2, '0')).join('');
+    let binary = ''; for (let i=0;i<bytes.length;i+=32768) binary += String.fromCharCode(...bytes.subarray(i,i+32768));
+    return { data: btoa(binary), size: bytes.length, sha256: hash, mimeType: value.type || 'application/octet-stream' };
+  };
+  const original = await serialize(blob);
+  if (!transform) return { original };
+  const image = new Image(); const objectUrl = URL.createObjectURL(blob);
+  try {
+    image.src = objectUrl; await image.decode();
+    if (image.naturalWidth * image.naturalHeight > 16000000) throw new Error('Image exceeds pixel limit');
+    const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight); canvas.getContext('2d').drawImage(image, 0, 0);
+    const transformed = await serialize(await canvas.convertToBlob({ type:'image/png' }));
+    return { original, transformed: { ...transformed, width: image.naturalWidth, height: image.naturalHeight } };
+  } finally { URL.revokeObjectURL(objectUrl); }
 }
 function redactUrl(value) {
   if (typeof value !== 'string') return value;
@@ -698,6 +747,37 @@ export function createBrowserFeatures(host) {
       return fileSnapshot(state, { downloadId: id });
     });
   }
+  async function saveResource(command, connection, state) {
+    const args = command.args, plan = resourceSavePlan(args), options = sessionOptions(args);
+    return audited(command, connection, 'saveResource', async () => {
+      let objectId;
+      try {
+        if (plan.backendNodeId) objectId = (await cdp(command, connection, 'DOM.resolveNode', { backendNodeId:plan.backendNodeId }, options)).object?.objectId;
+        const expression = plan.backendNodeId
+          ? await cdp(command, connection, 'Runtime.callFunctionOn', { objectId, functionDeclaration:selectedResource.toString(),
+            arguments:[{}, { value:plan.transform }, { value:FILE_BYTES }], returnByValue:true, awaitPromise:true }, options)
+          : await cdp(command, connection, 'Runtime.evaluate', { expression:`(${selectedResource.toString()})(${JSON.stringify(plan.selector)},${JSON.stringify(plan.transform)},${FILE_BYTES})`, returnByValue:true, awaitPromise:true }, options);
+        if (expression.exceptionDetails) fail('RESOURCE_READ_FAILED', 'Resource could not be read or transformed under the page permissions.');
+        const result = expression.result?.value;
+        if (!result?.original) fail('RESOURCE_READ_FAILED', 'Resource returned no bytes.');
+        const save = async (item, filename) => {
+          const id = await api('downloads', 'download')({ url:`data:application/octet-stream;base64,${item.data}`, filename, conflictAction:'uniquify', saveAs:false });
+          integer(id, 'Chrome download ID');
+          mergeDownload(state, { id, state:'in_progress' }, { correlation:'explicit-download-id' });
+          const snapshot = () => fileSnapshot(state, { downloadId:id }).downloads[0];
+          await waitUntil(command, connection, state, () => ['complete','interrupted'].includes(snapshot().state), 30000);
+          await refreshDownloads(command, connection, state);
+          const observed = snapshot();
+          if (observed.state !== 'complete' || observed.fileSize !== item.size) fail('RESOURCE_SAVE_UNCONFIRMED', 'Download completion or size could not be verified.', { downloadId:id });
+          const { data, ...metadata } = item;
+          return { ...metadata, hashScope:'source-bytes', download:observed };
+        };
+        const original = await save(result.original, args.filename);
+        const transformed = result.transformed ? await save(result.transformed, args.transformedFilename) : undefined;
+        return { original, ...(transformed ? { transformed } : {}) };
+      } finally { if (objectId) await cdp(command, connection, 'Runtime.releaseObject', { objectId }, options).catch(()=>{}); }
+    });
+  }
 
   async function profileRun(command, connection) {
     const args = command.args || {};
@@ -933,6 +1013,7 @@ export function createBrowserFeatures(host) {
       }
       case 'files.upload': result = await upload(command, connection, state); break;
       case 'files.download': result = await download(command, connection, state); break;
+      case 'files.saveResource': result = await saveResource(command, connection, state); break;
     }
     guardState(command, connection);
     return result;

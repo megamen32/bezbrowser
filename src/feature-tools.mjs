@@ -14,6 +14,7 @@ export const FEATURE_TOOL_OPERATIONS = Object.freeze({
   browser_files_status: 'files.status',
   browser_files_upload: 'files.upload',
   browser_files_download: 'files.download',
+  browser_files_save_resource: 'files.saveResource',
   browser_history: 'browser.history',
   browser_bookmarks: 'browser.bookmarks',
   browser_windows: 'browser.windows',
@@ -33,7 +34,7 @@ export const FEATURE_MUTATING_ACTIONS = Object.freeze({
 });
 export function featureOperationMutates(operation, args = {}) {
   if (FEATURE_MUTATING_ACTIONS[operation]) return FEATURE_MUTATING_ACTIONS[operation].includes(args.action);
-  return ['dialogs.handle', 'clipboard.write', 'clipboard.paste', 'files.arm', 'files.upload', 'files.download'].includes(operation);
+  return ['dialogs.handle', 'clipboard.write', 'clipboard.paste', 'files.arm', 'files.upload', 'files.download', 'files.saveResource'].includes(operation);
 }
 
 export function featureToolDefinitions({ tool, tabSchema, schema, browserProperty }) {
@@ -99,6 +100,10 @@ export function featureToolDefinitions({ tool, tabSchema, schema, browserPropert
       conflictAction: { type: 'string', enum: ['uniquify', 'overwrite', 'prompt'], default: 'uniquify' },
       saveAs: { type: 'boolean', default: false }, downloadId: id,
     })),
+    tool('browser_files_save_resource', 'Save the selected resource (up to 8 MiB) and optionally a PNG (up to 16 million pixels) to Chrome downloads. Page fetch permissions apply; redirects are refused. SHA-256 covers source bytes; Chrome confirms downloaded size, not an independent disk hash.', tabSchema({
+      ...frame, selector: str, backendNodeId: { type:'integer', minimum:1 }, filename: { type:'string', minLength:1, maxLength:1024 },
+      transform: { type:'string', enum:['png'] }, transformedFilename: { type:'string', minLength:1, maxLength:1024 },
+    }, ['filename'])),
     tool('browser_history', 'Search browser history or perform an explicit audited history mutation.', profile({
       action: { type: 'string', enum: ['search', 'getVisits', 'add', 'deleteUrl', 'deleteRange', 'deleteAll'], default: 'search' },
       text: { type: 'string', maxLength: 4096 }, url: str, startTime: { type: 'number', minimum: 0 }, endTime: { type: 'number', minimum: 0 },
