@@ -171,7 +171,7 @@ export async function startServer(input, { service: suppliedService, onError = e
     const runtime = createMcpRuntime({ service, tasks, onError });
     mcp = createMcpHttp({ runtime, onError });
     service.bridge.attach(httpServer, { path: config.bridgePath });
-    pruneTimer = setInterval(() => { try { tasks.prune(); } catch (error) { onError(error); } }, 60000);
+    pruneTimer = setInterval(() => { try { tasks.prune(); service.accounts?.purge(); } catch (error) { onError(error); } }, 60000);
     pruneTimer.unref();
   } catch (error) {
     await mcp?.close().catch(() => {});
