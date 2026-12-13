@@ -57,6 +57,17 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() =
   return true;
 })()`;
 const evaluated = response => response?.result?.value;
+export function multiEventWaitPlan(args) {
+  const waitMs=args.waitMs ?? 5000;
+  if (!Array.isArray(args.tabs) || args.tabs.length<1 || args.tabs.length>32 ||
+      !Array.isArray(args.methods) || !args.methods.length || args.methods.length>32 ||
+      args.methods.some(method=>typeof method!=='string' || !method.length || method.length>128) ||
+      !Number.isSafeInteger(waitMs) || waitMs<1 || waitMs>29000 ||
+      args.tabs.some(tab=>!tab || !Number.isSafeInteger(tab.tabId) || tab.tabId<0 || !Number.isSafeInteger(tab.cursor) || tab.cursor<0) ||
+      new Set(args.tabs.map(tab=>tab.tabId)).size!==args.tabs.length)
+    fail('INVALID_ARGUMENT', 'Supply distinct tabs, cursors, event methods and a bounded wait.');
+  return args.tabs.map(tab=>({...tab,browserId:args.browserId,methods:args.methods,domains:args.domains,waitMs,timeoutMs:waitMs+1000}));
+}
 export function submissionConfirmationPlan(selector, text, before, timeoutMs = 3000) {
   if (!selector) return null;
   if (!Number.isSafeInteger(before) || before < 0)
@@ -419,6 +430,16 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1, runtimeCodeVersion: RUNTIME_CODE_VERSION, runtimeVerification: 1,
       browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
       profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
+    if (name === 'browser_events_wait_many') {
+      const plans=multiEventWaitPlan(args);
+      const outcomes=await Promise.all(plans.map(async plan=>{
+        try {
+          const result=await callTool('browser_events',plan,{...context,requestId:randomUUID()});
+          return {tabId:plan.tabId,status:result.events.length?'event':'timeout',...result};
+        } catch(error) { return {tabId:plan.tabId,status:'error',error:{code:error.code || 'WAIT_FAILED',message:error.message}}; }
+      }));
+      return {outcomes};
+    }
     if (name === 'browser_command_status') {
       const result = store.commandGet(args.commandId, caller(context)); delete result.principal; delete result.requestHash; return result;
     }

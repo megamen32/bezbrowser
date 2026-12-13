@@ -116,6 +116,15 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
         assert.deepEqual(observed.structuredContent.result.value,[prompt]);
         items.push({tab:`synthetic-tab-${n}`,file:`result-${n}.txt`,own,downloadUrl:`${origin}/${n}`});
       }
+      const waits=[];
+      for (const entry of items) {
+        const armed=(await call('browser_events',{...entry.own,domains:['Runtime'],methods:['Runtime.consoleAPICalled']})).structuredContent;
+        waits.push({...entry.own,cursor:armed.cursor,epoch:armed.epoch,generation:armed.generation});
+        await call('browser_evaluate',{...entry.own,expression:'setTimeout(()=>console.log("synthetic-ready"),1500); true'});
+      }
+      const events=(await call('browser_events_wait_many',{tabs:waits,methods:['Runtime.consoleAPICalled'],domains:['Runtime'],waitMs:5000})).structuredContent;
+      assert.equal(events.outcomes.length,13);
+      assert.ok(events.outcomes.every(item=>item.status==='event'&&!item.lostEvents));
       await runtime.close();runtime=await startServer({...config,port});await waitFor(()=>runtime.service.bridge.list().length===1);
       for(const entry of items){
         const lease=(await call('browser_tab_claim',{tabId:entry.own.tabId,leaseId:entry.own.leaseId})).structuredContent;
