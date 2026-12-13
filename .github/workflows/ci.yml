@@ -37,13 +37,16 @@ jobs:
 
       - name: Exercise isolated browser submit and synthetic downloads
         env:
-          BEZBROWSER_CHROME: /usr/bin/google-chrome
           BEZBROWSER_SUBMIT_ONLY: '1'
         run: |
+          npx --yes playwright@1.58.2 install chromium > /dev/null
+          BEZBROWSER_CHROME=$(find "$HOME/.cache/ms-playwright" -path '*/chrome-linux64/chrome' -type f | head -1)
+          test -x "$BEZBROWSER_CHROME"
+          export BEZBROWSER_CHROME
           mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
           BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || {
             echo 'Isolated browser acceptance failed; synthetic assertion locations:'
-            grep -E '^test at test/chrome-integration.test.mjs:[0-9]+|^  (AssertionError|TypeError|Error):' "$RUNNER_TEMP/bezbrowser-browser-test.log" | sed -E 's#(/[^ ]+)+#[path]#g' | head -10 || true
+            grep -E '^test at test/chrome-integration.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-browser-test.log" | head -1 || true
             exit 1
           }
 
