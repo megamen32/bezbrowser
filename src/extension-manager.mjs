@@ -759,8 +759,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         priorError(prior);
       }
       const foreignLeases = browserIds.flatMap(browserId => store.list(browserId).filter(lease => !store.owned(browserId, lease.tabId, principal)));
-      if (foreignLeases.length && !args.force) fail('PROFILE_IN_USE', 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.',
-        { affectedBrowserIds: browserIds, leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false });
+      const decision = updatePolicy.leaseGuardDecision({ action: payload.action, affectedBrowserIds: browserIds, foreignLeases, force: args.force });
+      if (!decision.allow) fail(decision.code, 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.', decision.details);
       const commandId = randomUUID();
       gate.commandId = commandId;
       const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, bridgeExtensionId)

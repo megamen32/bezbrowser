@@ -224,7 +224,11 @@ Use `action:"connect"` with an exact native `profileId` and `extensionId` to ope
 profile window without closing a shared Chrome user-data directory. The worker
 records a durable receipt before launching the window, preserves the browser
 identity, and the MCP waits for the selected browserId to report the same extension.
-It does not transfer leases or silently choose a different profile. Chrome may
+It does not transfer leases or silently choose a different profile. The guard
+allows `connect` even when the target or another profile has a foreign lease;
+operations that may restart Chrome still check leases across the affected group.
+The group operation gate remains in effect, and opening a window may change focus.
+Chrome may
 route a launch request into an already running singleton without activating the
 requested profile. In that case the receipt remains successful for the launch,
 while `verification.live` stays `pending` and the caller must inspect the exact
