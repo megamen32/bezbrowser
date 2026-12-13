@@ -675,6 +675,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
       const count = args.confirmationSelector ? `document.querySelectorAll(${JSON.stringify(args.confirmationSelector)}).length` : null;
       const before = count ? evaluated(await step('evaluate', { expression: count, awaitPromise: false })) : null;
+      if (count && (!Number.isSafeInteger(before) || before < 0))
+        fail('CONFIRMATION_BASELINE_UNAVAILABLE', 'Cannot establish the page confirmation baseline; submission was not attempted.', { dispatched: false });
       const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
       const submitMethod = await submit(step, args.selector ?? null);
       const expression = count && `new Promise(resolve => { const end=Date.now()+3000; const check=()=>{ const items=[...document.querySelectorAll(${JSON.stringify(args.confirmationSelector)})]; if(items.length>${before} && items.slice(${before}).some(el=>el.textContent.includes(${JSON.stringify(args.text)}))) return resolve(true); if(Date.now()>=end)return resolve(false); setTimeout(check,50); }; check(); })`;

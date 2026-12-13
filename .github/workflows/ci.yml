@@ -41,7 +41,11 @@ jobs:
           BEZBROWSER_SUBMIT_ONLY: '1'
         run: |
           mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
-          BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || { echo 'Isolated browser acceptance failed.'; exit 1; }
+          BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || {
+            echo 'Isolated browser acceptance failed; synthetic assertion locations:'
+            grep -E '^test at test/chrome-integration.test.mjs:[0-9]+|^  (AssertionError|TypeError|Error):' "$RUNNER_TEMP/bezbrowser-browser-test.log" | sed -E 's#(/[^ ]+)+#[path]#g' | head -10 || true
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash

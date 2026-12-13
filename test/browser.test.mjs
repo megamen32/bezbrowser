@@ -529,6 +529,17 @@ test('a disconnected submission is never sent twice with the same operation key'
   assert.equal(clicks,1);
 });
 
+test('submission refuses to send when confirmation baseline cannot be read', async t => {
+  let typed=0;
+  const f=await fixture(t, async frame=>{
+    if(frame.operation==='type') typed++;
+    return {result:{value:null}};
+  });
+  await assert.rejects(f.service.callTool('browser_type',{tabId:1,text:'synthetic',submit:true,
+    confirmationSelector:'.message',requestId:'missing-baseline'},{principal:'a'}), {code:'CONFIRMATION_BASELINE_UNAVAILABLE'});
+  assert.equal(typed,0);
+});
+
 test('browser_login uses a Chrome suggestion only when Chrome previews it', async t => {
   const seen=[]; let phase='empty';
   const f=await fixture(t, async frame=>{
