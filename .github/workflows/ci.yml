@@ -39,8 +39,8 @@ jobs:
         env:
           BEZBROWSER_SUBMIT_ONLY: '1'
         run: |
-          npx --yes playwright@1.58.2 install chromium > /dev/null
-          BEZBROWSER_CHROME=$(find "$HOME/.cache/ms-playwright" -path '*/chrome-linux64/chrome' -type f | head -1)
+          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/bezbrowser-browsers" npx --yes playwright@1.58.2 install chromium > /dev/null
+          BEZBROWSER_CHROME=$(find "$RUNNER_TEMP/bezbrowser-browsers" -type f \( -path '*/chrome-linux64/chrome' -o -path '*/chrome-linux/chrome' \) -print -quit)
           test -x "$BEZBROWSER_CHROME"
           export BEZBROWSER_CHROME
           mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
