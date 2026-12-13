@@ -81,6 +81,16 @@ async function fixture(t) {
   return { config, configPath, get server() { return server; }, get url() { return url; }, client, connectExtension, restart, errors };
 }
 
+test('MCP initialization and tool discovery explain on-demand self-update', async t => {
+  const f = await fixture(t);
+  const client = await f.client('update-discovery');
+  const extension = (await client.listTools()).tools.find(tool => tool.name === 'browser_extensions');
+  for (const text of [client.getInstructions(), extension.description]) {
+    for (const term of [/BezBrowser itself/i, /action.*update/i, /scheduled/i, /macOS/, /local package/i,
+      /reconnect/i, /status/i, /original requestId/i, /boot ID/i]) assert.match(text, term);
+  }
+});
+
 test('real HTTP listener enforces bearer/Host/Origin and supports both SDK client eras', async t => {
   const f = await fixture(t);
   const health = await fetch(new URL('/health', f.url));
