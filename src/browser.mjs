@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
-import { parseRouteKey, bindingState, projectTab } from './tab-routes.mjs';
+import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
 import { PageScriptStore, scriptsFrameSupported } from './page-scripts.mjs';
@@ -639,7 +639,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (replay && (!owned || current?.fence !== owned.fence || current.session.sessionGroup.id !== sessionGroup.id)) {
           fail('LEASE_LOST', 'This tab was previously created and its lease has ended or changed. Claim it explicitly to resume.', { tabId });
         }
-        const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs, origin: tabOrigin(result.url) });
+        const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs, origin: createdTabOrigin(args.url, result.url) });
         const priorTab=sessionTabs.get(`${connection.browserId}:${tabId}`);
         const activeSession = publishLease(connection, lease, { sessionId, sessionGroup });
         sessionTabs.set(`${connection.browserId}:${tabId}`,{browserId:connection.browserId,tabId,principal:caller(context),sessionId:activeSession,created:true,status:replay&&priorTab?.status?priorTab.status:'temporary'});
