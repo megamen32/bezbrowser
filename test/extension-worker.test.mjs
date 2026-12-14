@@ -110,6 +110,29 @@ test('macOS install uses the native lifecycle unless UI is explicitly selected',
   assert.equal(ui.error.details.next_action, 'lifecycle:"restart"');
 });
 
+test('Linux UI install refuses without a display before any window is opened or the browser is stopped', {
+  skip: process.platform !== 'linux',
+}, async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const extensionPath = path.join(f.root, 'unpacked'); await fs.mkdir(extensionPath);
+  const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  await fs.writeFile(path.join(extensionPath, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Linux UI contract',
+    version: '1.0.0', key: publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+    permissions: ['storage'], background: { service_worker: 'worker.js' } }));
+  await fs.writeFile(path.join(extensionPath, 'worker.js'), '');
+  const display = process.env.DISPLAY; delete process.env.DISPLAY;
+  t.after(() => { if (display !== undefined) process.env.DISPLAY = display; });
+  const result = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'ui-without-display', source: extensionPath, lifecycle: 'ui' });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'FAST_INSTALL_UNAVAILABLE');
+  assert.equal(result.error.message, 'The profile env needs DISPLAY for the X11 extension install.');
+  assert.equal(result.error.details.next_action, 'lifecycle:"restart"');
+  const status = await runExtensionWorker({ ...f.request, action: 'status', requestId: 'ui-without-display' });
+  assert.equal(status.result.status, 'failed');
+  assert.equal(status.result.shutdownStarted, undefined);
+  assert.equal(status.result.launchAttempted, undefined);
+});
+
 test('a lost executor becomes unknown and the same request never starts again', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   const input = { ...f.request, action: 'install', requestId: 'lost-executor', source: path.join(f.root, 'absent') };

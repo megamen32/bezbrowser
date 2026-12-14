@@ -112,6 +112,21 @@ an offline bridge or replace the separate live runtime verification.
 
 Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. With `"lifecycle":"ui"`, local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Opted-in Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
 
+### Linux X11 install without restart
+
+On Linux with Google Chrome running in an X11 session, `"lifecycle":"ui"` loads an unpacked directory
+the way a user does, without closing Chrome or any of its other windows. The profile `env` must carry
+`DISPLAY` (and `XAUTHORITY` when the X server requires it), and `xdotool` and `xprop` must be installed
+on the browser host. The worker opens one temporary window in the exact profile, navigates it to
+`chrome://extensions`, uses the keyboard focus order of Chrome 152 (search field, Developer mode, Load
+unpacked), types the directory into the folder dialog and waits until the profile preferences hold the
+new registration. Each key is sent only after the window was rechecked as both active and focused, and
+the temporary window is closed at the end. A Web Search title, a window titled for another profile,
+another dialog or a missing registration stops the install with a definite error. Chrome Web Store
+installs through the UI remain macOS-only. Verified on 2026-12-14 with Google Chrome 152.0.7977.64 and
+xdg-desktop-portal-gtk on an isolated Xvfb display: a fresh profile and a profile with Developer mode
+already enabled were both installed with `attempts:1` and `nativeRegistration:"observed"`.
+
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
 sequentially and returns one receipt per profile. Reusing the same fleet request ID
