@@ -4,6 +4,50 @@ One bezbrowser extension connects directly to one standalone bezbrowser-server-m
 
 The extension does not require a local bezbrowser server or a second extension. The optional native executor is a short-lived process on the browser's computer. It is used for installing or removing packages and for browser/profile lifecycle operations. It exposes no listening port.
 
+## Quick reference: which call works where
+
+`browser_extensions` is the tool. Every mutating call takes a stable `requestId`, and `profileId` comes
+from `browser_profiles` `action:"list"`. "Restart" means the worker closes and reopens the whole Chrome
+of that user-data directory; "no restart" leaves Chrome, its windows and its tabs as they are.
+
+| Goal | Linux X11 | macOS | Source |
+| --- | --- | --- | --- |
+| Install into a profile without a restart | `lifecycle:"ui"` | `lifecycle:"ui"` | unpacked directory, CRX or ZIP file |
+| Install a Chrome Web Store extension without a restart | restart only | `lifecycle:"ui"` | store ID or link |
+| Update bezbrowser itself in a registered profile without a restart | `update` | `update` | unpacked directory, ZIP or CRX |
+| Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
+| Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
+| Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
+
+On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
+extracted directory.
+
+Install an unpacked directory into a running Chrome:
+
+~~~json
+{"action":"install","profileId":"chrome-carevio","source":"/opt/packages/my-extension","lifecycle":"ui","requestId":"install-my-extension-001"}
+~~~
+
+On Linux X11 the profile `env` needs `DISPLAY` (and `XAUTHORITY` where the X server requires it) and the
+host needs `xdotool` and `xprop`; a Latin keyboard layout must be active. See
+[Linux X11 install without restart](#linux-x11-install-without-restart) below. On macOS the session must
+be unlocked.
+
+Move a registered bezbrowser to another release without a restart (the profile keeps its `bootstrap.json`
+and browser ID):
+
+~~~json
+{"action":"update","profileId":"chrome-carevio","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/opt/bezbrowser/current/extension","requestId":"bezbrowser-0.4.5-001"}
+~~~
+
+A directory that was loaded by hand is not managed yet. Read its pins with the worker's `adoption_probe`
+and admit it with `adopt_existing` once, as described under
+[Initial adoption of an existing Bezbrowser directory](#initial-adoption-of-an-existing-bezbrowser-directory).
+
+Without `lifecycle`, `install` uses the restart lifecycle. Read `verification.live` in the receipt: only
+`"verified"` was confirmed by the connected profile; `"pending"` waits for the bridge and is read again
+with `status` and the same `requestId`.
+
 ## Tools
 
 | Tool/action | Runs through | Purpose |
