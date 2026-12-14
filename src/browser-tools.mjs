@@ -102,7 +102,7 @@ export const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'Manage extensions with per-profile receipts. Installs default to browser restart; macOS supports lifecycle:"ui". ' + extensionUpdateHint, schema({
+  tool('browser_extensions', 'Manage extensions with per-profile receipts. Installs default to browser restart; macOS and Linux X11 support lifecycle:"ui". ' + extensionUpdateHint, schema({
     ...browserProperty, profile: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Profile name, directory, profileId, browserId, * or an array of selectors.' },
     profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
