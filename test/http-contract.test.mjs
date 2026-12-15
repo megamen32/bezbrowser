@@ -79,10 +79,9 @@ async function leases(base,key,rpc){
     const call=async(name,client,args={})=>(await rpc('tools/call',{name,arguments:{browserId,tabId,...args}},true,client)).result.structuredContent;
     const a=await call('browser_tab_claim','alice');assert.ok(a.leaseId,JSON.stringify(a));
     const renewal=await call('browser_tab_claim','alice',{leaseId:a.leaseId});assert.equal(renewal.fence,a.fence);assert.equal(renewal.leaseId,a.leaseId);
-    assert.equal((await call('browser_tab_claim','bob',{leaseId:a.leaseId})).error.code,'TAB_LEASED');
     assert.equal((await call('browser_tab_release','bob',{leaseId:a.leaseId})).error.code,'LEASE_REQUIRED');
-    await call('browser_tab_release','alice',{leaseId:a.leaseId});
-    const b=await call('browser_tab_claim','bob');assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
+    const b=await call('browser_tab_claim','bob',{leaseId:'stale'});assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
+    assert.equal((await call('browser_tab_release','bob',{leaseId:b.leaseId})).released,true);
   }finally{ws.terminate()}
 }
 
@@ -109,8 +108,8 @@ async function chrome(base,deviceKey,rpc,dir){
     assert.ok(tab,'Chrome did not register the fixture tab');const tabId=tab.tabId??tab.id;
     const {leaseId}=await call('browser_tab_claim',{browserId,tabId});assert.ok(leaseId);
     const own={browserId,tabId,leaseId};
-    const denied=await call('browser_click',{...own,selector:'#btn'},'other');assert.equal(denied.error.code,'LEASE_REQUIRED');
-    const clicked=await call('browser_click',{...own,selector:'#btn'});assert.ok(!clicked?.error,JSON.stringify(clicked?.error));
+    const before=(await call('browser_tabs',{browserId,action:'list'})).tabs.map(t=>t.tabId);
+    const clicked=await call('browser_click',{browserId,tabId,selector:'#btn'},'other');assert.ok(!clicked?.error,JSON.stringify(clicked?.error));
     const registry=await call('browser_webmcp',{...own,action:'discover'});
     assert.ok(registry.tools,JSON.stringify(registry.error));const tool=registry.tools.find(t=>t.name==='proof');assert.ok(tool);
     const result=await call('browser_webmcp',{...own,action:'invoke',generation:registry.generation,toolId:tool.id,arguments:{}});
@@ -118,9 +117,11 @@ async function chrome(base,deviceKey,rpc,dir){
     const run=async(name,args)=>{const out=await call(name,{...own,...args});assert.ok(!out?.error,JSON.stringify(out?.error));return out};
     await run('browser_evaluate',{expression:`document.body.insertAdjacentHTML('beforeend','<input id="q">');true`});
     await run('browser_type',{selector:'#q',text:'proofX'});
-    await run('browser_key',{key:'Backspace',selector:'#q'});
+    await run('browser_key',{key:'Backspace',selector:'#q',leaseId:'stale'});
+    await run('browser_tab_release',{});
     const snapshot=await run('browser_snapshot',{});
     assert.ok(snapshot.nodes.some(n=>n.value==='proof'));
+    assert.deepEqual((await call('browser_tabs',{browserId,action:'list'})).tabs.map(t=>t.tabId),before);
     const shot=await rpc('tools/call',{name:'browser_screenshot',arguments:own},true);
     const image=shot.result.content.find(x=>x.type==='image');
     assert.equal(image?.mimeType,'image/png',JSON.stringify(shot.result.structuredContent?.error));
@@ -130,7 +131,7 @@ async function chrome(base,deviceKey,rpc,dir){
   }finally{proc.kill();await closed;site.close()}
 }
 
-test('real Chrome: private lease, click and site WebMCP readback',{skip:!process.env.BEZ_CONTRACT_CHROME},async()=>{
+test('real Chrome: advisory leases preserve the tab and typed state',{skip:!process.env.BEZ_CONTRACT_CHROME},async()=>{
   await exercise(undefined,'chrome');
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,'chrome');
 });
