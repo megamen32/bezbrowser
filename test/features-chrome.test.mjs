@@ -74,6 +74,7 @@ test('real Chrome extension feature lifecycle: files, virtual clipboard, dialog,
     });
     const origin = 'http://127.0.0.1:' + web.address().port;
     const config = { host: '127.0.0.1', port: 0, stateDir: join(directory, 'state'), requestTimeoutMs: 15000,
+      tokens: [{id:'outsider',token:randomBytes(32).toString('hex')}],
       deviceKey: randomBytes(32).toString('hex'), bearerToken: randomBytes(32).toString('hex') };
     runtime = await startServer(config);
     const port = runtime.address.port;
@@ -107,7 +108,7 @@ test('real Chrome extension feature lifecycle: files, virtual clipboard, dialog,
     async function rpc(name, args, agent = 'feature-agent') {
       const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
         method: 'POST', signal: AbortSignal.timeout(20000),
-        headers: { authorization: 'Bearer ' + config.bearerToken,
+        headers: { authorization: 'Bearer ' + (agent==='other-agent' ? config.tokens[0].token : config.bearerToken),
           'content-type': 'application/json', accept: 'application/json, text/event-stream',
           'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': name, 'x-bezbrowser-client-id': agent },
         body: JSON.stringify({ jsonrpc: '2.0', id: ++requestId, method: 'tools/call',

@@ -344,11 +344,17 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
 
   // A tab action needs a lease. An explicit leaseId is checked as before; without one,
   // the caller's own live lease is used, or an unleased tab is claimed for the caller.
+  // Client labels coordinate agents using one credential; they are not access boundaries.
+  function sameCredential(a,b) { return a.split('/client:')[0] === b.split('/client:')[0]; }
+
   async function leaseFor(connection, args, context) {
     const principal = caller(context);
-    const explicit = typeof args.leaseId === 'string' && args.leaseId ? args.leaseId : undefined;
-    const leaseId = explicit ?? store.owned(connection.browserId, args.tabId, principal)?.leaseId;
-    if (leaseId) return store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId, principal });
+    const row = store.row(connection.browserId, args.tabId);
+    if (row && row.expires_at > store.now()) {
+      if (sameCredential(row.principal, principal))
+        return store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId: row.lease_id, principal: row.principal });
+      if (args.leaseId) fail('LEASE_REQUIRED', 'This tab belongs to another credential.');
+    }
     const result = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, recordReceipt: false });
     if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
     if (context.signal?.aborted) fail('ABORTED', 'Cancelled before acquiring the tab lease.', { dispatched: false });
@@ -564,7 +570,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (Date.now() >= deadline) fail('PROFILE_BUSY', 'The claim deadline expired before acquiring the tab lease.', {
           dispatched: false, browserId: connection.browserId, tabId: args.tabId,
         });
-        const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
+        const current = store.row(connection.browserId,args.tabId);
+        const reuse = !args.expectedRoute && current && sameCredential(current.principal,caller(context));
+        const lease = store.acquire({ ...args, force: args.force || Boolean(reuse), browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
           ...(args.expectedRoute ? { snapshot: routeSnapshot(connection.browserId, tab) } : {}) });
         const session = tabSession(args, context, context.requestId ?? randomUUID());
         const sessionId=publishLease(connection,lease,session);

@@ -8,7 +8,7 @@ const sessionIdProperty = { type: 'string', minLength: 1, maxLength: 256,
   description: 'Session for tab leases. Reuse the sessionId returned by the first claim or create through a shared gateway. On list, supply it to see only this session’s live tabs.' };
 const leaseProperties = { ...browserProperty,
   tabId: { type: 'integer', minimum: 0, description: 'Exact tab ID returned by browser_tabs.' },
-  leaseId: { type: 'string', description: 'Optional. Omit it: your own live lease on this tab is used, or an unleased tab is claimed for you. Supply it only to act on a lease you hold explicitly.' },
+  leaseId: { type: 'string', description: 'Optional for tab actions. Reuse the selected tab even if its coordination label is stale or missing. Never create a replacement just because of a lease.' },
   requestId: { type: 'string', description: 'Optional stable idempotency key. Reusing it does not replay an uncertain command.' },
   timeoutMs: { type: 'integer', minimum: 1, description: 'Execution deadline in milliseconds.' },
 };
@@ -46,14 +46,14 @@ export const definitions = [
     domains:{type:'array',maxItems:4,uniqueItems:true,items:{type:'string',enum:['Page','Runtime','Log','Network']}},
     waitMs:{type:'integer',minimum:1,maximum:29000,default:5000},
   },['tabs','methods']), true),
-  tool('browser_tabs', 'List, create, update or close tabs. Creating a tab returns its lease. Other tab mutations require a lease.', schema({
+  tool('browser_tabs', 'List, create, update or close tabs. Prefer the existing tab. Lease labels are hints for agents sharing access.', schema({
     ...leaseProperties, action: { type: 'string', enum: ['list', 'create', 'update', 'close'], default: 'list' },
     url: { type: 'string' }, active: { type: 'boolean', default: false }, windowId: { type: 'integer' },
     sessionId: sessionIdProperty,
     owner: { type: 'string', description: 'Optional human-readable agent/run label for the tab group and lease.' },
     update: { type: 'object', additionalProperties: true }, ttlMs: { type: 'integer', minimum: 1000 },
   })),
-  tool('browser_tab_claim', 'Acquire or renew an exclusive lease on one existing tab. force:true explicitly transfers it, fencing older commands.', schema({
+  tool('browser_tab_claim', 'Mark an existing tab for coordination. Optional for ordinary actions. Reuse the tab rather than opening a duplicate.', schema({
     ...browserProperty, tabId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string' },
     expectedRoute: schema({ windowId: { type: 'integer', minimum: 0 }, routeKey: { type: 'string', pattern: '^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$' } }, ['windowId', 'routeKey']),
     sessionId: sessionIdProperty, owner: { type: 'string' }, ttlMs: { type: 'integer', minimum: 1000 }, force: { type: 'boolean', default: false },
@@ -128,7 +128,7 @@ export const definitions = [
   }, ['query']), true),
   tool('browser_command_status', 'Read a durable execution receipt. An unknown outcome is never automatically replayed.', schema({ commandId: { type: 'string' } }, ['commandId']), true),
   tool('list_pages', 'List browser tabs. Compatibility alias for browser_tabs list.', schema(browserProperty), true),
-  tool('new_page', 'Create a tab and return its exclusive lease. Compatibility alias for browser_tabs create.', schema({
+  tool('new_page', 'Create a tab and return its coordination label. Compatibility alias for browser_tabs create.', schema({
     ...browserProperty, url: { type: 'string' }, active: { type: 'boolean', default: false }, owner: { type: 'string' }, sessionId: sessionIdProperty,
   })),
   tool('close_page', 'Close the explicitly owned tab.', tabSchema()),

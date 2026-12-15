@@ -25,14 +25,12 @@ fn transition(
 ) -> Result<Lease, Value> {
     let active =
         old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
-    let same = active.filter(|l| l.client == client && args["leaseId"] == l.wire["leaseId"]);
+    let same =
+        active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
     if !claim && same.is_none() {
         return Err(
             json!({"code":"LEASE_REQUIRED","message":"The current leaseId is required to release a tab."}),
         );
-    }
-    if claim && active.is_some() && same.is_none() {
-        return Err(json!({"code":"TAB_LEASED","message":"This tab has an active lease."}));
     }
     let ttl = args
         .get("ttlMs")
@@ -122,13 +120,21 @@ async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<V
         let tab = args["tabId"]
             .as_u64()
             .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
-        let lease = app
-            .leases
-            .lock()
-            .unwrap()
-            .get(&(browser.to_string(), tab))
-            .cloned();
-        let mut command = action(name, args, lease.as_ref(), client, epoch, now())?;
+        let mut command = {
+            let key = (browser.to_string(), tab);
+            let mut leases = app.leases.lock().unwrap();
+            let lease = for_action(
+                leases.get(&key),
+                client,
+                epoch,
+                args,
+                now(),
+                Uuid::new_v4().to_string(),
+            )?;
+            let command = action(name, args, &lease, epoch)?;
+            leases.insert(key, lease);
+            command
+        };
         if let Some(focus) = focus_step(&mut command)? {
             app.bridge.command(focus).await?;
         }
@@ -172,18 +178,32 @@ async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<V
     Ok(output)
 }
 
-fn action(
-    name: &str,
-    args: &Value,
-    lease: Option<&Lease>,
+// One authenticated credential in this preview. Keep the extension's current fence across agent changes.
+fn for_action(
+    old: Option<&Lease>,
     client: &str,
     epoch: &str,
+    args: &Value,
     now: u64,
-) -> Result<Value, Value> {
-    let lease=lease.filter(|l|l.client==client && l.epoch==epoch && l.wire["leaseId"]==args["leaseId"]).ok_or_else(||json!({"code":"LEASE_REQUIRED","message":"Claim this exact tab and supply its leaseId."}))?;
-    if lease.wire["expiresAt"].as_u64().unwrap_or(0) <= now {
-        return Err(json!({"code":"LEASE_EXPIRED","message":"The tab lease has expired."}));
+    fresh: String,
+) -> Result<Lease, Value> {
+    if let Some(l) =
+        old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now)
+    {
+        return Ok(l.clone());
     }
+    transition(
+        old,
+        client,
+        epoch,
+        &json!({"browserId":args["browserId"],"tabId":args["tabId"]}),
+        true,
+        now,
+        fresh,
+    )
+}
+
+fn action(name: &str, args: &Value, lease: &Lease, epoch: &str) -> Result<Value, Value> {
     let op = match (name, args["action"].as_str()) {
         ("browser_click", None) => "click",
         ("browser_snapshot", None) => "snapshot",
@@ -278,7 +298,7 @@ mod tests {
         assert!(normalize("browser_screenshot", &json!({}), Value::Null).is_err());
     }
     #[test]
-    fn only_live_owner_can_act() {
+    fn reuse_tab_despite_stale_agent_hint() {
         let l = transition(
             None,
             "alice",
@@ -292,18 +312,14 @@ mod tests {
         for (client, epoch, now, ok) in [
             ("alice", "first", 999, true),
             ("alice", "first", 1000, false),
-            ("bob", "first", 1, false),
+            ("bob", "first", 1, true),
             ("alice", "second", 1, false),
         ] {
-            let result = action(
-                "browser_click",
-                &json!({"leaseId":"token"}),
-                Some(&l),
-                client,
-                epoch,
-                now,
-            );
-            assert_eq!(result.is_ok(), ok);
+            let args = json!({"leaseId":"stale","tabId":7});
+            let next = for_action(Some(&l), client, epoch, &args, now, "new".into()).unwrap();
+            let command = action("browser_click", &args, &next, epoch).unwrap();
+            assert_eq!(command["lease"]["leaseId"] == "token", ok);
+            assert_eq!(command["args"]["tabId"], 7);
         }
     }
     #[test]
@@ -320,7 +336,7 @@ mod tests {
         .unwrap();
         for (client, epoch, time, claim, result) in [
             ("a", "first", 10, true, 1),
-            ("b", "first", 10, true, 0),
+            ("b", "first", 10, true, 2),
             ("b", "first", 10, false, 0),
             ("a", "first", 1000, true, 2),
             ("a", "next", 10, true, 2),
