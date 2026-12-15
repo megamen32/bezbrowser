@@ -1,4 +1,5 @@
 mod protocol;
+mod tabs;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -43,6 +44,8 @@ impl Config {
     }
 }
 struct App {
+    bridge: bezbrowser_bridge::Bridge,
+    leases: std::sync::Mutex<tabs::Leases>,
     port: u16,
     auth: String,
     catalog: Value,
@@ -98,8 +101,21 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"ok":true,"service":protocol::NAME,"version":app.catalog["version"]}))
 }
-async fn rpc(State(app): State<Arc<App>>, Json(request): Json<Value>) -> Response {
-    match protocol::reply(&request, &app.catalog) {
+async fn rpc(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    let client = headers
+        .get("x-bezbrowser-client-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("default");
+    let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
+        tabs::execute(&app, client, &request["params"]).await
+    } else {
+        None
+    };
+    match protocol::reply(&request, &app.catalog, browser_result) {
         Some(v) => Json(v).into_response(),
         None => Response::builder().status(202).body(Body::empty()).unwrap(),
     }
@@ -121,6 +137,8 @@ async fn main() -> Result<()> {
     let socket = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
     let port = socket.local_addr()?.port();
     let app = Arc::new(App {
+        bridge: bezbrowser_bridge::Bridge::new(config.device_key),
+        leases: Default::default(),
         port,
         auth: format!("Bearer {}", config.bearer_token),
         catalog: serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json")))?,
@@ -129,7 +147,8 @@ async fn main() -> Result<()> {
         .route("/health", get(health))
         .route("/mcp", post(rpc))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
-        .with_state(app);
+        .with_state(app.clone())
+        .merge(app.bridge.clone().router());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     eprintln!("[bezbrowser] Listening on 127.0.0.1:{port}; MCP /mcp");
     axum::serve(socket, router)

@@ -25,6 +25,9 @@ jobs:
       - run: cargo fmt --manifest-path rust-server/Cargo.toml --check
       - run: cargo test --manifest-path rust-server/Cargo.toml --locked
       - run: cargo build --manifest-path rust-server/Cargo.toml --locked
+      - run: cargo test --manifest-path rust-server/bridge/Cargo.toml --locked
+      - run: cargo build --manifest-path rust-server/bridge/Cargo.toml --locked --example contract
+      - run: RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract" node --test test/bridge-contract.test.mjs
       - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
 
   test-and-package:

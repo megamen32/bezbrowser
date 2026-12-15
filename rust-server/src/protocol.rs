@@ -1,7 +1,11 @@
 use serde_json::{Value, json};
 pub const NAME: &str = "bezbrowser-server-mcp";
 
-pub fn reply(req: &Value, catalog: &Value) -> Option<Value> {
+pub fn reply(
+    req: &Value,
+    catalog: &Value,
+    browser_result: Option<Result<Value, Value>>,
+) -> Option<Value> {
     let id = &req["id"];
     let error = |code: i32, message: &str| {
         Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
@@ -32,14 +36,19 @@ pub fn reply(req: &Value, catalog: &Value) -> Option<Value> {
             {
                 return error(-32602, &format!("Unknown tool: {name}"));
             }
-            if name != "browser_status" {
-                return error(-32601, "Tool execution not implemented in this preview");
-            }
-            if params.get("arguments").is_some_and(|a| a != &json!({})) {
+            if name == "browser_status" && params.get("arguments").is_some_and(|a| a != &json!({}))
+            {
                 return error(-32602, "Invalid arguments");
             }
-            let status = json!({"service":NAME,"protocol":1,"runtimeCodeVersion":catalog["version"],"runtimeVerification":1,"browsers":[],"leases":[],"pendingCommands":0,"profileGates":[]});
-            json!({"content":[{"type":"text","text":status.to_string()}],"structuredContent":status,"resultType":"complete","_meta":meta})
+            match browser_result {
+                Some(Ok(value)) => {
+                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"resultType":"complete","_meta":meta})
+                }
+                Some(Err(detail)) => {
+                    json!({"content":[{"type":"text","text":detail.to_string()}],"isError":true,"structuredContent":{"error":detail},"resultType":"complete","_meta":meta})
+                }
+                None => return error(-32601, "Tool execution not implemented in this preview"),
+            }
         }
         _ => return error(-32601, "Method not found"),
     };
@@ -60,7 +69,7 @@ mod tests {
                 -32602,
             ),
         ] {
-            assert_eq!(reply(&req, &catalog).unwrap()["error"]["code"], code)
+            assert_eq!(reply(&req, &catalog, None).unwrap()["error"]["code"], code)
         }
     }
 }
