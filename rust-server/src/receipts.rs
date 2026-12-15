@@ -56,22 +56,33 @@ impl Store {
     }
     pub async fn run(&self, bridge: &Bridge, client: &str, command: Value) -> Outcome {
         let args = &command["args"]["arguments"];
+        self.dispatch(bridge, client, &command["args"]["name"], args, &command)
+            .await
+    }
+    pub async fn dispatch(
+        &self,
+        bridge: &Bridge,
+        client: &str,
+        name: &Value,
+        args: &Value,
+        command: &Value,
+    ) -> Outcome {
         let Some(id) = args.get("requestId") else {
-            return bridge.command(command).await;
+            return bridge.command(command.clone()).await;
         };
         let id = id
             .as_str()
             .filter(|s| !s.trim().is_empty() && s.len() <= 512)
             .ok_or_else(|| json!({"code":"INVALID_ARGUMENT","message":"Invalid requestId"}))?
             .to_owned();
-        let hash = fingerprint(&command["args"]["name"], args);
+        let hash = fingerprint(name, args);
         if let Some(result) = self
             .reserve(client, &id, &hash)
             .map_err(|_| json!({"code":"STORAGE_ERROR","message":"Request not dispatched"}))?
         {
             return result;
         }
-        let result = bridge.command(command).await;
+        let result = bridge.command(command.clone()).await;
         let encoded = serde_json::to_string(&result).unwrap();
         self.0
             .lock()
