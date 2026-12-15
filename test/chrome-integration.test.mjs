@@ -180,6 +180,8 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     assert.equal(selection.source,'document');
     const snapshot=(await call('browser_snapshot',argsA)).structuredContent;
     assert.ok(snapshot.nodes.some(node=>node.name==='Selected fixture text'));
+    assert.ok(snapshot.nodes.some(node=>node.name==='Blocked' && node.properties?.some(p=>p.name==='disabled' && p.value==='true')));
+    if(process.env.BEZBROWSER_ACTIONS_ONLY) return;
     const scroll=(await call('browser_scroll',{...argsA,selector:'#attention'})).structuredContent;
     assert.equal(scroll.inViewport,true);
     const highlighted=(await call('browser_highlight',{...argsA,selector:'#attention',durationMs:1000})).structuredContent;
