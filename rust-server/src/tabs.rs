@@ -60,6 +60,13 @@ pub async fn execute(app: &App, client: &str, params: &Value) -> Option<Result<V
             | "browser_tab_release"
             | "browser_click"
             | "browser_webmcp"
+            | "browser_snapshot"
+            | "browser_screenshot"
+            | "browser_navigate"
+            | "browser_type"
+            | "browser_key"
+            | "browser_evaluate"
+            | "browser_cdp"
     ) {
         return None;
     }
@@ -108,7 +115,10 @@ async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<V
             json!({"code":"UNSUPPORTED_OPERATION","message":"Only list is available in preview"}),
         );
     }
-    if matches!(name, "browser_click" | "browser_webmcp") {
+    if !matches!(
+        name,
+        "browser_tabs" | "browser_tab_claim" | "browser_tab_release"
+    ) {
         let tab = args["tabId"]
             .as_u64()
             .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
@@ -118,8 +128,12 @@ async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<V
             .unwrap()
             .get(&(browser.to_string(), tab))
             .cloned();
-        let command = action(name, args, lease.as_ref(), client, epoch, now())?;
-        return app.bridge.command(command).await;
+        let mut command = action(name, args, lease.as_ref(), client, epoch, now())?;
+        if let Some(focus) = focus_step(&mut command)? {
+            app.bridge.command(focus).await?;
+        }
+        let result = app.bridge.command(command).await?;
+        return normalize(name, args, result);
     }
     if name != "browser_tab_release" {
         let tabs=app.bridge.command(json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tabs.list","args":{}})).await?;
@@ -172,12 +186,32 @@ fn action(
     }
     let op = match (name, args["action"].as_str()) {
         ("browser_click", None) => "click",
+        ("browser_snapshot", None) => "snapshot",
+        ("browser_screenshot", None) => "screenshot",
+        ("browser_navigate", None) => "navigate",
+        ("browser_evaluate", None) => "evaluate",
+        ("browser_cdp", None) => "cdp",
+        ("browser_key", None) => "key",
+        ("browser_type", None) if args["submit"] == true => {
+            let code = if args["requestId"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                "REQUEST_ID_REQUIRED"
+            } else {
+                "UNSUPPORTED_OPERATION"
+            };
+            return Err(
+                json!({"code":code,"message":"Submit requires durable request receipts","details":{"dispatched":false}}),
+            );
+        }
+        ("browser_type", None) => "type",
         ("browser_webmcp", Some("discover")) => "webmcp.discover",
         ("browser_webmcp", Some("invoke")) => "webmcp.invoke",
         _ => return Err(json!({"code":"INVALID_ARGUMENT","message":"Unknown action"})),
     };
     let mut forwarded = args.clone();
-    for key in ["browserId", "leaseId", "requestId", "timeoutMs"] {
+    for key in ["browserId", "leaseId", "requestId", "timeoutMs", "submit"] {
         forwarded.as_object_mut().unwrap().remove(key);
     }
     Ok(
@@ -185,9 +219,64 @@ fn action(
     )
 }
 
+fn focus_step(command: &mut Value) -> Result<Option<Value>, Value> {
+    if command["operation"] != "key" {
+        return Ok(None);
+    }
+    let Some(selector) = command["args"].as_object_mut().unwrap().remove("selector") else {
+        return Ok(None);
+    };
+    if !selector.is_string() {
+        return Err(json!({"code":"INVALID_ARGUMENT","message":"Expected selector string"}));
+    }
+    let mut focus = command.clone();
+    focus["operation"] = json!("evaluate");
+    let expression = format!(
+        "(() => {{const el=document.querySelector({selector}); if(!el) throw new Error('Selector did not match an element'); el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); el.focus(); return true;}})()"
+    );
+    focus["args"] =
+        json!({"tabId":command["args"]["tabId"],"expression":expression,"awaitPromise":false});
+    Ok(Some(focus))
+}
+
+fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
+    if name != "browser_screenshot" || result["image"].is_object() {
+        return Ok(result);
+    }
+    let data = result
+        .as_str()
+        .or_else(|| result["data"].as_str())
+        .ok_or_else(|| json!({"code":"INVALID_IMAGE","message":"Missing screenshot data"}))?;
+    let mime = match args["format"].as_str() {
+        Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    Ok(json!({"image":{"data":data,"mimeType":mime}}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_and_image_shapes() {
+        let mut cmd = json!({"operation":"key","args":{"tabId":7,"selector":"#q","key":"Enter"}});
+        let focus = focus_step(&mut cmd).unwrap().unwrap();
+        assert_eq!(focus["args"]["tabId"], 7);
+        assert!(focus_step(&mut cmd).unwrap().is_none());
+        for format in ["png", "jpeg", "webp"] {
+            assert_eq!(
+                normalize(
+                    "browser_screenshot",
+                    &json!({"format":format}),
+                    json!({"data":"abc"})
+                )
+                .unwrap()["image"]["mimeType"],
+                format!("image/{format}")
+            );
+        }
+        assert!(normalize("browser_screenshot", &json!({}), Value::Null).is_err());
+    }
     #[test]
     fn only_live_owner_can_act() {
         let l = transition(

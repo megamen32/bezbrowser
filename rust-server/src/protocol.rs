@@ -41,8 +41,24 @@ pub fn reply(
                 return error(-32602, "Invalid arguments");
             }
             match browser_result {
-                Some(Ok(value)) => {
-                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"resultType":"complete","_meta":meta})
+                Some(Ok(mut value)) => {
+                    let mut content = vec![];
+                    if value["image"]["data"].is_string() && value["image"]["mimeType"].is_string()
+                    {
+                        let image = value.as_object_mut().unwrap().remove("image").unwrap();
+                        content.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
+                    }
+                    let mut out = json!({"resultType":"complete","_meta":meta});
+                    if content.is_empty() || value != json!({}) {
+                        content.push(json!({"type":"text","text":value.to_string()}));
+                        out["structuredContent"] = if value.is_object() {
+                            value
+                        } else {
+                            json!({"value":value})
+                        };
+                    }
+                    out["content"] = Value::Array(content);
+                    out
                 }
                 Some(Err(detail)) => {
                     json!({"content":[{"type":"text","text":detail.to_string()}],"isError":true,"structuredContent":{"error":detail},"resultType":"complete","_meta":meta})
