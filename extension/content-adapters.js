@@ -342,7 +342,9 @@ export function createContentAdapters(host) {
     guard(command, connection, true);
     const id = command.args.tabId;
     const tab = await chrome.tabs.get(id);
-    if (tab.incognito) error('PRIVATE_TAB', 'Context export from private browsing is disabled.');
+    if (tab.incognito && command.operation !== 'webmcp.discover' && command.operation !== 'webmcp.invoke') {
+      error('PRIVATE_TAB', 'Context export from private browsing is disabled.');
+    }
     const url = httpUrl(tab.url);
     if (command.args.expectedUrl && command.args.expectedUrl !== url.href) error('STALE_DOCUMENT', 'The tab URL no longer matches expectedUrl.');
     const tree = await cdp(command, connection, 'Page.getFrameTree');

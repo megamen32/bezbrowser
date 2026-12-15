@@ -7,9 +7,9 @@ import { contentOperation, contentToolDefinitions } from '../src/content-tools.m
 import { event } from './extension-fixtures.mjs';
 
 const url = 'https://example.test/document';
-function hostFixture({ documentUrl = url, evaluate, nativeUnsupported = false } = {}) {
+function hostFixture({ documentUrl = url, evaluate, nativeUnsupported = false, incognito = false } = {}) {
   let loaderId = 'document-1'; const calls = []; const events = event();
-  const chrome = { tabs: { get: async id => ({ id, url: documentUrl, title: 'Test / content', incognito: false }) },
+  const chrome = { tabs: { get: async id => ({ id, url: documentUrl, title: 'Test / content', incognito }) },
     debugger: { onEvent: events, onDetach: event() } };
   const host = { chrome, guard() {}, emit() {},
     async cdp(command, _connection, method, params) {
@@ -123,6 +123,16 @@ test('native WebMCP does not retry an operation after a tool error', async () =>
   const discovery = await fixture.run('discover');
   await assert.rejects(fixture.run('invoke', { generation: discovery.generation, name: 'answer' }), /Already applied/);
   assert.equal(fixture.invocations(), 1);
+});
+
+test('private tabs can run WebMCP but cannot export or read page content', async t => {
+  const fixture = hostFixture({ nativeUnsupported: true, incognito: true }); t.after(() => fixture.adapter.dispose());
+  for (const operation of ['content.read', 'content.export']) {
+    await assert.rejects(fixture.run(operation), { code: 'PRIVATE_TAB' });
+  }
+  const { generation, tools } = await fixture.run('webmcp.discover');
+  const result = await fixture.run('webmcp.invoke', { generation, toolId: tools[0].id, arguments: {} });
+  assert.equal(result.output.added, true);
 });
 
 test('CDP WebMCP fallback receives early completion events and fences registry changes', async t => {
