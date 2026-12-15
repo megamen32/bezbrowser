@@ -115,6 +115,18 @@ async function chrome(base,deviceKey,rpc,dir){
     assert.ok(registry.tools,JSON.stringify(registry.error));const tool=registry.tools.find(t=>t.name==='proof');assert.ok(tool);
     const result=await call('browser_webmcp',{...own,action:'invoke',generation:registry.generation,toolId:tool.id,arguments:{}});
     assert.equal(result.output.title,'clicked');
+    const run=async(name,args)=>{const out=await call(name,{...own,...args});assert.ok(!out?.error,JSON.stringify(out?.error));return out};
+    await run('browser_evaluate',{expression:`document.body.insertAdjacentHTML('beforeend','<input id="q">');true`});
+    await run('browser_type',{selector:'#q',text:'proofX'});
+    await run('browser_key',{key:'Backspace',selector:'#q'});
+    const snapshot=await run('browser_snapshot',{});
+    assert.ok(snapshot.nodes.some(n=>n.value==='proof'));
+    const shot=await rpc('tools/call',{name:'browser_screenshot',arguments:own},true);
+    const image=shot.result.content.find(x=>x.type==='image');
+    assert.equal(image?.mimeType,'image/png',JSON.stringify(shot.result.structuredContent?.error));
+    assert.equal(Buffer.from(image.data,'base64').subarray(1,4).toString(),'PNG');
+    await run('browser_navigate',{url:url+'next'});
+    assert.ok((await call('browser_tabs',{browserId,action:'list'})).tabs.some(t=>t.url===url+'next'));
   }finally{proc.kill();await closed;site.close()}
 }
 
