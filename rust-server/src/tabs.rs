@@ -184,9 +184,45 @@ async fn dispatch(
         .and_then(|b| b["epoch"].as_str())
         .ok_or_else(|| json!({"code":"BROWSER_NOT_FOUND","message":"Browser not connected"}))?;
     if name == "browser_tabs" && args.get("action").is_some_and(|a| a != "list") {
-        return Err(
-            json!({"code":"UNSUPPORTED_OPERATION","message":"Only list is available in preview"}),
-        );
+        let mut command = tab_command(args, epoch)?;
+        let create = command["operation"] == "tabs.create";
+        if !create {
+            let key = (browser.to_owned(), args["tabId"].as_u64().unwrap());
+            let mut leases = app.leases.lock().unwrap();
+            let lease = for_action(
+                leases.get(&key),
+                client,
+                epoch,
+                args,
+                now(),
+                Uuid::new_v4().to_string(),
+            )?;
+            command["lease"] = lease.wire.clone();
+            leases.insert(key, lease);
+        }
+        let result = app
+            .receipts
+            .dispatch(&app.bridge, client, &json!(name), args, &command)
+            .await?;
+        if !create {
+            return Ok(result);
+        }
+        let tab = result["tabId"]
+            .as_u64()
+            .ok_or_else(|| json!({"code":"OUTCOME_UNKNOWN","message":"Missing created tab ID"}))?;
+        let key = (browser.to_owned(), tab);
+        let mut leases = app.leases.lock().unwrap();
+        let lease = for_action(
+            leases.get(&key),
+            client,
+            epoch,
+            &json!({"browserId":browser,"tabId":tab}),
+            now(),
+            Uuid::new_v4().to_string(),
+        )?;
+        let output = json!({"browserId":browser,"tab":result,"lease":lease.wire});
+        leases.insert(key, lease);
+        return Ok(output);
     }
     if !matches!(
         name,
@@ -285,6 +321,42 @@ fn for_action(
     )
 }
 
+fn tab_command(args: &Value, epoch: &str) -> Result<Value, Value> {
+    let invalid = || json!({"code":"INVALID_ARGUMENT","message":"Invalid tab action or target"});
+    let mut payload = json!({});
+    let operation = match args["action"].as_str() {
+        Some("create") => {
+            payload = json!({"url":args["url"].as_str().unwrap_or("about:blank"),"active":args["active"].as_bool().unwrap_or(false)});
+            if let Some(id) = args.get("windowId") {
+                payload["windowId"] = json!(id.as_u64().ok_or_else(invalid)?);
+            }
+            "tabs.create"
+        }
+        Some(action @ ("update" | "close")) => {
+            payload["tabId"] = json!(args["tabId"].as_u64().ok_or_else(invalid)?);
+            if action == "close" {
+                "tabs.close"
+            } else {
+                let mut update = args.get("update").cloned().unwrap_or_else(|| json!({}));
+                if !update.is_object() {
+                    return Err(invalid());
+                }
+                for field in ["url", "active"] {
+                    if let Some(value) = args.get(field) {
+                        update[field] = value.clone()
+                    }
+                }
+                payload["update"] = update;
+                "tabs.update"
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(
+        json!({"browserId":args["browserId"],"expectedEpoch":epoch,"operation":operation,"args":payload}),
+    )
+}
+
 fn action(name: &str, args: &Value, lease: &Lease, epoch: &str) -> Result<Value, Value> {
     let op = match (name, args["action"].as_str()) {
         ("browser_click", None) => "click",
@@ -360,6 +432,25 @@ fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_targets() {
+        for (args, want) in [
+            (json!({"action":"close"}), None),
+            (
+                json!({"action":"create"}),
+                Some(json!({"url":"about:blank","active":false})),
+            ),
+            (
+                json!({"action":"update","active":true,"tabId":2}),
+                Some(json!({"tabId":2,"update":{"active":true}})),
+            ),
+        ] {
+            assert_eq!(
+                tab_command(&args, "e").ok().map(|v| v["args"].clone()),
+                want
+            );
+        }
+    }
     #[test]
     fn only_declarations_for_tabs_are_registered() {
         let mut peers = [

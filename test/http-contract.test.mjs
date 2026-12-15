@@ -151,6 +151,14 @@ async function chrome(base,deviceKey,rpc,dir,rust){
     const image=shot.result.content.find(x=>x.type==='image');
     assert.equal(image?.mimeType,'image/png',JSON.stringify(shot.result.structuredContent?.error));
     assert.equal(Buffer.from(image.data,'base64').subarray(1,4).toString(),'PNG');
+    const create={browserId,action:'create',url:url+'extra',requestId:'extra'};
+    const extra=await call('browser_tabs',create);
+    assert.ok(extra.tab?.tabId,JSON.stringify(extra.error));
+    assert.equal((await call('browser_tabs',create)).tab.tabId,extra.tab.tabId);
+    const target={browserId,tabId:extra.tab.tabId};
+    assert.equal((await call('browser_tabs',{...target,action:'update',active:true})).active,true);
+    assert.equal((await call('browser_tabs',{...target,action:'close'})).closed,true);
+    assert.deepEqual((await call('browser_tabs',{browserId,action:'list'})).tabs.map(t=>t.tabId),before);
     await run('browser_navigate',{url:url+'next'});
     assert.ok((await call('browser_tabs',{browserId,action:'list'})).tabs.some(t=>t.url===url+'next'));
   }finally{proc.kill();await closed;site.close()}
