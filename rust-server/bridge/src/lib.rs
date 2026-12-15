@@ -90,6 +90,18 @@ impl Bridge {
             .collect()
     }
 
+    pub fn set_lease(&self, browser: &str, epoch: &str, lease: Value) -> Result<(), Value> {
+        let peers = self.peers.lock().unwrap();
+        let peer = peers
+            .iter()
+            .find(|p| p.info["browserId"] == browser && p.info["epoch"] == epoch)
+            .ok_or_else(
+                || json!({"code":"BROWSER_RECONNECTED","message":"Browser connection changed"}),
+            )?;
+        peer.tx
+            .try_send(json!({"type":"lease","epoch":epoch,"lease":lease}))
+            .map_err(|_| json!({"code":"BROWSER_BUSY","message":"Lease queue full"}))
+    }
     /// Trusted server API: `{operation, browserId?, args?, lease?, sessionGroup?, timeoutMs?}`.
     /// Omit browserId only for a single peer. Default timeout 60s, maximum 5min.
     /// Returns the raw result or `{code,message,details}`. OUTCOME_UNKNOWN is not retry-safe.
@@ -101,6 +113,11 @@ impl Bridge {
             let index = resolve(&peers.iter().map(|p| &p.info).collect::<Vec<_>>(), &request)?;
             let peer = &mut peers[index];
             let epoch = peer.info["epoch"].as_str().unwrap();
+            if request.get("expectedEpoch").is_some_and(|e| e != epoch) {
+                return Err(
+                    json!({"code":"BROWSER_RECONNECTED","message":"Browser connection changed"}),
+                );
+            }
             let (frame, ms) = command_frame(&request, epoch, &id, now())?;
             if peer.pending.len() >= 256 || peer.tx.try_send(frame).is_err() {
                 return Err(

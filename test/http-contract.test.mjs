@@ -2,18 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {randomBytes} from 'node:crypto';
-import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {randomBytes,createHmac} from 'node:crypto';
+import WebSocket from 'ws';
+import {mkdtemp,writeFile,rm,cp} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {setTimeout as delay} from 'node:timers/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 
 const version='2026-07-28';
-async function exercise(binary) {
+async function exercise(binary,withBrowser=false) {
   const dir=await mkdtemp(join(tmpdir(),'bez-http-'));
   const config=join(dir,'config.json'), token=randomBytes(32).toString('hex');
-  await writeFile(config,JSON.stringify({host:'127.0.0.1',port:0,stateDir:join(dir,'state'),deviceKey:randomBytes(32).toString('hex'),bearerToken:token}),{mode:0o600});
+  const deviceKey=randomBytes(32).toString('hex');
+  await writeFile(config,JSON.stringify({host:'127.0.0.1',port:0,stateDir:join(dir,'state'),deviceKey,bearerToken:token}),{mode:0o600});
   const cmd=binary?[binary]:[process.execPath,fileURLToPath(new URL('../src/cli.mjs',import.meta.url))];
   const child=spawn(cmd[0],[...cmd.slice(1),'serve','--config',config],{stdio:['ignore','ignore','pipe'],timeout:20000});
   const closed=once(child,'close');closed.catch(()=>{});
@@ -29,8 +33,9 @@ async function exercise(binary) {
       const r=await fetch(base+'/mcp',{method:'POST',headers:{authorization:auth}});
       assert.equal(r.status,401);assert.equal(r.headers.get('www-authenticate'),'Bearer realm="bezbrowser"');
     }
-    async function rpc(method,params={},modern=true){
+    async function rpc(method,params={},modern=true,client='contract'){
       const headers={authorization:'Bearer '+token,'content-type':'application/json',accept:'application/json, text/event-stream','x-bezbrowser-client-id':'contract'};
+      headers['x-bezbrowser-client-id']=client;
       if(modern){headers['mcp-protocol-version']=version;headers['mcp-method']=method;if(params.name)headers['mcp-name']=params.name;
         params={...params,_meta:{'io.modelcontextprotocol/protocolVersion':version,'io.modelcontextprotocol/clientCapabilities':{}}};}
       const r=await fetch(base+'/mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:17,method,params})});
@@ -43,6 +48,8 @@ async function exercise(binary) {
     const catalog=await rpc('tools/list');assert.ok(catalog.result.tools.some(t=>t.name==='browser_webmcp'));
     const status=await rpc('tools/call',{name:'browser_status',arguments:{}});assert.deepEqual(status.result.structuredContent.browsers,[]);
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
+    if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir);
+    else if(withBrowser)await leases(base,deviceKey,rpc);
     return {health,init,catalog,status,unknown};
   } finally {
     child.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
@@ -53,4 +60,65 @@ test('public HTTP contract: standalone CLI, auth, MCP schemas and empty state',a
   const baseline=await exercise();
   if(process.env.BEZ_CONTRACT_DUMP)await writeFile(process.env.BEZ_CONTRACT_DUMP,JSON.stringify(baseline));
   if(process.env.BEZ_RUST_BIN)assert.deepEqual(await exercise(process.env.BEZ_RUST_BIN),baseline);
+});
+
+async function leases(base,key,rpc){
+  const ws=new WebSocket(base.replace('http:', 'ws:')+'/bridge');
+  const receive=async()=>JSON.parse((await once(ws,'message',{signal:AbortSignal.timeout(3000)}))[0]);
+  const browserId='contract-browser',bootId='first',tabId=7;
+  const proof=s=>createHmac('sha256',key).update(s).digest('hex');
+  try {
+    const {nonce}=await receive();
+    ws.send(JSON.stringify({type:'hello',protocol:1,browserId,bootId,proof:proof(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`)}));
+    const welcome=await receive();assert.equal(welcome.proof,proof(`bezbrowser:v1:welcome:${nonce}:${browserId}:${bootId}:${welcome.epoch}`));
+    ws.on('message',raw=>{
+      const command=JSON.parse(raw);if(command.type!=='command')return;
+      assert.equal(command.operation,'tabs.list');
+      ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result:[{tabId,url:'https://example.org/',title:'test',windowId:1}]}));
+    });
+    const call=async(name,client,args={})=>(await rpc('tools/call',{name,arguments:{browserId,tabId,...args}},true,client)).result.structuredContent;
+    const a=await call('browser_tab_claim','alice');assert.ok(a.leaseId,JSON.stringify(a));
+    const renewal=await call('browser_tab_claim','alice',{leaseId:a.leaseId});assert.equal(renewal.fence,a.fence);assert.equal(renewal.leaseId,a.leaseId);
+    assert.equal((await call('browser_tab_claim','bob',{leaseId:a.leaseId})).error.code,'TAB_LEASED');
+    assert.equal((await call('browser_tab_release','bob',{leaseId:a.leaseId})).error.code,'LEASE_REQUIRED');
+    await call('browser_tab_release','alice',{leaseId:a.leaseId});
+    const b=await call('browser_tab_claim','bob');assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
+  }finally{ws.terminate()}
+}
+
+test('bridge-backed tab lease is bound to caller and generation',async()=>{
+  await exercise(undefined,true);
+  if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,true);
+});
+
+async function chrome(base,deviceKey,rpc,dir){
+  const ext=join(dir,'extension');await cp(new URL('../extension',import.meta.url),ext,{recursive:true});
+  await writeFile(join(ext,'bootstrap.json'),JSON.stringify({deviceKey,serverUrl:base.replace('http:', 'ws:')+'/bridge',browserLabel:'contract'}),{mode:0o600});
+  const site=createServer((_,res)=>{res.setHeader('content-type','text/html');res.end(`<title>QA</title><button id="btn" onclick="document.title='clicked'">click</button><script>document.modelContext.registerTool({name:'proof',description:'test',inputSchema:{type:'object',properties:{}},execute:async()=>({title:document.title})});document.title='ready'</script>`)});
+  site.listen(0,'127.0.0.1');await once(site,'listening');const url=`http://127.0.0.1:${site.address().port}/`;
+  const proc=spawn(process.env.BEZ_CONTRACT_CHROME,['--headless=new','--disable-background-networking','--no-first-run','--no-default-browser-check','--proxy-server=http://127.0.0.1:9','--enable-features=WebMCP','--user-data-dir='+join(dir,'profile'),'--disable-extensions-except='+ext,'--load-extension='+ext,url],{stdio:'ignore'});
+  const closed=once(proc,'close');closed.catch(()=>{});
+  try{
+    const call=async(name,args,client)=>{const msg=await rpc('tools/call',{name,arguments:args},true,client);assert.ok(!msg.error,JSON.stringify(msg.error));return msg.result.structuredContent};
+    let browserId,tab;
+    for(let i=0;i<80&&!tab;i++){
+      browserId=(await call('browser_status',{})).browsers[0]?.browserId;
+      if(browserId)tab=(await call('browser_tabs',{browserId,action:'list'})).tabs.find(t=>t.url===url&&t.title==='ready');
+      if(!tab)await delay(100);
+    }
+    assert.ok(tab,'Chrome did not register the fixture tab');const tabId=tab.tabId??tab.id;
+    const {leaseId}=await call('browser_tab_claim',{browserId,tabId});assert.ok(leaseId);
+    const own={browserId,tabId,leaseId};
+    const denied=await call('browser_click',{...own,selector:'#btn'},'other');assert.equal(denied.error.code,'LEASE_REQUIRED');
+    const clicked=await call('browser_click',{...own,selector:'#btn'});assert.ok(!clicked?.error,JSON.stringify(clicked?.error));
+    const registry=await call('browser_webmcp',{...own,action:'discover'});
+    assert.ok(registry.tools,JSON.stringify(registry.error));const tool=registry.tools.find(t=>t.name==='proof');assert.ok(tool);
+    const result=await call('browser_webmcp',{...own,action:'invoke',generation:registry.generation,toolId:tool.id,arguments:{}});
+    assert.equal(result.output.title,'clicked');
+  }finally{proc.kill();await closed;site.close()}
+}
+
+test('real Chrome: private lease, click and site WebMCP readback',{skip:!process.env.BEZ_CONTRACT_CHROME},async()=>{
+  await exercise(undefined,'chrome');
+  if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,'chrome');
 });
