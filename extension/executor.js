@@ -1,4 +1,5 @@
 import { ExecutorError } from './common.js';
+import { actionCore } from './action-core.js';
 import { cursorExpression } from './cursor.js';
 import {createDomAutomation,DOM_OPERATIONS} from './dom-automation.js';
 import {createBrowserFeatures,TAB_FEATURE_OPERATIONS,PROFILE_FEATURE_OPERATIONS} from './browser-features.js';
@@ -19,7 +20,11 @@ const TAB_OPERATIONS = new Set([
 ]);
 const PROFILE_MUTATIONS = new Set(['tabs.create', 'extensions.enable', 'extensions.uninstall',...PROFILE_FEATURE_OPERATIONS,...CHAT_OPERATIONS,'policy.manage']);
 const DIALOG_CONTROL = new Set(['dialogs.get','dialogs.handle']);
-const BUTTONS = { left: 1, right: 2, middle: 4, back: 8, forward: 16 };
+const actions = actionCore();
+function inputPlan(operation, args) {
+  try { return actions.plan('extension', operation, args); }
+  catch (error) { fail('INVALID_ARGUMENT', error.message); }
+}
 
 function fail(code, message, details) { throw new ExecutorError(code, message, details); }
 function tabId(value) {
@@ -682,8 +687,8 @@ export function createExecutor({ chrome, now = Date.now,
           nodes.push(item);
         }
         result = { tabId: args.tabId, url: short(document.result?.value?.url, 8192),
-          title: short(document.result?.value?.title, 4096), readyState: short(document.result?.value?.readyState, 32), nodes,
-          totalNodes: all.length, truncated: nodes.length < all.filter(node => !node.ignored).length };
+          title: short(document.result?.value?.title, 4096), readyState: short(document.result?.value?.readyState, 32),
+          ...actions.snapshot(nodes, all.length, all.filter(node => !node.ignored).length) };
         break;
       }
       case 'screenshot': {
@@ -716,11 +721,13 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       }
       case 'click': {
+        const { button, buttons } = inputPlan('click', args);
         let x = args.x; let y = args.y;
         if (args.selector !== undefined) {
           const response = await evaluate(command, connection, `(() => {
             const el = document.querySelector(${JSON.stringify(text(args.selector, 'selector'))});
             if (!el) throw new Error('Selector did not match an element');
+            (${actions.checkTarget})('click', {disabled:el.matches(':disabled')});
             el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
             const r = el.getBoundingClientRect();
             if (!r.width || !r.height) throw new Error('Element has no visible box');
@@ -729,15 +736,13 @@ export function createExecutor({ chrome, now = Date.now,
           ({ x, y } = response.result?.value ?? {});
         }
         finite(x, 'x'); finite(y, 'y');
-        const button = args.button ?? 'left';
-        if (!(button in BUTTONS)) fail('INVALID_ARGUMENT', 'Unsupported mouse button.');
         await cdp(command, connection, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
         const release = { method: 'Input.dispatchMouseEvent',
           params: { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: 1 } };
         rememberInput(command, connection, release);
         try {
           await cdp(command, connection, 'Input.dispatchMouseEvent',
-            { type: 'mousePressed', x, y, button, buttons: BUTTONS[button], clickCount: 1 });
+            { type: 'mousePressed', x, y, button, buttons, clickCount: 1 });
         } finally {
           await releaseInput(command, connection, release);
         }
@@ -745,15 +750,16 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       }
       case 'type': {
-        const value = text(args.text, 'text');
-        if (args.selector !== undefined || args.clear) {
+        const { text: value, clear } = inputPlan('type', args);
+        if (args.selector !== undefined || clear) {
           const selector = args.selector === undefined ? null : text(args.selector, 'selector');
           await evaluate(command, connection, `(() => {
             const selector = ${JSON.stringify(selector)};
             const el = selector === null ? document.activeElement : document.querySelector(selector);
             if (!el) throw new Error('No element to type into');
+            (${actions.checkTarget})('type', {disabled:el.matches(':disabled'),readOnly:el.readOnly});
             el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); el.focus();
-            if (${Boolean(args.clear)}) {
+            if (${clear}) {
               if (typeof el.select === 'function') el.select();
               else { const r=document.createRange();r.selectNodeContents(el);
                 const s=window.getSelection();s.removeAllRanges();s.addRange(r); }
@@ -761,7 +767,7 @@ export function createExecutor({ chrome, now = Date.now,
             return true;
           })()`);
         }
-        if (args.clear) await dispatchKey(command, connection, keyDescription('Backspace'));
+        if (clear) await dispatchKey(command, connection, keyDescription('Backspace'));
         await cdp(command, connection, 'Input.insertText', { text: value });
         result = { typed: true, tabId: args.tabId, characters: value.length };
         break;

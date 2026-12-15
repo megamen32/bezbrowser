@@ -157,6 +157,12 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     assert.ok(JSON.stringify(readA).includes('value-a'),JSON.stringify(readA));assert.ok(JSON.stringify(readB).includes('value-b'),JSON.stringify(readB));
     const denied=await rpc('tools/call',{name:'browser_evaluate',arguments:{browserId,...argsA,expression:'1'}},'agent-b');
     assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/LEASE_REQUIRED/);
+    await call('browser_evaluate',{...argsA,expression:`document.body.insertAdjacentHTML('beforeend','<fieldset disabled><button id="blocked">Blocked</button><input id="locked"></fieldset>');true`});
+    for (const [name,input] of [['browser_click',{selector:'#blocked'}],['browser_type',{selector:'#locked',text:'ignored'}]]) {
+      const result=await rpc('tools/call',{name,arguments:{browserId,...argsA,...input}},'agent-a');
+      assert.equal(result.isError,true,name);
+      assert.match(JSON.stringify(result),/disabled/i);
+    }
     await call('browser_click',{...argsA,selector:'#go'});
     const clicked=(await call('browser_evaluate',{...argsA,expression:'document.body.dataset.clicked'})).structuredContent;
     assert.ok(JSON.stringify(clicked).includes('yes'));

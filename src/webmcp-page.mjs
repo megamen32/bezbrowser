@@ -1,6 +1,7 @@
 // Pure browser-side facade: reuse BezBrowser's tool schemas, but delegate
 // execution to the current page driver instead of requiring chrome.debugger.
 import {definitions} from './browser-tools.mjs';
+import {actionCore} from '../extension/action-core.js';
 
 const names=['browser_tabs','browser_snapshot','browser_navigate','browser_click','browser_type','browser_scroll','browser_key'];
 const omit=new Set(['browserId','leaseId','requestId','timeoutMs','sessionId','owner','ttlMs','windowId']);
@@ -14,7 +15,7 @@ export const pageDefinitions=definitions.filter(d=>names.includes(d.name)).map(d
 
 // Serialized into the tiny browser bundle; intentionally no globals or
 // extension privileges beyond the supplied document's native WebMCP API.
-export function pageRuntime(specs){
+export function pageRuntime(specs,actions=actionCore()){
  const fail=message=>{throw new Error(message)};
  const clean=(s,n=500)=>String(s??'').replace(/\s+/g,' ').trim().slice(0,n);
  function selectorFor(el){
@@ -42,31 +43,32 @@ export function pageRuntime(specs){
    total++;
    if(nodes.length>=200)continue;
    const label=el.getAttribute('aria-label')||Array.from(el.labels||[]).map(l=>l.textContent).join(' ')||el.getAttribute('title')||el.innerText||el.getAttribute('placeholder')||el.getAttribute('alt');
-   nodes.push({selector:selectorFor(el),role:el.getAttribute('role')||el.localName,name:clean(label),disabled:!!el.disabled});
+   nodes.push({selector:selectorFor(el),role:el.getAttribute('role')||el.localName,name:clean(label),disabled:el.matches(':disabled')});
   }
-  return {title:clean(d.title),text:clean(d.body?.innerText,12000),nodes,totalNodes:total,truncated:total>nodes.length};
+  return {title:clean(d.title),text:clean(d.body?.innerText,12000),...actions.snapshot(nodes,total)};
  }
  async function localAction(d,operation,args){
   const el=element(d,args),w=d.defaultView;
   if(operation==='scroll'){el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});return}
   if(operation==='click'){
-   if(args.button&&args.button!=='left')fail('Only left clicks are supported by the page driver');
-   if(el.disabled)fail('Element is disabled');
+   actions.plan('page',operation,args);
+   actions.checkTarget(operation,{disabled:el.matches(':disabled')});
    el.click();return;
   }
   if(operation==='type'){
-   if(typeof args.text!=='string'||args.text.length>4096)fail('Invalid text');
-   if(!el.matches('input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=file]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable=true]')||el.disabled||el.readOnly)fail('Element is not editable');
+   const {text,clear}=actions.plan('page',operation,args);
+   actions.checkTarget(operation,{disabled:el.matches(':disabled'),readOnly:el.readOnly,
+    editable:el.matches('input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=file]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable=true]')});
    el.focus();
-   if(el.isContentEditable){el.textContent=(args.clear?'':el.textContent)+args.text}
+   if(el.isContentEditable){el.textContent=(clear?'':el.textContent)+text}
    else{
     const proto=el.localName==='textarea'?w.HTMLTextAreaElement.prototype:w.HTMLInputElement.prototype;
     const setter=Object.getOwnPropertyDescriptor(proto,'value').set;
-    const value=el.value||'',a=args.clear?0:(el.selectionStart??value.length),b=args.clear?value.length:(el.selectionEnd??value.length);
-    setter.call(el,value.slice(0,a)+args.text+value.slice(b));
-    try{el.setSelectionRange(a+args.text.length,a+args.text.length)}catch{}
+    const value=el.value||'',a=clear?0:(el.selectionStart??value.length),b=clear?value.length:(el.selectionEnd??value.length);
+    setter.call(el,value.slice(0,a)+text+value.slice(b));
+    try{el.setSelectionRange(a+text.length,a+text.length)}catch{}
    }
-   el.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:args.text}));el.dispatchEvent(new w.Event('change',{bubbles:true}));
+   el.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));el.dispatchEvent(new w.Event('change',{bubbles:true}));
    if(args.submit)await localAction(d,'key',{selector:selectorFor(el),key:'Enter'});
    return;
   }
@@ -112,5 +114,5 @@ export function pageRuntime(specs){
  return Object.freeze({register,dispatch,localAction,snapshot});
 }
 export function buildPageBundle(){
- return 'globalThis.BezBrowserWebMCP=('+pageRuntime.toString()+')('+JSON.stringify(pageDefinitions)+');\n';
+ return 'globalThis.BezBrowserWebMCP=('+pageRuntime.toString()+')('+JSON.stringify(pageDefinitions)+',('+actionCore.toString()+')());\n';
 }
