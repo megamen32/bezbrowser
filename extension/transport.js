@@ -2,6 +2,7 @@ import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
   serializeError, hmacProof, verifyHmacProof } from './common.js';
 import { createExecutor, RUNTIME_CODE_VERSION } from './executor.js';
 import { createPageScripts } from './page-scripts.js';
+import { tabTools } from './tab-tools.js';
 
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used. */
 export function createTransport({
@@ -156,6 +157,7 @@ export function createTransport({
         `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
       send(context, { type: 'hello', protocol: PROTOCOL, browserId,
         browserLabel: config.browserLabel, bootId,
+        tabTools: Array.from(tabTools.values(), tool=>tool.schema),
         runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), ...(routeEpochs ? { routeLabelsVersion: 1 } : {}), proof });
       return;
     }

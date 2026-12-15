@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,writeFile,rm,cp} from 'node:fs/promises';
+import {mkdtemp,writeFile,rm,cp,appendFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {tmpdir} from 'node:os';
@@ -48,8 +48,8 @@ async function exercise(binary,withBrowser=false) {
     const catalog=await rpc('tools/list');assert.ok(catalog.result.tools.some(t=>t.name==='browser_webmcp'));
     const status=await rpc('tools/call',{name:'browser_status',arguments:{}});assert.deepEqual(status.result.structuredContent.browsers,[]);
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
-    if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir);
-    else if(withBrowser)await leases(base,deviceKey,rpc);
+    if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
+    else if(withBrowser)await leases(base,deviceKey,rpc,Boolean(binary));
     return {health,init,catalog,status,unknown};
   } finally {
     child.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
@@ -62,17 +62,22 @@ test('public HTTP contract: standalone CLI, auth, MCP schemas and empty state',a
   if(process.env.BEZ_RUST_BIN)assert.deepEqual(await exercise(process.env.BEZ_RUST_BIN),baseline);
 });
 
-async function leases(base,key,rpc){
+async function leases(base,key,rpc,rust){
   const ws=new WebSocket(base.replace('http:', 'ws:')+'/bridge');
   const receive=async()=>JSON.parse((await once(ws,'message',{signal:AbortSignal.timeout(3000)}))[0]);
   const browserId='contract-browser',bootId='first',tabId=7;
   const proof=s=>createHmac('sha256',key).update(s).digest('hex');
   try {
     const {nonce}=await receive();
-    ws.send(JSON.stringify({type:'hello',protocol:1,browserId,bootId,proof:proof(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`)}));
+    const tabTools=[{name:'browser_probe',description:'Fixture',inputSchema:{type:'object',required:['tabId'],properties:{tabId:{type:'integer'}}}}];
+    ws.send(JSON.stringify({type:'hello',protocol:1,browserId,bootId,tabTools,proof:proof(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`)}));
     const welcome=await receive();assert.equal(welcome.proof,proof(`bezbrowser:v1:welcome:${nonce}:${browserId}:${bootId}:${welcome.epoch}`));
     ws.on('message',raw=>{
       const command=JSON.parse(raw);if(command.type!=='command')return;
+      if(command.operation==='tool.call'){
+        assert.equal(command.args.name,'browser_probe');assert.equal(command.lease.tabId,tabId);
+        ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result:{ok:true}}));return;
+      }
       assert.equal(command.operation,'tabs.list');
       ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result:[{tabId,url:'https://example.org/',title:'test',windowId:1}]}));
     });
@@ -82,6 +87,10 @@ async function leases(base,key,rpc){
     assert.equal((await call('browser_tab_release','bob',{leaseId:a.leaseId})).error.code,'LEASE_REQUIRED');
     const b=await call('browser_tab_claim','bob',{leaseId:'stale'});assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
     assert.equal((await call('browser_tab_release','bob',{leaseId:b.leaseId})).released,true);
+    if(rust){
+      assert.ok((await rpc('tools/list')).result.tools.some(t=>t.name==='browser_probe'));
+      assert.deepEqual(await call('browser_probe','alice'),{ok:true});
+    }
   }finally{ws.terminate()}
 }
 
@@ -90,8 +99,12 @@ test('bridge-backed tab lease is bound to caller and generation',async()=>{
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,true);
 });
 
-async function chrome(base,deviceKey,rpc,dir){
+async function chrome(base,deviceKey,rpc,dir,rust){
   const ext=join(dir,'extension');await cp(new URL('../extension',import.meta.url),ext,{recursive:true});
+  if(rust)await appendFile(join(ext,'tab-tools.js'),`
+    const snapshot=tabTools.get('browser_snapshot').schema;
+    snapshot.inputSchema.properties.fixtureOption={type:'boolean'};
+    registerTabTool({...snapshot,name:'browser_fixture_title'},async(step)=>({title:(await step('evaluate',{expression:'document.title'})).result.value}));`);
   await writeFile(join(ext,'bootstrap.json'),JSON.stringify({deviceKey,serverUrl:base.replace('http:', 'ws:')+'/bridge',browserLabel:'contract'}),{mode:0o600});
   const site=createServer((_,res)=>{res.setHeader('content-type','text/html');res.end(`<title>QA</title><button id="btn" onclick="document.title='clicked'">click</button><script>document.modelContext.registerTool({name:'proof',description:'test',inputSchema:{type:'object',properties:{}},execute:async()=>({title:document.title})});document.title='ready'</script>`)});
   site.listen(0,'127.0.0.1');await once(site,'listening');const url=`http://127.0.0.1:${site.address().port}/`;
@@ -108,6 +121,12 @@ async function chrome(base,deviceKey,rpc,dir){
     assert.ok(tab,'Chrome did not register the fixture tab');const tabId=tab.tabId??tab.id;
     const {leaseId}=await call('browser_tab_claim',{browserId,tabId});assert.ok(leaseId);
     const own={browserId,tabId,leaseId};
+    if(rust){
+      const tools=(await rpc('tools/list')).result.tools;
+      assert.ok(tools.some(t=>t.name==='browser_fixture_title'),'extension-only tool is missing');
+      assert.equal(tools.find(t=>t.name==='browser_snapshot').inputSchema.properties.fixtureOption?.type,'boolean');
+      assert.deepEqual(await call('browser_fixture_title',own),{title:'ready'});
+    }
     const before=(await call('browser_tabs',{browserId,action:'list'})).tabs.map(t=>t.tabId);
     const clicked=await call('browser_click',{browserId,tabId,selector:'#btn'},'other');assert.ok(!clicked?.error,JSON.stringify(clicked?.error));
     const registry=await call('browser_webmcp',{...own,action:'discover'});
@@ -117,11 +136,17 @@ async function chrome(base,deviceKey,rpc,dir){
     const run=async(name,args)=>{const out=await call(name,{...own,...args});assert.ok(!out?.error,JSON.stringify(out?.error));return out};
     await run('browser_evaluate',{expression:`document.body.insertAdjacentHTML('beforeend','<input id="q">');true`});
     await run('browser_type',{selector:'#q',text:'proofX'});
+    assert.equal((await run('browser_scroll',{selector:'#q'})).inViewport,true);
     await run('browser_key',{key:'Backspace',selector:'#q',leaseId:'stale'});
     await run('browser_tab_release',{});
     const snapshot=await run('browser_snapshot',{});
     assert.ok(snapshot.nodes.some(n=>n.value==='proof'));
     assert.deepEqual((await call('browser_tabs',{browserId,action:'list'})).tabs.map(t=>t.tabId),before);
+    await run('browser_evaluate',{expression:`document.body.insertAdjacentHTML('beforeend','<form><input id="send"><button>Send</button></form>');document.forms[0].onsubmit=e=>{e.preventDefault();document.body.insertAdjacentHTML('beforeend','<p>once</p>')};true`});
+    const send={selector:'#send',text:'once',submit:true,confirmationSelector:'p',requestId:'once'};
+    for(let n=0;n<2;n++)assert.equal((await run('browser_type',send)).submitted,true);
+    assert.equal((await call('browser_type',{...own,...send,text:'changed'})).error.code,'IDEMPOTENCY_CONFLICT');
+    assert.equal((await run('browser_evaluate',{expression:`document.querySelectorAll('p').length`})).result.value,1);
     const shot=await rpc('tools/call',{name:'browser_screenshot',arguments:own},true);
     const image=shot.result.content.find(x=>x.type==='image');
     assert.equal(image?.mimeType,'image/png',JSON.stringify(shot.result.structuredContent?.error));

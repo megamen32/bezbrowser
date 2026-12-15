@@ -27,12 +27,8 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-const focusExpression = selector => `(() => {
-  const el = document.querySelector(${JSON.stringify(selector)});
-  if (!el) throw new Error('Selector did not match an element');
-  el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); el.focus();
-  return true;
-})()`;
+import {attentionExpression,focusExpression,submit,typeAndSubmit} from '../extension/tab-tools.js';
+export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
 // Login fields are tagged so later steps address them by a stable selector.
 // The page reports only whether a field holds a value, never the value.
@@ -68,41 +64,11 @@ export function multiEventWaitPlan(args) {
     fail('INVALID_ARGUMENT', 'Supply distinct tabs, cursors, event methods and a bounded wait.');
   return args.tabs.map(tab=>({...tab,browserId:args.browserId,methods:args.methods,domains:args.domains,waitMs,timeoutMs:waitMs+1000}));
 }
-export function submissionConfirmationPlan(selector, text, before, timeoutMs = 3000) {
-  if (!selector) return null;
-  if (!Number.isSafeInteger(before) || before < 0)
-    fail('CONFIRMATION_BASELINE_UNAVAILABLE', 'Cannot establish the page confirmation baseline; submission was not attempted.', { dispatched: false });
-  return `new Promise(resolve => { const end=Date.now()+${timeoutMs}; const check=()=>{ const items=[...document.querySelectorAll(${JSON.stringify(selector)})]; if(items.length>${before} && items.slice(${before}).some(el=>el.textContent.includes(${JSON.stringify(text)}))) return resolve(true); if(Date.now()>=end)return resolve(false); setTimeout(check,50); }; check(); })`;
-}
 const LOGIN_STATE = `(() => {
   const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
   const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
   return { username: state(document.querySelector('${USER_FIELD}')), password: state(document.querySelector('${PASS_FIELD}')) };
 })()`;
-// Chrome's CDP Enter keyDown carries no text, so it never triggers implicit form
-// submission. A field inside a form is submitted with a trusted click on its submit
-// button (or requestSubmit); a field outside a form gets Enter, which editors handle.
-const SUBMIT_FIELD = '[data-bezbrowser-submit]';
-const submitLocateExpression = fieldSelector => `(() => {
-  for (const el of document.querySelectorAll('[data-bezbrowser-submit]')) el.removeAttribute('data-bezbrowser-submit');
-  const field = ${fieldSelector === null ? 'document.activeElement' : `document.querySelector(${JSON.stringify(fieldSelector)})`};
-  const form = field?.form ?? field?.closest?.('form');
-  if (!form) return 'key';
-  const button = [...form.querySelectorAll('button:not([type]), button[type=submit], input[type=submit], input[type=image]')]
-    .find(el => !el.disabled && el.getClientRects().length > 0);
-  if (button) { button.setAttribute('data-bezbrowser-submit', ''); return 'click'; }
-  form.requestSubmit();
-  return 'form';
-})()`;
-async function submit(step, fieldSelector = null) {
-  const how = evaluated(await step('evaluate', { expression: submitLocateExpression(fieldSelector), awaitPromise: false }));
-  if (how === 'click') await step('click', { selector: SUBMIT_FIELD });
-  else if (how === 'key') {
-    if (fieldSelector !== null) await step('evaluate', { expression: focusExpression(fieldSelector), awaitPromise: false });
-    await step('key', { key: 'Enter' });
-  }
-  return how;
-}
 
 const PAUSE = ms => ({ expression: `new Promise(resolve => setTimeout(() => resolve(true), ${ms}))`, awaitPromise: true });
 const fieldFilled = field => field?.filled === true;
@@ -670,34 +636,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     // UI attention tools reuse the existing leased evaluate operation. No extension upgrade is needed.
     if (['browser_highlight', 'browser_scroll', 'browser_selection'].includes(name)) {
-      let expression;
-      if (name === 'browser_selection') {
-        expression = `(() => {
-          const el = document.activeElement;
-          const isInput = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
-          if (isInput && el.type === 'password') return { text: '', source: 'none', truncated: false };
-          const input = isInput && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number';
-          const text = input ? el.value.slice(el.selectionStart, el.selectionEnd) : (getSelection()?.toString() ?? '');
-          return { text: text.slice(0, 16384), source: text ? (input ? 'input' : 'document') : 'none', truncated: text.length > 16384 };
-        })()`;
-      } else {
-        if (typeof args.selector !== 'string' || !args.selector.trim()) fail('INVALID_SELECTOR', 'Supply a CSS selector.');
-        const duration = args.durationMs ?? 3000;
-        if (name === 'browser_highlight' && (!Number.isInteger(duration) || duration < 100 || duration > 10000))
-          fail('INVALID_DURATION', 'durationMs must be an integer between 100 and 10000.');
-        const action = name === 'browser_scroll'
-          ? "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
-          : `el.animate([{outline:'3px solid #a855f7',outlineOffset:'3px'},{outline:'3px solid #a855f7',outlineOffset:'3px'}], {duration:${duration},fill:'none'});`;
-        expression = `(() => {
-          const el = document.querySelector(${JSON.stringify(args.selector)});
-          if (!el) throw new Error('Selector did not match an element');
-          if (!el.getClientRects().length) throw new Error('Element has no rendered box');
-          ${action}
-          const r = el.getBoundingClientRect();
-          return { x: r.x, y: r.y, width: r.width, height: r.height,
-            inViewport: r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight };
-        })()`;
-      }
+      const expression=attentionExpression(name,args);
       const result = await withLease(connection, args, context, 'evaluate', { expression, awaitPromise: false });
       return result.result.value;
     }
@@ -707,15 +646,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
       fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
-    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
-      const count = args.confirmationSelector ? `document.querySelectorAll(${JSON.stringify(args.confirmationSelector)}).length` : null;
-      const before = count ? evaluated(await step('evaluate', { expression: count, awaitPromise: false })) : null;
-      const expression = submissionConfirmationPlan(args.confirmationSelector, args.text, before, 3000);
-      const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
-      const submitMethod = await submit(step, args.selector ?? null);
-      const submitted = expression ? evaluated(await step('evaluate', { expression, awaitPromise: true })) === true : false;
-      return { ...typed, submitAttempted: true, submitted, submitMethod };
-    });
+    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, step => typeAndSubmit(step,args));
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };
