@@ -13,6 +13,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: cargo fmt --manifest-path rust-server/Cargo.toml --check
+      - run: cargo test --manifest-path rust-server/Cargo.toml --locked
+      - run: cargo build --manifest-path rust-server/Cargo.toml --locked
+      - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
+
   test-and-package:
     name: Node 24 tests and package
     runs-on: ubuntu-24.04
