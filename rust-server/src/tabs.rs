@@ -48,31 +48,106 @@ fn transition(
     })
 }
 
-pub async fn execute(app: &App, client: &str, params: &Value) -> Option<Result<Value, Value>> {
-    let name = params["name"].as_str()?;
-    if !matches!(
-        name,
-        "browser_status"
-            | "browser_tabs"
-            | "browser_tab_claim"
-            | "browser_tab_release"
-            | "browser_click"
-            | "browser_webmcp"
-            | "browser_snapshot"
-            | "browser_screenshot"
-            | "browser_navigate"
-            | "browser_type"
-            | "browser_key"
-            | "browser_evaluate"
-            | "browser_cdp"
-    ) {
-        return None;
+pub fn catalog(base: &Value, peers: &mut [Value]) -> Value {
+    let mut result = base.clone();
+    let tools = result["tools"].as_array_mut().unwrap();
+    let mut defaults: std::collections::HashSet<_> = base["tabNames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for peer in peers {
+        let mut names = Vec::new();
+        if let Some(schemas) = peer["tabTools"].as_array() {
+            for schema in schemas {
+                let Some(name) = schema["name"].as_str() else {
+                    continue;
+                };
+                if !name.starts_with("browser_")
+                    || name.len() > 128
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || schema["inputSchema"]["type"] != "object"
+                    || !schema["inputSchema"]["required"]
+                        .as_array()
+                        .is_some_and(|r| r.iter().any(|k| k == "tabId"))
+                {
+                    continue;
+                }
+                if let Some(existing) = tools.iter_mut().find(|t| t["name"] == name) {
+                    if defaults.remove(name) {
+                        *existing = schema.clone();
+                    } else if existing != schema
+                        && !base["tabNames"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|n| n == name))
+                    {
+                        continue;
+                    }
+                } else {
+                    tools.push(schema.clone())
+                }
+                names.push(name.to_owned());
+            }
+        }
+        peer["tabTools"] = json!(names);
     }
-    Some(dispatch(app, client, name, &params["arguments"]).await)
+    result
 }
 
-async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<Value, Value> {
-    let browsers = app.bridge.list().await;
+pub async fn execute(
+    app: &App,
+    client: &str,
+    params: &Value,
+    catalog: &Value,
+    browsers: Vec<Value>,
+) -> Option<Result<Value, Value>> {
+    let name = params["name"].as_str()?;
+    let args = &params["arguments"];
+    let dynamic = browsers.iter().any(|b| {
+        b["browserId"] == args["browserId"]
+            && b["tabTools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|n| n == name))
+    });
+    if !catalog["tools"]
+        .as_array()?
+        .iter()
+        .any(|t| t["name"] == name)
+    {
+        return None;
+    }
+    if !dynamic
+        && !matches!(
+            name,
+            "browser_status"
+                | "browser_tabs"
+                | "browser_tab_claim"
+                | "browser_tab_release"
+                | "browser_click"
+                | "browser_webmcp"
+                | "browser_snapshot"
+                | "browser_screenshot"
+                | "browser_navigate"
+                | "browser_type"
+                | "browser_key"
+                | "browser_evaluate"
+                | "browser_cdp"
+        )
+    {
+        return None;
+    }
+    Some(dispatch(app, client, name, args, browsers, dynamic).await)
+}
+
+async fn dispatch(
+    app: &App,
+    client: &str,
+    name: &str,
+    args: &Value,
+    browsers: Vec<Value>,
+    dynamic: bool,
+) -> Result<Value, Value> {
     let now = || {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -131,10 +206,17 @@ async fn dispatch(app: &App, client: &str, name: &str, args: &Value) -> Result<V
                 now(),
                 Uuid::new_v4().to_string(),
             )?;
-            let command = action(name, args, &lease, epoch)?;
+            let command = if dynamic {
+                json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tool.call","args":{"name":name,"tabId":tab,"arguments":args},"lease":lease.wire})
+            } else {
+                action(name, args, &lease, epoch)?
+            };
             leases.insert(key, lease);
             command
         };
+        if dynamic {
+            return app.receipts.run(&app.bridge, client, command).await;
+        }
         if let Some(focus) = focus_step(&mut command)? {
             app.bridge.command(focus).await?;
         }
@@ -278,6 +360,17 @@ fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_declarations_for_tabs_are_registered() {
+        let mut peers = [
+            json!({"tabTools":[{"name":"browser_status","inputSchema":{"type":"object","required":["tabId"]}},{"name":"browser_bad"},{"name":"browser_new","inputSchema":{"type":"object","required":["tabId"]}}]}),
+            json!({}),
+        ];
+        let result = catalog(&json!({"tools":[{"name":"browser_status"}]}), &mut peers);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(peers[0]["tabTools"], json!(["browser_new"]));
+        assert_eq!(peers[1]["tabTools"], json!([]));
+    }
     #[test]
     fn key_and_image_shapes() {
         let mut cmd = json!({"operation":"key","args":{"tabId":7,"selector":"#q","key":"Enter"}});

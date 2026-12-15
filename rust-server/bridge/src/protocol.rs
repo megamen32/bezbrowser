@@ -83,6 +83,12 @@ pub fn authenticate(
     if m["routeLabelsVersion"] == 1 {
         info["routeLabelsVersion"] = json!(1);
     }
+    if let Some(tools) = m.get("tabTools") {
+        if tools.as_array()?.len() > 256 || tools.to_string().len() > 1024 * 1024 {
+            return None;
+        }
+        info["tabTools"] = tools.clone();
+    }
     let proof = signature(key, &format!("bezbrowser:v1:welcome:{challenge}:{epoch}"));
     Some((
         info,

@@ -1,4 +1,5 @@
 mod protocol;
+mod receipts;
 mod tabs;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -44,6 +45,7 @@ impl Config {
     }
 }
 struct App {
+    receipts: receipts::Store,
     bridge: bezbrowser_bridge::Bridge,
     leases: std::sync::Mutex<tabs::Leases>,
     port: u16,
@@ -110,12 +112,14 @@ async fn rpc(
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default");
+    let mut peers = app.bridge.list().await;
+    let catalog = tabs::catalog(&app.catalog, &mut peers);
     let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
-        tabs::execute(&app, client, &request["params"]).await
+        tabs::execute(&app, client, &request["params"], &catalog, peers).await
     } else {
         None
     };
-    match protocol::reply(&request, &app.catalog, browser_result) {
+    match protocol::reply(&request, &catalog, browser_result) {
         Some(v) => Json(v).into_response(),
         None => Response::builder().status(202).body(Body::empty()).unwrap(),
     }
@@ -137,6 +141,7 @@ async fn main() -> Result<()> {
     let socket = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
     let port = socket.local_addr()?.port();
     let app = Arc::new(App {
+        receipts: receipts::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
         leases: Default::default(),
         port,

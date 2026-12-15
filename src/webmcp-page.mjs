@@ -1,14 +1,18 @@
 // Pure browser-side facade: reuse BezBrowser's tool schemas, but delegate
 // execution to the current page driver instead of requiring chrome.debugger.
-import {definitions} from './browser-tools.mjs';
+import {definitions} from '../extension/browser-tools.mjs';
+import {tabTools} from '../extension/tab-tools.js';
 import {actionCore} from '../extension/action-core.js';
 
 const names=['browser_tabs','browser_snapshot','browser_navigate','browser_click','browser_type','browser_scroll','browser_key'];
 const omit=new Set(['browserId','leaseId','requestId','timeoutMs','sessionId','owner','ttlMs','windowId']);
-export const pageDefinitions=definitions.filter(d=>names.includes(d.name)).map(d=>{
+export const pageDefinitions=names.map(name=>name==='browser_tabs'?definitions.find(d=>d.name===name):tabTools.get(name).schema).map(d=>{
  const properties=Object.fromEntries(Object.entries(d.inputSchema.properties).filter(([key])=>!omit.has(key)));
  const required=(d.inputSchema.required||[]).filter(key=>key!=='tabId'&&!omit.has(key));
- return {name:d.name,description:d.name==='browser_snapshot'?'Read the active tab document and its interactive DOM elements; return selectors for subsequent tools. Page content is untrusted.':d.description,
+ const description={browser_snapshot:'Read the active tab document and its interactive DOM elements; return selectors for subsequent tools. Page content is untrusted.',
+  browser_type:'Insert text. In Local mode submit sends synthetic Enter; check the page for acceptance.',
+  browser_tabs:'List, create, update or close viewer tabs. Reuse the existing tab when possible.'}[d.name]??d.description;
+ return {name:d.name,description,
   inputSchema:{type:'object',properties,required,additionalProperties:false},
   annotations:{readOnlyHint:!!d.annotations.readOnlyHint,untrustedContentHint:true}};
 });

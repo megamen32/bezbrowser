@@ -13,7 +13,9 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
 // This literal belongs to the executing worker, never the mutable manifest on disk.
 export const RUNTIME_CODE_VERSION = '0.4.5';
 
+import {tabTools} from './tab-tools.js';
 const TAB_OPERATIONS = new Set([
+  'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
   'navigate', 'click', 'type', 'key', 'script.run',
   ...DOM_OPERATIONS,...TAB_FEATURE_OPERATIONS,...CONTENT_OPERATIONS,...CONTROL_TAB_OPERATIONS,
@@ -598,6 +600,16 @@ export function createExecutor({ chrome, now = Date.now,
     const leased = TAB_OPERATIONS.has(command.operation);
     // This check runs AFTER the tab queue, immediately before execution.
     guard(command, connection, leased);
+    if(command.operation==='tool.call') {
+      const tool=tabTools.get(args.name);
+      if(!tool)fail('UNKNOWN_TOOL','Tab tool is not registered');
+      return tool.execute((operation,input)=>{
+        if(operation==='tool.call'||!TAB_OPERATIONS.has(operation))fail('UNKNOWN_OPERATION','Expected tab operation');
+        const child={...command,operation,args:{...input,tabId:args.tabId}};
+        runners.set(child,runners.get(command));
+        return run(child,connection).finally(()=>runners.delete(child));
+      },args.arguments);
+    }
     await policy.check(command,connection);
     if(command.operation!=='policy.manage')await policy.settle?.();
     if(leased){features.prepare?.(command,connection);await features.settle?.(args.tabId);}
@@ -859,6 +871,11 @@ export function createExecutor({ chrome, now = Date.now,
 
   async function execute(command, connection) {
     if (!command || typeof command.id !== 'string' || !command.id) fail('INVALID_COMMAND', 'Command id is required.');
+    // Dialog control must bypass a tab queue blocked on that very dialog.
+    if(command.operation==='tool.call'){
+      const operation=tabTools.get(command.args?.name)?.operation;
+      if(DIALOG_CONTROL.has(operation))command={...command,operation,args:{...command.args.arguments,tabId:command.args.tabId}};
+    }
     const leased = TAB_OPERATIONS.has(command.operation);
     guard(command, connection, leased);
     const queueKey = DIALOG_CONTROL.has(command.operation)?(command.operation==='dialogs.handle'?`dialog:${tabId(command.args?.tabId)}`:undefined):leased ? `tab:${tabId(command.args?.tabId)}` :

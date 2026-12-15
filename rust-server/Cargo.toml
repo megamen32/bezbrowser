@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rusqlite = {version="0.37",features=["bundled"]}
+ring = "0.17"
 bezbrowser-bridge = { path = "bridge" }
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
