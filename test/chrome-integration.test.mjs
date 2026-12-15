@@ -155,8 +155,8 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     const readA=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#value").value'})).structuredContent;
     const readB=(await call('browser_evaluate',{...argsB,expression:'document.querySelector("#value").value'},'agent-b')).structuredContent;
     assert.ok(JSON.stringify(readA).includes('value-a'),JSON.stringify(readA));assert.ok(JSON.stringify(readB).includes('value-b'),JSON.stringify(readB));
-    const denied=await rpc('tools/call',{name:'browser_evaluate',arguments:{browserId,...argsA,expression:'1'}},'agent-b');
-    assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/LEASE_REQUIRED/);
+    const shared=await call('browser_evaluate',{...argsA,expression:'document.querySelector("#value").value'},'agent-b');
+    assert.deepEqual(shared.structuredContent,readA);
     await call('browser_evaluate',{...argsA,expression:`document.body.insertAdjacentHTML('beforeend','<fieldset disabled><button id="blocked">Blocked</button><input id="locked"></fieldset>');true`});
     for (const [name,input] of [['browser_click',{selector:'#blocked'}],['browser_type',{selector:'#locked',text:'ignored'}]]) {
       const result=await rpc('tools/call',{name,arguments:{browserId,...argsA,...input}},'agent-a');
@@ -199,8 +199,7 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     await call('browser_evaluate',{...argsA,expression:`(() => {const el=document.querySelector('#value');el.type='password';el.focus();el.select()})()`});
     assert.equal((await call('browser_selection',argsA)).structuredContent.text,'');
     for (const [name,extra] of [['browser_highlight',{selector:'#attention'}],['browser_scroll',{selector:'#attention'}],['browser_selection',{}]]) {
-      const foreign=await rpc('tools/call',{name,arguments:{browserId,...argsA,...extra}},'agent-b');
-      assert.equal(foreign.isError,true); assert.match(JSON.stringify(foreign),/LEASE_REQUIRED/);
+      await call(name,{...argsA,...extra},'agent-b');
     }
     const missing=await rpc('tools/call',{name:'browser_scroll',arguments:{browserId,...argsA,selector:'#nonexistent'}});
     assert.equal(missing.isError,true); assert.match(JSON.stringify(missing),/Selector did not match/);
