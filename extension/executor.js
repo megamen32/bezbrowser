@@ -101,6 +101,8 @@ export function createExecutor({ chrome, now = Date.now,
   clearTimeout = globalThis.clearTimeout.bind(globalThis),
   recoveryTimeoutMs = 5000,
   inputCleanupTimeoutMs = 1000,
+  projectCursor = true,
+  emulateFocus = true,
   routeEpochs,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
@@ -437,7 +439,7 @@ export function createExecutor({ chrome, now = Date.now,
       // Only initialization is shared with out-of-band dialog control; a page
       // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
-      if (!focusInitialized.has(id)) {
+      if (emulateFocus && !focusInitialized.has(id)) {
         await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
           { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
         focusInitialized.add(id);guard(command,connection,true);
@@ -508,7 +510,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (!cleanup) await attach(command, connection);
     guard(command, connection, true, { cleanup });
     const target = { tabId: command.args.tabId, ...(sessionId ? { sessionId } : {}) };
-    const expression = !cleanup && cursorExpression(method, params);
+    const expression = projectCursor && !cleanup && cursorExpression(method, params);
     if (expression) {
       try {
         const feedback = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(target,
@@ -762,7 +764,8 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       }
       case 'type': {
-        const { text: value, clear } = inputPlan('type', args);
+        // Legacy focused-input calls insert at the caret. Targeted fills replace by default.
+        const { text: value, clear } = inputPlan('type', {clear:args.selector!==undefined,...args});
         if (args.selector !== undefined || clear) {
           const selector = args.selector === undefined ? null : text(args.selector, 'selector');
           await evaluate(command, connection, `(() => {
