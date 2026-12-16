@@ -1,4 +1,7 @@
 import type {
+  Catalog,
+  CatalogTool,
+  CatalogHost,
   Command,
   Cursor,
   DocumentId,
@@ -440,5 +443,76 @@ export function embeddedRuntime(
     }
     return Object.freeze({ capabilities, snapshot, execute });
   }
-  return { version: '1.0.1', connect, paintCursor, cursorPoint, capabilities };
+  // Host callbacks bind the current observation, permissions and confirmation policy.
+  const catalog: Catalog = ({ act, read, key, scroll, image }, limit) => {
+    const tools: CatalogTool[] = [];
+    const object = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
+      type: 'object',
+      properties,
+      required,
+      additionalProperties: false,
+    });
+    const add = (
+      name: string,
+      description: string,
+      properties: Record<string, unknown>,
+      run: CatalogTool['run'],
+    ) => tools.push({ name, description, inputSchema: object(properties), run });
+    const id = { type: 'integer', minimum: 1 },
+      text = { type: 'string', maxLength: capabilities.typedTextLimit };
+    if (act) {
+      const step = object({ id, value: { anyOf: [text, { type: 'boolean' }, { type: 'null' }] } }, ['id']);
+      add(
+        'act',
+        'Apply ordered edits by control id. Text/select: string; checkbox: boolean; button/link: omit value.',
+        { steps: { type: 'array', items: step, minItems: 1, maxItems: limit } },
+        ({ steps }) =>
+          act(
+            (steps as Parameters<NonNullable<CatalogHost['act']>>[0]).map(({ id, value }) => ({
+              id,
+              value: value ?? null,
+            })),
+          ),
+      );
+      add('browser_type', 'Replace a field or select an option by label.', { id, text }, (a) =>
+        act([{ id: Number(a.id), value: String(a.text) }]),
+      );
+      add('browser_click', 'Press a button or follow a link.', { id }, (a) =>
+        act([{ id: Number(a.id), value: null }]),
+      );
+    }
+    add('browser_snapshot', 'Refresh available controls and state.', {}, () => read());
+    add(
+      'browser_find',
+      'Find controls by name.',
+      { query: { type: 'string', minLength: 1, maxLength: 100 } },
+      (a) => read(String(a.query)),
+    );
+    if (scroll)
+      add(
+        'browser_scroll',
+        'Scroll the viewport one page.',
+        { direction: { type: 'string', enum: ['up', 'down'] } },
+        (a) => scroll(a.direction as 'up' | 'down'),
+      );
+    if (key)
+      add(
+        'browser_key',
+        'Send one synthetic key to a control.',
+        {
+          id,
+          key: {
+            type: 'string',
+            enum: ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Escape', 'Enter', 'Home', 'End'],
+          },
+        },
+        (a) => key(Number(a.id), String(a.key)),
+      );
+    if (image)
+      add('browser_image', 'Request pixels of a listed image by image id, with user approval.', { id }, (a) =>
+        image(Number(a.id)),
+      );
+    return tools;
+  };
+  return { version: '1.0.1', connect, paintCursor, cursorPoint, capabilities, catalog };
 }

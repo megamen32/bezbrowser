@@ -40,3 +40,17 @@ export type Point = Readonly<{ x: number; y: number; width: number; height: numb
 export type Cursor = Point &
   Readonly<{ action: Operation; documentId: DocumentId; tabId: TabId; operationId: string; seq: number }>;
 export type Outcome = Readonly<{ status: Status; operationId?: string; replayed?: boolean; reason?: string }>;
+export type CatalogHost = {
+  read(query?: string): string;
+  act?: (steps: { id: number; value: string | boolean | null }[]) => Promise<string>;
+  key?: (id: number, key: string) => Promise<string>;
+  scroll?: (direction: 'up' | 'down') => Promise<string>;
+  image?: (id: number) => Promise<string>;
+};
+export type CatalogTool = {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  run: (validated: Record<string, unknown>) => string | Promise<string>;
+};
+export type Catalog = (host: CatalogHost, limit: number) => CatalogTool[];
