@@ -3,6 +3,8 @@
 import {definitions} from '../extension/browser-tools.mjs';
 import {tabTools} from '../extension/tab-tools.js';
 import {actionCore} from '../extension/action-core.js';
+import {paintCursor,cursorPoint} from '../extension/cursor.js';
+import {embeddedRuntime} from './embedded.mjs';
 
 const names=['browser_tabs','browser_snapshot','browser_navigate','browser_click','browser_type','browser_scroll','browser_key'];
 const omit=new Set(['browserId','leaseId','requestId','timeoutMs','sessionId','owner','ttlMs','windowId']);
@@ -19,7 +21,7 @@ export const pageDefinitions=names.map(name=>name==='browser_tabs'?definitions.f
 
 // Serialized into the tiny browser bundle; intentionally no globals or
 // extension privileges beyond the supplied document's native WebMCP API.
-export function pageRuntime(specs,actions=actionCore()){
+export function pageRuntime(specs,actions=actionCore(),embedded=embeddedRuntime,paint=paintCursor,project=cursorPoint){
  const fail=message=>{throw new Error(message)};
  const clean=(s,n=500)=>String(s??'').replace(/\s+/g,' ').trim().slice(0,n);
  function selectorFor(el){
@@ -51,8 +53,8 @@ export function pageRuntime(specs,actions=actionCore()){
   }
   return {title:clean(d.title),text:clean(d.body?.innerText,12000),...actions.snapshot(nodes,total)};
  }
- async function localAction(d,operation,args){
-  const el=element(d,args),w=d.defaultView;
+ async function localAction(d,operation,args,el=element(d,args)){
+  const w=d.defaultView;
   if(operation==='scroll'){el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});return}
   if(operation==='click'){
    actions.plan('page',operation,args);
@@ -61,6 +63,14 @@ export function pageRuntime(specs,actions=actionCore()){
   }
   if(operation==='type'){
    const {text,clear}=actions.plan('page',operation,args);
+   if(el.localName==='select'){
+    actions.checkTarget(operation,{disabled:el.matches(':disabled'),editable:!el.multiple});
+    const index=actions.optionIndex(Array.from(el.options,o=>({value:o.value,label:o.label,disabled:o.matches(':disabled')})),text);
+    if(index<0)fail('No unique enabled option');
+    el.selectedIndex=index;
+    for(const type of ['input','change'])el.dispatchEvent(new w.Event(type,{bubbles:true}));
+    return;
+   }
    actions.checkTarget(operation,{disabled:el.matches(':disabled'),readOnly:el.readOnly,
     editable:el.matches('input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=file]):not([type=checkbox]):not([type=radio]),textarea,[contenteditable=true]')});
    el.focus();
@@ -115,8 +125,8 @@ export function pageRuntime(specs,actions=actionCore()){
   }catch(e){ctl.abort();throw e}
   return {supported:true,registered,dispose:()=>ctl.abort()};
  }
- return Object.freeze({register,dispatch,localAction,snapshot});
+ return Object.freeze({register,dispatch,localAction,snapshot,...embedded(actions,localAction,paint,project)});
 }
 export function buildPageBundle(){
- return 'globalThis.BezBrowserWebMCP=('+pageRuntime.toString()+')('+JSON.stringify(pageDefinitions)+',('+actionCore.toString()+')());\n';
+ return 'globalThis.BezBrowserWebMCP=('+pageRuntime.toString()+')('+JSON.stringify(pageDefinitions)+',('+actionCore.toString()+')(),'+[embeddedRuntime,paintCursor,cursorPoint].map(fn=>'('+fn.toString()+')').join(',')+');\n';
 }

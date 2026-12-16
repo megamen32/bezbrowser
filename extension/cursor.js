@@ -1,7 +1,12 @@
 // Runs in the document that will receive the input (including a CDP child target).
 // Keep this function self-contained: cursorExpression serializes it into the page.
-function paintCursor(action, x, y) {
-  if (!document.documentElement || document.visibilityState !== 'visible') return false;
+export function cursorPoint({x,y,width,height},box) {
+  if (![x,y,width,height,box.left,box.top,box.width,box.height].every(Number.isFinite) ||
+      Math.min(width,height,box.width,box.height)<=0 || x<0 || y<0 || x>width || y>height) return null;
+  return {x:box.left+x*box.width/width,y:box.top+y*box.height/height};
+}
+
+export function paintCursor(action, x=null, y=null) {
   const IDLE_MS = 60_000;
   const FADE_MS = 180;
   const stateKey = Symbol.for('bezbrowser.actionCursor');
@@ -17,6 +22,9 @@ function paintCursor(action, x, y) {
     previous.host.remove();
     if (document[stateKey] === previous) delete document[stateKey];
   }
+  if (action==='clear') { if(state)dispose(state);return true; }
+  if (!document.documentElement || document.visibilityState !== 'visible' ||
+      !['move','click','type','scroll','key'].includes(action)) return false;
 
   // A page may replace its DOM, or an extension reload may leave the old overlay.
   if (state && (state.version !== 2 || !state.host.isConnected)) {
@@ -47,6 +55,7 @@ function paintCursor(action, x, y) {
   y = Math.max(0, Math.min(y, innerHeight - 1));
   if (!state) {
     const host = document.createElement('div');
+    host.setAttribute('data-bezbrowser-cursor','');
     host.setAttribute('aria-hidden', 'true');
     host.inert = true;
     host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;left:0!important;top:0!important;width:0!important;height:0!important;overflow:visible!important;pointer-events:none!important;z-index:2147483647!important;';

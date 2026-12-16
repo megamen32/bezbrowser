@@ -762,7 +762,8 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       }
       case 'type': {
-        const { text: value, clear } = inputPlan('type', args);
+        // Legacy focused-input calls insert at the caret. Targeted fills replace by default.
+        const { text: value, clear } = inputPlan('type', {clear:args.selector!==undefined,...args});
         if (args.selector !== undefined || clear) {
           const selector = args.selector === undefined ? null : text(args.selector, 'selector');
           await evaluate(command, connection, `(() => {
