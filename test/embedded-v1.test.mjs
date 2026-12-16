@@ -14,7 +14,7 @@ test('CSS viewport projection rejects unusable surfaces',()=>{
 test('standalone v1 is reproducible and needs neither the extension nor a server',()=>{
  const sandbox={};runInNewContext(buildPageBundle(),sandbox);
  const api=sandbox.BezBrowserWebMCP;
- assert.equal(api.version,'1.0.0');
+ assert.equal(api.version,'1.0.1');
  for(const name of ['connect','snapshot','localAction','paintCursor','register'])assert.equal(typeof api[name],'function');
  assert.equal(readFileSync(new URL('../packages/browser-core/v1/bezbrowser.js',import.meta.url),'utf8'),buildPageBundle());
 });
@@ -39,6 +39,15 @@ test('Embedded: authentic DOM input, selection, stale refs, lost reply and priva
  const p=await browser.newPage({reducedMotion:'reduce'});
  await p.route('https://example.test/**',r=>r.fulfill({contentType:'text/html',body:`<form><input placeholder="Name" value="private"><select aria-label="Color"><option value="x">Red</option><option value="b">Blue</option></select><label><input type="checkbox">Choose</label><input type="password" value="secret"><textarea readonly>private</textarea><div contenteditable="true" aria-label="Notes">private</div><button disabled>Stop</button></form><div data-bezbrowser-ignore><button>Widget</button></div><button>Go</button><button>Go</button>`}));
  await p.goto('https://example.test/?secret#secret');await p.addScriptTag({content:buildPageBundle()});
+ assert.deepEqual(await p.evaluate(async()=>{
+  const page=BezBrowserWebMCP.connect({document,sessionId:'keyboard',tabId:1});
+  const input=document.querySelector('input');input.focus();let keys=0;input.onkeydown=()=>keys++;
+  document.body.style.height='300vh';
+  const s=page.snapshot(),run=(name,args)=>page.execute({...s,operationId:name,name:'browser_'+name,args});
+  const key=await run('key',{key:'End'}),scroll=await run('scroll',{direction:'down',pages:1});
+  const moved=scrollY>0;scrollTo(0,0);
+  return [key.status,keys,scroll.status,moved];
+ }),['applied',1,'applied',true]);
  const result=await p.evaluate(async()=>{
   const api=globalThis.BezBrowserWebMCP,opts={document,sessionId:'qa',tabId:1},page=api.connect(opts);
   const s=page.snapshot(),by=name=>s.nodes.find(n=>n.name===name);
