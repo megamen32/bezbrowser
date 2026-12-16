@@ -14,7 +14,11 @@ test('Embedded catalog binds schemas to real host operations',async()=>{
  assert.deepEqual(Array.from(tools,t=>t.name),['act','browser_type','browser_click','browser_snapshot','browser_find']);
  assert.equal(await tools[1].run({id:3,text:'Hi'}),'[{"id":3,"value":"Hi"}]');
  assert.equal(await tools[4].run({query:'city'}),'city');
- assert.deepEqual(Array.from(catalog({read:host.read,image:()=>''},4),t=>t.name),['browser_snapshot','browser_find','browser_image']);
+ assert.deepEqual(Array.from(catalog({read:host.read,attach:()=>''},4),t=>t.name),['browser_snapshot','browser_find','browser_image']);
+ let painted=false;
+ const next=catalog({...host,target:()=>({el:{animate:()=>painted=true}})},4);
+ await next.find(t=>t.name==='browser_highlight').run({id:42});
+ assert.equal(painted,true);
 });
 
 test('CSS viewport projection rejects unusable surfaces',()=>{

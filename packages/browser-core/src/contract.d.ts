@@ -43,9 +43,14 @@ export type Outcome = Readonly<{ status: Status; operationId?: string; replayed?
 export type CatalogHost = {
   read(query?: string): string;
   act?: (steps: { id: number; value: string | boolean | null }[]) => Promise<string>;
-  key?: (id: number, key: string) => Promise<string>;
-  scroll?: (direction: 'up' | 'down') => Promise<string>;
-  image?: (id: number) => Promise<string>;
+  target?: (id: number) => { el: HTMLElement; selector: string; label: string };
+  input?: {
+    scope: () => Scope;
+    execute: (command: Command) => Promise<Outcome>;
+    approve: (message: string) => Promise<void>;
+    record: (name: string, verified: boolean) => void;
+  };
+  attach?: (id: number) => Promise<string>;
 };
 export type CatalogTool = {
   name: string;

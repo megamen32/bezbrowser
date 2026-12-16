@@ -441,10 +441,23 @@ export function embeddedRuntime(
         return { status: 'unknown', operationId };
       }
     }
-    return Object.freeze({ capabilities, snapshot, execute });
+    function edit(
+      scope: Pick<Command, 'tabId' | 'documentId' | 'revision' | 'operationId'>,
+      selector: string,
+      value: string | boolean | null,
+    ) {
+      return typeof value === 'string'
+        ? execute({
+            ...scope,
+            name: 'browser_type',
+            args: { selector, text: value, clear: true, submit: false },
+          })
+        : execute({ ...scope, name: 'browser_click', args: { selector } });
+    }
+    return Object.freeze({ capabilities, snapshot, execute, edit });
   }
   // Host callbacks bind the current observation, permissions and confirmation policy.
-  const catalog: Catalog = ({ act, read, key, scroll, image }, limit) => {
+  const catalog: Catalog = ({ act, read, target, input, attach }, limit) => {
     const tools: CatalogTool[] = [];
     const object = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
       type: 'object',
@@ -488,14 +501,36 @@ export function embeddedRuntime(
       { query: { type: 'string', minLength: 1, maxLength: 100 } },
       (a) => read(String(a.query)),
     );
-    if (scroll)
+    if (target)
+      add('browser_highlight', 'Temporarily highlight a control without clicking.', { id }, (a) => {
+        target(Number(a.id)).el.animate(
+          [{ outline: '3px solid #a855f7' }, { outline: '3px solid #a855f7' }],
+          { duration: 3000 },
+        );
+        return 'Highlighted.';
+      });
+    if (input && target) {
+      const dispatch = async (command: Command) => {
+        const before = scrollY;
+        const result = await input.execute(command);
+        if (result.replayed || !['verified', 'applied'].includes(result.status))
+          throw Error('Input not confirmed.');
+        const moved = command.name === 'browser_scroll' && before !== scrollY;
+        input.record(command.name, moved);
+        return moved ? 'Viewport moved.' : 'Input sent; effect unknown.';
+      };
       add(
         'browser_scroll',
         'Scroll the viewport one page.',
         { direction: { type: 'string', enum: ['up', 'down'] } },
-        (a) => scroll(a.direction as 'up' | 'down'),
+        (a) =>
+          dispatch({
+            ...input.scope(),
+            operationId: crypto.randomUUID(),
+            name: 'browser_scroll',
+            args: { direction: a.direction as 'up' | 'down' },
+          }),
       );
-    if (key)
       add(
         'browser_key',
         'Send one synthetic key to a control.',
@@ -506,11 +541,22 @@ export function embeddedRuntime(
             enum: ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Escape', 'Enter', 'Home', 'End'],
           },
         },
-        (a) => key(Number(a.id), String(a.key)),
+        async (a) => {
+          const id = Number(a.id),
+            key = String(a.key);
+          await input.approve(`Нажать ${key} в «${target(id).label}»?`);
+          return dispatch({
+            ...input.scope(),
+            operationId: crypto.randomUUID(),
+            name: 'browser_key',
+            args: { key, selector: target(id).selector },
+          });
+        },
       );
-    if (image)
+    }
+    if (attach)
       add('browser_image', 'Request pixels of a listed image by image id, with user approval.', { id }, (a) =>
-        image(Number(a.id)),
+        attach(Number(a.id)),
       );
     return tools;
   };
