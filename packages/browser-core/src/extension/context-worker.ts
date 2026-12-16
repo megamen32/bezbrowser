@@ -47,6 +47,14 @@ async function pageAction(sessionId: string, command: Request, nonce: string) {
     if (command.name === 'browser_snapshot') {
       const state = page.snapshot({ limit: 500 });
       if (command.web) return { ...state, ...api.snapshot(document) };
+      // The MCP host filters and paginates after collecting one consistent observation.
+      while (state.nextOffset !== null && state.nodes.length < 5000) {
+        const next = page.snapshot({ offset: state.nextOffset, limit: 500 });
+        if (next.revision !== state.revision) return { status: 'stale' };
+        state.nodes.push(...next.nodes);
+        state.nextOffset = next.nextOffset;
+        state.truncated = next.truncated;
+      }
       return state;
     }
     const result = await page.execute(command);
