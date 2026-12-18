@@ -558,6 +558,12 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       return store.bindRoute({ snapshot, principal: caller(context), routeKey: args.routeKey, leaseId: args.leaseId });
     }, { signal: context.signal });
 
+    if (name === 'browser_tab_history') {
+      const browserId = args.browserId ?? (bridge.list().length === 1 ? bridge.list()[0].browserId : undefined);
+      if (args.tabId === undefined) return { tabs: store.history.list(browserId) };
+      if (!browserId) fail('BROWSER_REQUIRED', 'browserId is required when several browsers or none are connected.');
+      return store.history.tab(browserId, args.tabId);
+    }
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
       tabSessions.get(connection.browserId)?.delete(lease.tabId);
