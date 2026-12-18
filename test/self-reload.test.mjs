@@ -12,7 +12,7 @@ function directory(t) {
   const root = mkdtempSync(join(tmpdir(), 'bez-self-reload-'));
   t.after(() => rmSync(root, { recursive: true, force: true })); return root;
 }
-const extensionId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const extensionId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 
 test('a created reload tab survives a pre-dispatch crash and waits for exact-page readiness', async t => {
   const store = new LeaseStore(directory(t)); t.after(() => store.close());

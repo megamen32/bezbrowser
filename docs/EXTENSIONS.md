@@ -37,7 +37,7 @@ Move a registered bezbrowser to another release without a restart (the profile k
 and browser ID):
 
 ~~~json
-{"action":"update","profileId":"chrome-carevio","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/opt/bezbrowser/current/extension","requestId":"bezbrowser-0.4.5-001"}
+{"action":"update","profileId":"chrome-carevio","extensionId":"mhomnhlegnokooemahgpeambkjdcjcni","source":"/opt/bezbrowser/current/extension","requestId":"bezbrowser-0.4.5-001"}
 ~~~
 
 A directory that was loaded by hand is not managed yet. Read its pins with the worker's `adoption_probe`
@@ -81,7 +81,7 @@ All operations are in the same MCP. Normal browser tools and extension list/get/
 With the macOS session unlocked and ordinary Google Chrome running, pass the browser host's unpacked directory, ZIP or CRX to `update`. This selects an extension-only reload. Chrome must expose its developer Reload control and macOS must allow the native helper to operate it. The manager verifies the physical profile, registered directory and extension ID before applying the update. A directory already registered with Chrome can be edited in place and passed as the source. Copying files from a different directory requires a manager-owned destination. Local bootstrap settings stay with the profile.
 
 ~~~json
-{"action":"update","profileId":"mac-main","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
+{"action":"update","profileId":"mac-main","extensionId":"mhomnhlegnokooemahgpeambkjdcjcni","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
 ~~~
 
 `native.changed` compares package contents even when the manifest version stays the same. The receipt includes SHA-256 fingerprints and Chrome's reload confirmation. When updating bezbrowser itself, live verification also checks the authenticated background worker's boot ID. `verification.live="pending"` means this last check has yet to succeed. Read `status` with the original child request ID after it reconnects to verify without reapplying files. The file path never falls back to restarting Chrome. To choose the previous browser-wide method explicitly, pass `"updateMode":"restart"`. Updates from the Web Store and HTTPS sources keep the previous lifecycle.
@@ -107,7 +107,7 @@ node /absolute/release/scripts/extension-worker.mjs < adoption-probe.json
 {
   "version": 1,
   "action": "adoption_probe",
-  "extensionId": "gobhoocjlpfamhhjpnckaclmedbidoha",
+  "extensionId": "mhomnhlegnokooemahgpeambkjdcjcni",
   "stateDir": "/Users/me/.local/share/bezbrowser/state/extension-management",
   "expectedPath": "/Users/me/Downloads/bezbrowser-0.4.0/extension",
   "profile": {
