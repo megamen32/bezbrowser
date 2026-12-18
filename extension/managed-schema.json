@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "serverUrl": {
+      "title": "bezbrowser bridge URL",
+      "type": "string"
+    },
+    "deviceKey": {
+      "title": "Device key",
+      "type": "string"
+    },
+    "browserLabel": {
+      "title": "Browser label",
+      "type": "string"
+    },
+    "bootstrapRevision": {
+      "title": "Revision (change to force a re-read)",
+      "type": "string"
+    }
+  }
+}

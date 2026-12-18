@@ -17,6 +17,10 @@ cd bezbrowser
 node scripts/install.mjs --prefix "$HOME/.local/share/bezbrowser" --browser-label workstation
 ```
 
+## Updates
+
+Chrome can keep the extension current by itself from GitHub Releases: see [docs/SELF-UPDATE.md](docs/SELF-UPDATE.md) for the policy on Linux, macOS and Windows.
+
 ## First use
 
 This stages a release. Run the returned `activateCommand`, then follow the [extension setup](docs/INSTALL.md) using `extensionPath`. Configure the MCP client with the returned `child` settings.
