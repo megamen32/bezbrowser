@@ -63,6 +63,8 @@ export const definitions = [
     tabId: { type: 'integer', minimum: 0 }, windowId: { type: 'integer', minimum: 0 }, leaseId: { type: 'string', minLength: 1 },
     routeKey: { type: 'string', pattern: '^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$' } }, ['tabId', 'windowId', 'leaseId', 'routeKey'])),
   tool('browser_tab_release', 'Release the exact current tab lease. Does not implicitly close any tab.', tabSchema()),
+  tool('browser_tab_history', 'Read the durable lease history: whether a tab was ever under a lease, who held it, and its last lease status (it survives release and daemon restarts). Omit tabId to list every tab with history.', schema({
+    ...browserProperty, tabId: { type: 'integer', minimum: 0 } }), true),
   tool('browser_snapshot', 'Read the owned tab accessibility tree and document context.', tabSchema(), true),
   tool('browser_highlight', 'Temporarily highlight a CSS selector in the owned tab main document without scrolling or clicking.', tabSchema({
     selector: { type: 'string', minLength: 1 }, durationMs: { type: 'integer', minimum: 100, maximum: 10000, default: 3000 },
