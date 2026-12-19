@@ -7,8 +7,8 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { PageScriptStore, scriptsFrameSupported } from '../src/page-scripts.mjs';
 import { createBrowserService } from '../src/browser.mjs';
-import { createPageScripts, deliveryPlan, scriptsForTab, registrations, relayId, fallbackExpression } from '../extension/page-scripts.js';
-import { scopeRequest, deliverable, eventAccepted } from '../src/page-scripts.mjs';
+import { createPageScripts, deliveryPlan, scriptsForTab, registrations, relayId, fallbackExpression, fallbackWorldName } from '../extension/page-scripts.js';
+import { scopeRequest, deliverable, eventAccepted, eventWorld } from '../src/page-scripts.mjs';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { event } from './extension-fixtures.mjs';
@@ -320,4 +320,24 @@ test('service resolves script scope: tab scope pins the browser, unknown lease i
   await assert.rejects(service.callTool('browser_script_save', { name: 'lease', code: '1', matches: ['<all_urls>'], scope: { leaseId: 'nope' } }),
     { code: 'LEASE_REQUIRED' });
   assert.equal((await service.callTool('browser_script_list')).length, 1);
+});
+
+test('eventWorld and fallbackWorldName tables', () => {
+  assert.deepEqual([['MAIN', 'USER_SCRIPT'], ['USER_SCRIPT', 'MAIN'], ['USER_SCRIPT', 'USER_SCRIPT'], [undefined, 'USER_SCRIPT'], ['bogus', undefined], [undefined, undefined]]
+    .map(([reported, saved]) => eventWorld(reported, saved)), ['MAIN', 'MAIN', 'USER_SCRIPT', 'USER_SCRIPT', undefined, undefined]);
+  assert.deepEqual([{}, { world: 'MAIN' }, { scope: { tabId: 1 } }, { scope: { tabId: 1 }, world: 'USER_SCRIPT' }, { scope: { tabId: 1 }, world: 'MAIN' }]
+    .map(fallbackWorldName), [undefined, undefined, 'bezbrowser-scripts', 'bezbrowser-scripts', undefined]);
+});
+
+test('CDP-path prelude keeps 100 queued emits and counts timer retries, not emits', () => {
+  const calls = []; const timers = [];
+  const context = vm.createContext({ JSON, Date, location: { href: 'https://chat.test/' }, setTimeout: fn => { timers.push(fn); return timers.length; } });
+  context.globalThis = context; vm.runInContext('var window=globalThis; var top=globalThis;', context);
+  vm.runInContext(fallbackExpression({ name: 'n', code: 'for(let i=0;i<100;i++)bezbrowser.emit("e",i)', matches: ['<all_urls>'] }), context);
+  assert.equal(timers.length, 1, 'one pending retry timer');
+  for (let i = 0; i < 10; i++) timers.shift()();
+  context['__bezbrowserEmit:n'] = payload => calls.push(JSON.parse(payload));
+  timers.shift()();
+  assert.equal(calls.length, 100);
+  assert.equal(calls[0].world, 'MAIN');
 });

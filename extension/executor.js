@@ -14,7 +14,7 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
 export const RUNTIME_CODE_VERSION = '0.7.0';
 
 import {tabTools} from './tab-tools.js';
-import { fallbackBinding, fallbackExpression, scriptsForTab } from './page-scripts.js';
+import { fallbackBinding, fallbackExpression, fallbackWorldName, scriptsForTab } from './page-scripts.js';
 const TAB_OPERATIONS = new Set([
   'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -156,7 +156,8 @@ export function createExecutor({ chrome, now = Date.now,
     // Runtime.addBinding does not reach documents created later without Runtime.enable; re-add the
     // CDP-path emit bindings on each navigation (the prelude queues emits until the binding is back).
     if (method === 'Page.frameNavigated' && !source.sessionId) for (const { name } of fallbackRegistrations.get(source.tabId) ?? [])
-      void chrome.debugger.sendCommand({ tabId: source.tabId }, 'Runtime.addBinding', { name: fallbackBinding(name) }).catch(() => {});
+      for (const executionContextName of [undefined, 'bezbrowser-scripts']) void chrome.debugger.sendCommand({ tabId: source.tabId },
+        'Runtime.addBinding', { name: fallbackBinding(name), ...(executionContextName ? { executionContextName } : {}) }).catch(() => {});
     if (method === 'Runtime.bindingCalled' && params?.name?.startsWith('__bezbrowserEmit:') && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
@@ -164,7 +165,7 @@ export function createExecutor({ chrome, now = Date.now,
         const script = fallbackRegistrations.get(source.tabId)?.some(item => item.name === identity) ? identity
           : runRegistrations.get(source.tabId)?.get(identity);
         if (script && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
-          url: data.url, ts: data.ts,
+          url: data.url, ts: data.ts, ...(data.world === 'USER_SCRIPT' || data.world === 'MAIN' ? { world: data.world } : {}),
           ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
           ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
       } catch {}
@@ -468,22 +469,42 @@ export function createExecutor({ chrome, now = Date.now,
     await Promise.all(previous.map(({ identifier }) => chrome.debugger.sendCommand({ tabId: id },
       'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
   }
+  // Re-checked after every await: a lease change or clearFallback during registration wins,
+  // and a failed registration leaves no entry, so the next action in the tab retries it.
   async function applyFallback(id, call) {
     const previous = fallbackRegistrations.get(id) ?? [];
     const identifiers = [];
     fallbackRegistrations.set(id, identifiers);
-    for (const { identifier } of previous) {
-      try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
+    const current = () => fallbackRegistrations.get(id) === identifiers;
+    const wanted = () => current() ? scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now()) : [];
+    try {
+      for (const { identifier } of previous) {
+        try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
+      }
+      for (const script of wanted()) {
+        if (!wanted().includes(script)) return;
+        const expression = fallbackExpression(script); const worldName = fallbackWorldName(script);
+        try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), ...(worldName ? { executionContextName: worldName } : {}) }); } catch {}
+        const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression, ...(worldName ? { worldName } : {}) });
+        if (!current()) {
+          if (added?.identifier) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: added.identifier }).catch(() => {});
+          return;
+        }
+        if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
+        if (!wanted().includes(script)) return;
+        if (!worldName) { await call('Runtime.evaluate', { expression, returnByValue: true }); continue; }
+        const { frameTree } = await call('Page.getFrameTree', {});
+        const world = await call('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName });
+        try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), executionContextId: world.executionContextId }); } catch {}
+        if (wanted().includes(script)) await call('Runtime.evaluate', { expression, contextId: world.executionContextId, returnByValue: true });
+      }
+    } catch (error) {
+      if (current()) {
+        fallbackRegistrations.delete(id);
+        await Promise.all(identifiers.map(({ identifier }) => call('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
+      }
+      throw error;
     }
-    for (const script of scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now())) {
-      try { await call('Runtime.addBinding', { name: fallbackBinding(script.name) }); } catch {}
-      const expression = fallbackExpression(script);
-      const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
-      if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
-      fallbackRegistrations.set(id, identifiers);
-      await call('Runtime.evaluate', { expression, returnByValue: true });
-    }
-    fallbackRegistrations.set(id, identifiers);
   }
   async function syncScripts(scripts) {
     fallbackScripts = scripts;

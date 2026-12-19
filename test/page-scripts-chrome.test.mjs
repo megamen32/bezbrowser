@@ -127,6 +127,12 @@ test('MAIN-world page script bound to one lease reads ChatGPT conversation_id an
     assert.deepEqual(saved.script.scope, { leaseId: own.leaseId, browserId, tabId: own.tabId });
     assert.equal(saved.armed, true, JSON.stringify(saved));
 
+    const isolated = await call('browser_script_save', { name: 'isolated-probe', matches: [origin + '/*'], scope: { leaseId: own.leaseId },
+      code: 'bezbrowser.emit("probe", { pageGlobal: typeof window.send, world: bezbrowser.world })' });
+    assert.equal(isolated.armed, true, JSON.stringify(isolated));
+    const probe = await waitFor(async () => (await call('browser_script_events', { script: 'isolated-probe', waitMs: 1000 })).events[0]);
+    assert.deepEqual([probe.data, probe.world, probe.tabId], [{ pageGlobal: 'undefined', world: 'USER_SCRIPT' }, 'USER_SCRIPT', own.tabId],
+      'a scoped USER_SCRIPT runs isolated from page globals');
     assert.equal(await evaluate(peer, 'window.send("peer")'), true);
     assert.equal(await evaluate(own, 'window.send("first")'), true, 'the page still reads the whole body');
     const first = await waitFor(async () => {

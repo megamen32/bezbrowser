@@ -30,6 +30,11 @@ export function deliverable(script, { browserId, browserLabel }, leaseLive = () 
 
 /** Pure: a scoped script's events count only from its own tab (the CDP path is per tab anyway;
  * this also covers a tab whose scope changed between delivery and the event). */
+/** Pure: an event counts as MAIN when either the emitting runtime or the saved script says MAIN:
+ * page code can reach a MAIN script's emit, so the weaker label wins. */
+export const eventWorld = (reported, saved) => reported === 'MAIN' || saved === 'MAIN' ? 'MAIN'
+  : reported === 'USER_SCRIPT' || saved === 'USER_SCRIPT' ? 'USER_SCRIPT' : undefined;
+
 export const eventAccepted = (script, item) => !script?.scope ||
   (script.scope.browserId === item.browserId && script.scope.tabId === item.tabId);
 
@@ -140,13 +145,13 @@ export class PageScriptStore {
       .filter(script => deliverable(script, connection, leaseLive));
   }
   appendEvent(event) {
-    const { script, name, data, url, ts, tabId, frameId } = event.data ?? {};
+    const { script, name, data, url, ts, tabId, frameId, world } = event.data ?? {};
     const item = { script, name, data, url, ...(Number.isSafeInteger(tabId) ? { tabId } : {}),
       ...(typeof frameId === 'string' || Number.isSafeInteger(frameId) ? { frameId } : {}), ts,
       seq: 0, browserId: event.browserId };
     let savedScript; try { savedScript = this.get(item.script); } catch (error) { if (!(error instanceof BrowserError)) throw error; }
     if (!eventAccepted(savedScript, item)) return null;
-    item.seq = ++this.nextSeq; if (savedScript) item.world = savedScript.world;
+    item.seq = ++this.nextSeq; const labelled = eventWorld(world, savedScript?.world); if (labelled) item.world = labelled;
     this.eventsLog.push(item); if (this.eventsLog.length > MAX_EVENTS) this.eventsLog.shift();
     for (const wake of this.waiters) wake(); this.waiters.clear();
     if (savedScript?.webhook) void this.post(savedScript.webhook, item);

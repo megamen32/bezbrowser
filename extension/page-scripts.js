@@ -1,10 +1,10 @@
-export const scriptPrelude = name => `const bezbrowser=Object.freeze({script:${JSON.stringify(name)},world:"USER_SCRIPT",url:location.href,emit(name,data){chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name,data,url:location.href,ts:Date.now()})}});\n`;
+export const scriptPrelude = name => `const bezbrowser=Object.freeze({script:${JSON.stringify(name)},world:"USER_SCRIPT",url:location.href,emit(name,data){chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name,data,url:location.href,ts:Date.now(),world:"USER_SCRIPT"})}});\n`;
 
 // MAIN world has no chrome.runtime. Its emit() dispatches a string CustomEvent on a channel
 // name known only to this registration; a paired USER_SCRIPT relay forwards it. The intrinsics
 // are captured at document_start, before page code can replace them.
 export const mainPrelude = (name, channel) => `const bezbrowser=(()=>{const d=document,D=EventTarget.prototype.dispatchEvent,C=CustomEvent,S=JSON.stringify,n=Date.now;return Object.freeze({script:${JSON.stringify(name)},world:"MAIN",url:location.href,emit(name,data){D.call(d,new C(${JSON.stringify(channel)},{detail:S({name,data,url:location.href,ts:n()})}))}})})();\n`;
-export const mainRelay = (name, channel) => `document.addEventListener(${JSON.stringify(channel)},e=>{try{if(typeof e.detail!=="string"||e.detail.length>65536)return;const p=JSON.parse(e.detail);chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name:p.name,data:p.data,url:p.url,ts:p.ts})}catch{}},true);`;
+export const mainRelay = (name, channel) => `document.addEventListener(${JSON.stringify(channel)},e=>{try{if(typeof e.detail!=="string"||e.detail.length>65536)return;const p=JSON.parse(e.detail);chrome.runtime.sendMessage({type:"bezbrowser.scriptEvent",script:${JSON.stringify(name)},name:p.name,data:p.data,url:p.url,ts:p.ts,world:"MAIN"})}catch{}},true);`;
 
 export const relayId = name => `bz-~relay-${name}`;
 const isMain = script => script.world === 'MAIN';
@@ -53,12 +53,15 @@ export function matchRegex(pattern) {
 }
 
 export const fallbackBinding = name => `__bezbrowserEmit:${name}`;
-/** Pure: the CDP-path source. CDP scripts run in the page's main world whatever `world` says. */
+/** Pure: a scoped USER_SCRIPT gets its own isolated CDP world; every other CDP-path script runs in
+ * the page's main world (unscoped scripts always did, before world existed). */
+export const fallbackWorldName = script => script.scope && (script.world ?? 'USER_SCRIPT') === 'USER_SCRIPT' ? 'bezbrowser-scripts' : undefined;
+/** Pure: the CDP-path source. The binding can arrive a moment after a new document starts, so emits
+ * wait in a bounded queue served by one retry timer (at most 100 events, about 5 s). */
 export function fallbackExpression(script) {
   const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
-  const binding = fallbackBinding(script.name);
-  // The binding can arrive a moment after a new document starts: emits wait in a short bounded queue.
-  const prelude = `const bezbrowser=(()=>{const b=${JSON.stringify(binding)},q=[],S=JSON.stringify,T=setTimeout;let tries=0;const flush=()=>{const f=globalThis[b];if(typeof f==="function"){tries=0;while(q.length)f(q.shift());return}if(q.length&&++tries<100)T(flush,50);else if(tries>=100)q.length=0};return Object.freeze({script:${JSON.stringify(script.name)},world:"MAIN",url:location.href,emit(name,data){if(q.length<100)q.push(S({name,data,url:location.href,ts:Date.now()}));flush()}})})();\n`;
+  const binding = fallbackBinding(script.name); const world = fallbackWorldName(script) ? 'USER_SCRIPT' : 'MAIN';
+  const prelude = `const bezbrowser=(()=>{const b=${JSON.stringify(binding)},q=[],S=JSON.stringify,T=setTimeout;let tries=0,timer=0;const flush=()=>{timer=0;const f=globalThis[b];if(typeof f==="function"){tries=0;while(q.length)f(q.shift());return}if(++tries>100){q.length=0;tries=0;return}if(q.length)timer=T(flush,50)};return Object.freeze({script:${JSON.stringify(script.name)},world:${JSON.stringify(world)},url:location.href,emit(name,data){if(q.length<100)q.push(S({name,data,url:location.href,ts:Date.now(),world:${JSON.stringify(world)}}));if(!timer)flush()}})})();\n`;
   return `(()=>{const u=location.href;if(${script.allFrames ? 'true' : 'window===window.top'}&&${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
 }
 
@@ -71,7 +74,8 @@ export function createPageScripts({ chrome = globalThis.chrome, send = () => fal
     if (new TextEncoder().encode(serialized).byteLength > 64 * 1024 || typeof payload.script !== 'string' || typeof payload.name !== 'string') return;
     send({ event: 'script', data: { script: payload.script, name: payload.name, data: payload.data, url: payload.url,
       ...(Number.isSafeInteger(sender.tab?.id) ? { tabId: sender.tab.id } : {}),
-      ...(Number.isSafeInteger(sender.frameId) ? { frameId: sender.frameId } : {}), ts: payload.ts } });
+      ...(Number.isSafeInteger(sender.frameId) ? { frameId: sender.frameId } : {}), ts: payload.ts,
+      ...(payload.world === 'MAIN' || payload.world === 'USER_SCRIPT' ? { world: payload.world } : {}) } });
   };
   chrome.runtime.onUserScriptMessage?.addListener(onMessage);
   async function available() {
