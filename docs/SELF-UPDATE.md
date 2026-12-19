@@ -6,8 +6,12 @@ Releases publish a signed `bezbrowser-<version>.crx` and an `updates.xml` next t
     "update_url": "https://github.com/megamen32/bezbrowser/releases/latest/download/updates.xml"
 
 so Chrome itself checks GitHub for new versions (about every five hours) and installs them without the
-server updater. The extension also checks `updates.xml` every six hours and, when a newer version is
-published but not yet installed, shows an up-arrow badge and a tooltip on its toolbar icon.
+server updater. The extension also checks `updates.xml` every hour (and a minute after start). When a
+newer version is published but not yet installed, it shows an up-arrow badge and a tooltip on its toolbar
+icon, asks Chrome to fetch it now (`chrome.runtime.requestUpdateCheck`), and reloads into the new version
+about two seconds after Chrome reports it downloaded (`runtime.onUpdateAvailable`). Without that reload an
+MV3 worker kept alive by the bridge socket would never apply the update. All of this fails open: a failed
+check or request leaves only the badge, and Chrome's own five-hour schedule still applies.
 
 Extension ID: `mhomnhlegnokooemahgpeambkjdcjcni` (derived from the `key` in the manifest; the matching
 private key is the CI secret `BEZBROWSER_CRX_SIGNING_KEY`. Losing it changes the ID.)
