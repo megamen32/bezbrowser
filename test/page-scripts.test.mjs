@@ -343,6 +343,35 @@ test('chatgpt recipe: turn-complete before the stream ends wins and the stream a
   assert.deepEqual(env.snapshot().filter(([name]) => name === 'done'), [['done', { conversationId: 'early', reason: 'turn_complete' }]]);
 });
 
+test('chatgpt recipe: every answer in the same chat gets its own done; an old fallback timer cannot end a later answer', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/x');
+  await runRecipe(['data: {"conversation_id":"same"}\n', 'data: [DONE]\n'], { env });
+  await runRecipe(['data: {"conversation_id":"same"}\n', 'data: [DONE]\n'], { env });
+  assert.equal(env.snapshot().filter(([name]) => name === 'done').length, 2, 'a follow-up message in the same chat is a new answer');
+  await runRecipe(['data: {"conversation_id":"same"}\n'], { abort: true, env });
+  const oldTimer = env.timers.splice(0);
+  await runRecipe(['data: {"conversation_id":"same"}\n'], { abort: true, env });
+  socket.receive(turnComplete('same'));
+  for (const timer of oldTimer) timer.fn?.();
+  const dones = env.snapshot().filter(([name]) => name === 'done').map(([, data]) => data.reason);
+  assert.deepEqual(dones, ['done', 'done', 'turn_complete', 'aborted'], 'turn-complete ends the latest open answer; the older one ends by its own timer');
+  env.fire();
+  assert.equal(env.snapshot().filter(([name]) => name === 'done').length, 4);
+});
+
+test('chatgpt recipe: stream_end is reported even when turn-complete came first', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/x');
+  env.fetchImpl = async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode('data: {"conversation_id":"first"}\n'));
+    setTimeout(() => { socket.receive(turnComplete('first')); setTimeout(() => controller.error(new DOMException('aborted', 'AbortError')), 2); }, 2); } }));
+  await (await env.context.fetch('/backend-api/f/conversation', { method: 'POST' })).text().catch(() => {});
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 2));
+  assert.deepEqual(env.snapshot().map(([name, data]) => [name, data.reason]), [['conversation', undefined], ['done', 'turn_complete'], ['stream_end', 'aborted']]);
+  assert.equal(env.timers.length, 0, 'no fallback timer for an answer that already ended');
+});
+
 test('chatgpt recipe: wsTurnEvents table', () => {
   const env = recipeContext();
   vm.runInContext(readFileSync(new URL('../docs/recipes/chatgpt-network.js', import.meta.url), 'utf8'), env.context);

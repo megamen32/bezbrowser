@@ -21,11 +21,14 @@
   const ID = /"conversation_id"\s*:\s*"([^"\\]+)"/;
   const RANK = { stream_end: 0, message_stream_complete: 1, done: 2 };
   const ABORT_GRACE_MS = 15000;
-  const started = new Set(), finished = new Set();
-  const finish = (conversationId, data) => {
-    if (conversationId && finished.has(conversationId)) return;
-    if (conversationId) finished.add(conversationId);
-    bezbrowser.emit('done', { conversationId, ...data });
+  // One state object per watched request (an answer); `open` maps a chat to its latest open
+  // answer, so a follow-up message in the same chat gets its own done.
+  const open = new Map();
+  const finish = (answer, data) => {
+    if (answer.finished) return;
+    answer.finished = true;
+    if (open.get(answer.conversationId) === answer) open.delete(answer.conversationId);
+    bezbrowser.emit('done', { conversationId: answer.conversationId, ...data });
   };
 
   // Pure: chat ids whose turn completed, from one user-WebSocket text frame.
@@ -47,7 +50,7 @@
     const emits = [];
     let { conversationId, reason } = state;
     const match = conversationId ? null : ID.exec(line);
-    if (match) { conversationId = match[1]; started.add(conversationId); emits.push(['conversation', { conversationId, startedAt: state.startedAt }]); }
+    if (match) { conversationId = match[1]; emits.push(['conversation', { conversationId, startedAt: state.startedAt }]); }
     const seen = /^data:\s*\[DONE\]/.test(line) ? 'done' : line.includes('"message_stream_complete"') ? 'message_stream_complete' : null;
     if (seen && RANK[seen] > RANK[reason]) reason = seen;
     return { state: { ...state, conversationId, reason }, emits };
@@ -59,7 +62,12 @@
     if (!reader) return;
     const decoder = new TextDecoder();
     let state = { conversationId: null, reason: 'stream_end', startedAt }; let buffer = '';
-    const feed = line => { const next = scan(state, line); state = next.state; for (const [name, data] of next.emits) bezbrowser.emit(name, data); };
+    const answer = { conversationId: null, finished: false };
+    const feed = line => {
+      const next = scan(state, line); state = next.state;
+      if (state.conversationId && !answer.conversationId) { answer.conversationId = state.conversationId; open.set(answer.conversationId, answer); }
+      for (const [name, data] of next.emits) bezbrowser.emit(name, data);
+    };
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -71,10 +79,9 @@
       if (buffer) feed(buffer);
     } catch { state = { ...state, reason: 'aborted' }; }
     const { conversationId, reason } = state;
-    if (reason !== 'aborted') { finish(conversationId, { reason, status: response.status }); return; }
-    if (conversationId && finished.has(conversationId)) return;
+    if (reason !== 'aborted') { finish(answer, { reason, status: response.status }); return; }
     bezbrowser.emit('stream_end', { conversationId, reason });
-    setTimeout(() => finish(conversationId, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
+    if (!answer.finished) setTimeout(() => finish(answer, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
   }
 
   // The page's user WebSocket (opened at load, so this needs runAt document_start): only read.
@@ -84,7 +91,7 @@
       try {
         socket.addEventListener('message', event => {
           if (typeof event.data !== 'string' || !event.data.includes('conversation-turn-complete')) return;
-          for (const id of wsTurns(event.data)) if (started.has(id)) finish(id, { reason: 'turn_complete' });
+          for (const id of wsTurns(event.data)) { const answer = open.get(id); if (answer) finish(answer, { reason: 'turn_complete' }); }
         });
       } catch {}
       return socket;
