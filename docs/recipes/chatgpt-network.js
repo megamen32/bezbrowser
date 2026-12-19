@@ -2,9 +2,16 @@
 // scope:{leaseId} (see docs/PAGE-SCRIPTS.md). It watches the page's own
 // POST /backend-api/conversation (or /backend-api/f/conversation) response and emits:
 //   conversation {conversationId, startedAt}        as soon as the stream names the chat
-//   done         {conversationId, reason, status}   once that stream ends
+//   done         {conversationId, reason, ...}      once per answer, when it has ended
+//   stream_end   {conversationId, reason:"aborted"} the page cut its own stream; done follows
 //   error        {status} | {message}               when the request fails
-// It never makes a request of its own: it reads a clone of the response the page asked for.
+// Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
+// announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
+// at page load. So done comes from the first of: [DONE] / message_stream_complete / a normal end
+// of the stream (reason done | message_stream_complete | stream_end), or that WebSocket message
+// for a chat this tab started (reason turn_complete). If the stream was aborted and no socket
+// message arrives within 15 s, done still fires with reason aborted and uncertain:true (fail open).
+// It never makes a request of its own: it reads clones of what the page itself receives.
 (() => {
   const root = globalThis;
   if (root.__bezbrowserChatgptNetwork) return;
@@ -13,6 +20,22 @@
   const PATH = /^\/backend-api\/(?:f\/)?conversation\/?$/;
   const ID = /"conversation_id"\s*:\s*"([^"\\]+)"/;
   const RANK = { stream_end: 0, message_stream_complete: 1, done: 2 };
+  const ABORT_GRACE_MS = 15000;
+  const started = new Set(), finished = new Set();
+  const finish = (conversationId, data) => {
+    if (conversationId && finished.has(conversationId)) return;
+    if (conversationId) finished.add(conversationId);
+    bezbrowser.emit('done', { conversationId, ...data });
+  };
+
+  // Pure: chat ids whose turn completed, from one user-WebSocket text frame.
+  const wsTurns = text => {
+    let frames; try { frames = JSON.parse(text); } catch { return []; }
+    return (Array.isArray(frames) ? frames : [frames])
+      .filter(frame => frame?.topic_id === 'conversations' && frame?.payload?.type === 'conversation-turn-complete')
+      .map(frame => frame.payload.payload?.conversation_id).filter(id => typeof id === 'string' && id);
+  };
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkWsTurns', { value: wsTurns });
 
   // Pure: is this fetch call a new ChatGPT answer request?
   const watched = (href, method, base) => {
@@ -24,7 +47,7 @@
     const emits = [];
     let { conversationId, reason } = state;
     const match = conversationId ? null : ID.exec(line);
-    if (match) { conversationId = match[1]; emits.push(['conversation', { conversationId, startedAt: state.startedAt }]); }
+    if (match) { conversationId = match[1]; started.add(conversationId); emits.push(['conversation', { conversationId, startedAt: state.startedAt }]); }
     const seen = /^data:\s*\[DONE\]/.test(line) ? 'done' : line.includes('"message_stream_complete"') ? 'message_stream_complete' : null;
     if (seen && RANK[seen] > RANK[reason]) reason = seen;
     return { state: { ...state, conversationId, reason }, emits };
@@ -47,7 +70,29 @@
       }
       if (buffer) feed(buffer);
     } catch { state = { ...state, reason: 'aborted' }; }
-    bezbrowser.emit('done', { conversationId: state.conversationId, reason: state.reason, status: response.status });
+    const { conversationId, reason } = state;
+    if (reason !== 'aborted') { finish(conversationId, { reason, status: response.status }); return; }
+    if (conversationId && finished.has(conversationId)) return;
+    bezbrowser.emit('stream_end', { conversationId, reason });
+    setTimeout(() => finish(conversationId, { reason, status: response.status, uncertain: true }), ABORT_GRACE_MS);
+  }
+
+  // The page's user WebSocket (opened at load, so this needs runAt document_start): only read.
+  const Socket = root.WebSocket;
+  if (typeof Socket === 'function') {
+    const watch = socket => {
+      try {
+        socket.addEventListener('message', event => {
+          if (typeof event.data !== 'string' || !event.data.includes('conversation-turn-complete')) return;
+          for (const id of wsTurns(event.data)) if (started.has(id)) finish(id, { reason: 'turn_complete' });
+        });
+      } catch {}
+      return socket;
+    };
+    const Watched = function WebSocket(...args) { return watch(Reflect.construct(Socket, args, new.target ?? Socket)); };
+    Watched.prototype = Socket.prototype;
+    Object.setPrototypeOf(Watched, Socket);
+    root.WebSocket = Watched;
   }
 
   const original = root.fetch;

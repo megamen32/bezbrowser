@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import { startServer } from '../src/server.mjs';
 
 // A ChatGPT-shaped page: the page itself POSTs to /backend-api/f/conversation and reads the
@@ -16,6 +17,12 @@ const pageHtml = '<!doctype html><meta charset="utf-8"><title>fake chat</title><
   'window.send=async label=>{const response=await fetch("/backend-api/f/conversation",{method:"POST",' +
   'headers:{"content-type":"application/json"},body:JSON.stringify({label})});' +
   'const text=await response.text();document.querySelector("#log").textContent+=text;return text.includes("[DONE]");};' +
+  // Live ChatGPT (seen 19.12 on maha): a user WebSocket is open from page load, the page aborts its
+  // own SSE body once it has what it needs, and the end of the turn arrives on that socket.
+  'window.socket=new WebSocket("ws://"+location.host+"/ws/user/u");' +
+  'window.sendAbort=async label=>{const controller=new AbortController();const response=await fetch("/backend-api/f/conversation",' +
+  '{method:"POST",signal:controller.signal,headers:{"content-type":"application/json"},body:JSON.stringify({label,abort:true})});' +
+  'const reader=response.body.getReader();const {value}=await reader.read();controller.abort();return new TextDecoder().decode(value).includes("conversation_id");};' +
   '</script>';
 const sse = id => [
   'event: delta_encoding\ndata: "v1"\n\n',
@@ -35,8 +42,17 @@ test('MAIN-world page script bound to one lease reads ChatGPT conversation_id an
       if (url.pathname === '/backend-api/f/conversation' && request.method === 'POST') {
         let body = ''; request.on('data', chunk => { body += chunk; });
         request.on('end', async () => {
-          const label = JSON.parse(body).label; posts.push(label);
+          const { label, abort } = JSON.parse(body); posts.push(label);
           response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });
+          if (abort) {
+            response.write(`data: {"type":"resume_conversation_token","conversation_id":"conv-${label}"}\n\n`);
+            request.socket.once('close', () => setTimeout(() => {
+              const push = id => JSON.stringify([{ type: 'message', topic_id: 'conversations',
+                payload: { type: 'conversation-turn-complete', payload: { conversation_id: id } } }]);
+              for (const client of sockets.clients) { client.send(push('conv-another-tab')); client.send(push(`conv-${label}`)); }
+            }, 300));
+            return;
+          }
           for (const chunk of sse(`conv-${label}`)) { response.write(chunk); await new Promise(r => setTimeout(r, 20)); }
           response.end();
         });
@@ -45,6 +61,7 @@ test('MAIN-world page script bound to one lease reads ChatGPT conversation_id an
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       response.end(pageHtml);
     });
+    const sockets = new WebSocketServer({ server: web, path: '/ws/user/u' });
     let runtime, chrome, chromeLog = '', spawnError;
     async function stopChrome() {
       if (!chrome || chrome.exitCode !== null || chrome.signalCode !== null) return;
@@ -58,6 +75,8 @@ test('MAIN-world page script bound to one lease reads ChatGPT conversation_id an
     t.after(async () => {
       await stopChrome();
       if (runtime) await runtime.close();
+      for (const client of sockets.clients) client.terminate();
+      await new Promise(r => sockets.close(r));
       if (web.listening) await new Promise(r => { web.close(r); web.closeAllConnections(); });
       rmSync(directory, { recursive: true, force: true });
     });
@@ -155,6 +174,15 @@ test('MAIN-world page script bound to one lease reads ChatGPT conversation_id an
       return result.events.some(event => event.name === 'done') && result;
     });
     assert.equal(second.events.find(event => event.name === 'conversation').data.conversationId, 'conv-second');
-    assert.deepEqual(posts.sort(), ['first', 'peer', 'second'], 'the script never makes its own requests');
+
+    assert.equal(await evaluate(own, 'window.sendAbort("third")'), true);
+    const third = await waitFor(async () => {
+      const result = await call('browser_script_events', { script: 'chatgpt-network', since: second.next, waitMs: 1000 });
+      return result.events.some(event => event.name === 'done') && result;
+    }, 12000);
+    assert.deepEqual(third.events.map(event => [event.name, event.data.conversationId, event.data.reason]),
+      [['conversation', 'conv-third', undefined], ['stream_end', 'conv-third', 'aborted'], ['done', 'conv-third', 'turn_complete']],
+      'an aborted page stream waits for the page WebSocket turn-complete of this chat only');
+    assert.deepEqual(posts.sort(), ['first', 'peer', 'second', 'third'], 'the script never makes its own requests');
     t.diagnostic('MAIN-world lease-bound script saw conversation_id and [DONE] from the page’s own fetch, across a reload.');
   });
