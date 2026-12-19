@@ -22,7 +22,11 @@ export const extensionUpdateHint = 'browser_extensions action:"update" updates B
   + 'After reconnect check action:"status" with the original requestId and verify the new BezBrowser version and changed boot ID.';
 
 export const definitions = [
-  tool('browser_script_save', 'Save a page script and return its metadata and revision. Chrome requires “Allow User Scripts” for primary injection.', schema({
+  tool('browser_script_save', 'Save a page script and return its metadata and revision. Unscoped scripts use chrome.userScripts when “Allow User Scripts” is on, else the CDP path in leased tabs. world:"MAIN" runs in the page’s own JS realm (sees its fetch/XHR). scope binds the script to one tab or one lease: it runs only there, through the tab’s debugger session, survives reloads and stops when the lease ends; a lease-scoped save is armed in the tab at once (armed:true).', schema({
+    ...browserProperty,
+    world: { type: 'string', enum: ['USER_SCRIPT', 'MAIN'], description: 'Execution world. Default USER_SCRIPT. MAIN shares globals with the page.' },
+    scope: { type: 'object', additionalProperties: false, properties: { leaseId: { type: 'string', minLength: 1 }, tabId: { type: 'integer', minimum: 0 } },
+      description: 'Bind to {leaseId} (a live lease you hold) or {tabId} (in browserId). profiles is ignored for scoped scripts.' },
     name: { type: 'string', pattern: '^[a-z0-9._-]{1,64}$' }, code: { type: 'string', maxLength: 262144 },
     matches: { type: 'array', minItems: 1, items: { type: 'string' } }, excludeMatches: { type: 'array', items: { type: 'string' } },
     runAt: { type: 'string', enum: ['document_start','document_end','document_idle'] }, allFrames: { type: 'boolean' },
@@ -35,7 +39,7 @@ export const definitions = [
     name: { type: 'string' }, code: { type: 'string', maxLength: 262144 },
   })),
   tool('browser_script_events', 'Read or long-poll emitted page-script events and return events plus the next cursor.', schema({
-    since: { type: 'integer', minimum: 0 }, script: { type: 'string' }, name: { type: 'string' }, browserId: { type: 'string' },
+    since: { type: 'integer', minimum: 0 }, script: { type: 'string' }, name: { type: 'string' }, browserId: { type: 'string' }, tabId: { type: 'integer', minimum: 0 },
     waitMs: { type: 'integer', minimum: 0, maximum: 60000 }, limit: { type: 'integer', minimum: 1, maximum: 500 },
   }), true),
   tool('browser_status', 'List connected bezbrowser extensions and current leases. Does not connect through Chrome autoConnect.', schema(), true),

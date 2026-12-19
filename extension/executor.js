@@ -11,9 +11,10 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.6.0';
+export const RUNTIME_CODE_VERSION = '0.7.0';
 
 import {tabTools} from './tab-tools.js';
+import { fallbackBinding, fallbackExpression, scriptsForTab } from './page-scripts.js';
 const TAB_OPERATIONS = new Set([
   'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -152,6 +153,10 @@ export function createExecutor({ chrome, now = Date.now,
     if (method === 'Runtime.executionContextDestroyed') executionFrames.delete(contextKey(params.executionContextId));
     if (method === 'Runtime.executionContextsCleared')
       for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:${source.sessionId ?? ''}:`)) executionFrames.delete(key);
+    // Runtime.addBinding does not reach documents created later without Runtime.enable; re-add the
+    // CDP-path emit bindings on each navigation (the prelude queues emits until the binding is back).
+    if (method === 'Page.frameNavigated' && !source.sessionId) for (const { name } of fallbackRegistrations.get(source.tabId) ?? [])
+      void chrome.debugger.sendCommand({ tabId: source.tabId }, 'Runtime.addBinding', { name: fallbackBinding(name) }).catch(() => {});
     if (method === 'Runtime.bindingCalled' && params?.name?.startsWith('__bezbrowserEmit:') && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
       try {
         const data = JSON.parse(params.payload);
@@ -457,25 +462,6 @@ export function createExecutor({ chrome, now = Date.now,
     finally{if(attachments.get(id)===work)attachments.delete(id);}
   }
 
-  const escapeRegex = value => value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
-  const splitPort = host => { const match = /^(.*?)(?::(\*|\d+))?$/.exec(host); return [match[1], match[2]]; };
-  function matchRegex(pattern) {
-    if (pattern === '<all_urls>') return '^(?:https?|file|ftp|urn):';
-    const [, scheme, host, path] = /^(\*|http|https|file|ftp|urn):\/\/([^/]*)(\/.*)$/.exec(pattern);
-    const schemePart = scheme === '*' ? 'https?' : escapeRegex(scheme);
-    const [hostname, port] = splitPort(host);
-    const hostPart = hostname === '*' ? '[^/:]+' : hostname.startsWith('*.')
-      ? `(?:[^/:]+\\.)?${escapeRegex(hostname.slice(2))}` : escapeRegex(hostname);
-    const portPart = port && port !== '*' ? `:${port}` : '(?::\\d+)?';
-    const pathPart = escapeRegex(path).replaceAll('*', '.*');
-    return `^${schemePart}:\\/\\/${hostPart}${portPart}${pathPart}$`;
-  }
-  function fallbackExpression(script) {
-    const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
-    const binding = `__bezbrowserEmit:${script.name}`;
-    const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script.name)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
-    return `(()=>{const u=location.href;if(${script.allFrames ? 'true' : 'window===window.top'}&&${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
-  }
   async function clearFallback(id) {
     const previous = fallbackRegistrations.get(id) ?? [];
     fallbackRegistrations.delete(id);
@@ -489,8 +475,8 @@ export function createExecutor({ chrome, now = Date.now,
     for (const { identifier } of previous) {
       try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
     }
-    for (const script of fallbackScripts) {
-      try { await call('Runtime.addBinding', { name: `__bezbrowserEmit:${script.name}` }); } catch {}
+    for (const script of scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now())) {
+      try { await call('Runtime.addBinding', { name: fallbackBinding(script.name) }); } catch {}
       const expression = fallbackExpression(script);
       const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
       if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
