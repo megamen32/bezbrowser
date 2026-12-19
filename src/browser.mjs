@@ -5,7 +5,7 @@ import { LeaseStore, BrowserError, fail } from './leases.mjs';
 import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
-import { PageScriptStore, scriptsFrameSupported } from './page-scripts.mjs';
+import { PageScriptStore, scriptsFrameSupported, understandsScriptScope } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -158,6 +158,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   async function armScript({ script, revision }, context) {
     if (!script.scope?.leaseId || !script.enabled) return {};
     try {
+      if (!understandsScriptScope(bridge.resolve(script.scope.browserId))) return { armed: false, armError: { code: 'EXTENSION_TOO_OLD',
+        message: 'This browser runs a bezbrowser extension older than 0.7.0; it receives the script once it updates.' } };
       await scriptAck(script.scope.browserId, revision, 5000);
       await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId: script.scope.leaseId },
         context, 'script.run', { code: 'true', script: 'arm' });

@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { PageScriptStore, scriptsFrameSupported } from '../src/page-scripts.mjs';
 import { createBrowserService } from '../src/browser.mjs';
 import { createPageScripts, deliveryPlan, scriptsForTab, registrations, relayId, fallbackExpression, fallbackWorldName } from '../extension/page-scripts.js';
-import { scopeRequest, deliverable, eventAccepted, eventWorld } from '../src/page-scripts.mjs';
+import { scopeRequest, deliverable, eventAccepted, eventWorld, understandsScriptScope } from '../src/page-scripts.mjs';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { event } from './extension-fixtures.mjs';
@@ -190,7 +190,7 @@ test('scopeRequest table', () => {
 });
 
 test('deliverable table: profiles for unscoped, own browser and live lease for scoped', () => {
-  const browser = { browserId: 'b1', browserLabel: 'work' };
+  const browser = { browserId: 'b1', browserLabel: 'work', runtimeCodeVersion: '0.7.0' };
   const base = { enabled: true, profiles: ['*'] };
   const cases = [
     [{ ...base }, true],
@@ -340,4 +340,13 @@ test('CDP-path prelude keeps 100 queued emits and counts timer retries, not emit
   timers.shift()();
   assert.equal(calls.length, 100);
   assert.equal(calls[0].world, 'MAIN');
+});
+
+test('older extension runtimes never receive scoped or MAIN scripts', () => {
+  assert.deepEqual([undefined, '', '0.6.0', '0.6.9-beta', '0.7.0', '0.10.1', '1.0.0', 'x.y'].map(version => understandsScriptScope({ runtimeCodeVersion: version })),
+    [false, false, false, false, true, true, true, false]);
+  const old = { browserId: 'b1', browserLabel: 'work', runtimeCodeVersion: '0.6.0' };
+  assert.equal(deliverable({ enabled: true, profiles: ['*'] }, old), true);
+  assert.equal(deliverable({ enabled: true, profiles: ['*'], world: 'MAIN' }, old), false);
+  assert.equal(deliverable({ enabled: true, profiles: ['*'], scope: { browserId: 'b1', tabId: 1 } }, old), false);
 });
