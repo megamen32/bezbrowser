@@ -102,3 +102,26 @@ export function createPageScripts({ chrome = globalThis.chrome, send = () => fal
   function dispose() { chrome.runtime.onUserScriptMessage?.removeListener(onMessage); }
   return { start, sync: apply, status: () => availability, dispose };
 }
+
+const EMIT_PREFIX = '__bezbrowserEmit:';
+const MAX_EMIT_BYTES = 64 * 1024;
+
+/** Pure: a Runtime.bindingCalled from a saved (CDP path) or one-shot script -> the 'script' event, else null. */
+export function bindingScriptEvent(params, { tabId, frameId, fallbackNames = [], runs } = {}) {
+  if (!params?.name?.startsWith(EMIT_PREFIX) || typeof params.payload !== 'string' || params.payload.length > MAX_EMIT_BYTES) return null;
+  let data; try { data = JSON.parse(params.payload); } catch { return null; }
+  const identity = params.name.slice(EMIT_PREFIX.length);
+  const script = fallbackNames.includes(identity) ? identity : runs?.get(identity);
+  if (!script || typeof data?.name !== 'string') return null;
+  return { script, name: data.name, data: data.data, url: data.url, ts: data.ts,
+    ...(data.world === 'USER_SCRIPT' || data.world === 'MAIN' ? { world: data.world } : {}),
+    ...(tabId !== undefined ? { tabId } : {}), ...(frameId ? { frameId } : {}) };
+}
+
+/** Pure: identity, emit binding and wrapped expression for one browser_script_run call. */
+export function scriptRunPlan(script, commandId, code) {
+  const identity = `run:${commandId}`;
+  const binding = EMIT_PREFIX + identity;
+  const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
+  return { identity, binding, expression: `(()=>{${prelude}${code}\n})()` };
+}

@@ -443,3 +443,35 @@ test('older extension runtimes never receive scoped or MAIN scripts', () => {
   assert.equal(deliverable({ enabled: true, profiles: ['*'], world: 'MAIN' }, old), false);
   assert.equal(deliverable({ enabled: true, profiles: ['*'], scope: { browserId: 'b1', tabId: 1 } }, old), false);
 });
+
+test('bindingScriptEvent table: only known script bindings with a named event and a bounded payload', async () => {
+  const { bindingScriptEvent } = await import('../extension/page-scripts.js');
+  const payload = data => JSON.stringify({ name: 'conversation', data, url: 'https://c/', ts: 1, world: 'MAIN' });
+  const runs = new Map([['run:7', 'adhoc']]);
+  const ctx = { tabId: 4, frameId: 'F', fallbackNames: ['saved'], runs };
+  assert.deepEqual(JSON.parse(JSON.stringify([
+    [{ name: '__bezbrowserEmit:saved', payload: payload(1) }, ctx],
+    [{ name: '__bezbrowserEmit:run:7', payload: payload(2) }, { ...ctx, frameId: undefined }],
+    [{ name: '__bezbrowserEmit:other', payload: payload(3) }, ctx],
+    [{ name: 'somethingElse', payload: payload(4) }, ctx],
+    [{ name: '__bezbrowserEmit:saved', payload: 'x'.repeat(64 * 1024 + 1) }, ctx],
+    [{ name: '__bezbrowserEmit:saved', payload: '{bad' }, ctx],
+    [{ name: '__bezbrowserEmit:saved', payload: JSON.stringify({ data: 1 }) }, ctx],
+    [{ name: '__bezbrowserEmit:saved', payload: JSON.stringify({ name: 'e', world: 'BOGUS' }) }, { tabId: undefined, fallbackNames: ['saved'] }],
+    [undefined, ctx],
+  ].map(([params, context]) => bindingScriptEvent(params, context) ?? null))), [
+    { script: 'saved', name: 'conversation', data: 1, url: 'https://c/', ts: 1, world: 'MAIN', tabId: 4, frameId: 'F' },
+    { script: 'adhoc', name: 'conversation', data: 2, url: 'https://c/', ts: 1, world: 'MAIN', tabId: 4 },
+    null, null, null, null, null,
+    { script: 'saved', name: 'e' },
+    null,
+  ]);
+});
+
+test('scriptRunPlan binds emits to this command and wraps the code', async () => {
+  const { scriptRunPlan } = await import('../extension/page-scripts.js');
+  const plan = scriptRunPlan('probe', 'c1', 'return 1');
+  assert.deepEqual([plan.identity, plan.binding], ['run:c1', '__bezbrowserEmit:run:c1']);
+  assert.ok(plan.expression.startsWith('(()=>{const bezbrowser=Object.freeze({script:"probe"'));
+  assert.ok(plan.expression.endsWith('return 1\n})()'));
+});
