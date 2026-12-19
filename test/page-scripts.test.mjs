@@ -274,20 +274,113 @@ test('CDP-path prelude queues emits until the binding exists', async () => {
   assert.deepEqual(calls.map(call => [call.name, call.data]), [['a', 1]]);
 });
 
-async function runRecipe(chunks, { status = 200, url = '/backend-api/f/conversation', method = 'POST' } = {}) {
-  const emitted = []; let pageText = '';
-  const encoder = new TextEncoder();
-  const context = vm.createContext({ URL, TextDecoder, Date, String, Object, location: { href: 'https://chatgpt.com/c/x' },
-    bezbrowser: { emit: (name, data) => emitted.push([name, data]) },
-    fetch: async () => new Response(new ReadableStream({ start(controller) {
-      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk)); controller.close(); } }), { status }) });
+function recipeContext() {
+  const emitted = [], timers = [], sockets = [];
+  class FakeSocket { constructor(url) { this.url = url; this.listeners = []; sockets.push(this); }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+    receive(data) { for (const fn of this.listeners) fn({ data }); } }
+  const context = vm.createContext({ URL, TextDecoder, Date, String, Object, JSON, Array, Set, Map, location: { href: 'https://chatgpt.com/c/x' },
+    bezbrowser: { emit: (name, data) => emitted.push([name, data]) }, WebSocket: FakeSocket,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: id => { if (timers[id - 1]) timers[id - 1].fn = null; } });
   context.globalThis = context;
-  vm.runInContext(readFileSync(new URL('../docs/recipes/chatgpt-network.js', import.meta.url), 'utf8'), context);
-  const response = await context.fetch(url, { method });
-  pageText = await response.text();
-  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
-  return { emitted: JSON.parse(JSON.stringify(emitted)), pageText };
+  const env = { context, emitted, timers, sockets, fetchImpl: null, snapshot: () => JSON.parse(JSON.stringify(emitted)),
+    fire: () => { for (const timer of timers.splice(0)) timer.fn?.(); } };
+  context.fetch = (...args) => env.fetchImpl(...args);
+  return env;
 }
+
+function loadRecipe(env) {
+  if (!env.loaded) vm.runInContext(readFileSync(new URL('../docs/recipes/chatgpt-network.js', import.meta.url), 'utf8'), env.context);
+  env.loaded = true; return env;
+}
+
+async function runRecipe(chunks, { status = 200, url = '/backend-api/f/conversation', method = 'POST', abort = false, env = recipeContext() } = {}) {
+  const encoder = new TextEncoder();
+  env.fetchImpl = async () => new Response(new ReadableStream({ start(controller) {
+    for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+    if (abort) setTimeout(() => controller.error(new DOMException('BodyStreamBuffer was aborted', 'AbortError')), 5); else controller.close(); } }), { status });
+  loadRecipe(env);
+  const response = await env.context.fetch(url, { method });
+  const pageText = await response.text().catch(() => '');
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setTimeout(resolve, abort ? 2 : 0));
+  return { emitted: env.snapshot(), pageText, env };
+}
+
+const turnComplete = id => JSON.stringify([{ type: 'message', topic_id: 'conversations',
+  payload: { type: 'conversation-turn-complete', payload: { conversation_id: id, current_message_id: 'm' } } }]);
+
+test('chatgpt recipe: live ChatGPT aborts its own stream; the end comes from the page WebSocket turn-complete', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/p10/ws/user/u');
+  const { emitted } = await runRecipe(['data: {"conversation_id":"live","v":1}\n'], { abort: true, env });
+  assert.deepEqual(emitted.map(([name, data]) => [name, data.conversationId, data.reason]),
+    [['conversation', 'live', undefined], ['stream_end', 'live', 'aborted']], 'an aborted stream is not the end of the answer');
+  socket.receive(turnComplete('someone-else'));
+  socket.receive('not json');
+  assert.equal(env.snapshot().length, 2, 'turn-complete of a chat this tab did not start is ignored');
+  socket.receive(turnComplete('live'));
+  assert.deepEqual(env.snapshot().at(-1), ['done', { conversationId: 'live', reason: 'turn_complete' }]);
+  env.fire(); socket.receive(turnComplete('live'));
+  assert.equal(env.snapshot().filter(([name]) => name === 'done').length, 1, 'one done per answer');
+});
+
+test('chatgpt recipe: without a WebSocket signal an aborted stream still ends, marked uncertain (fail open)', async () => {
+  const env = recipeContext();
+  await runRecipe(['data: {"conversation_id":"quiet"}\n'], { abort: true, env });
+  assert.equal(env.timers.at(-1).ms, 15000);
+  env.fire();
+  assert.deepEqual(env.snapshot().at(-1), ['done', { conversationId: 'quiet', reason: 'aborted', status: 200, uncertain: true }]);
+});
+
+test('chatgpt recipe: turn-complete before the stream ends wins and the stream adds no second done', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/x');
+  env.fetchImpl = async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode('data: {"conversation_id":"early"}\n'));
+    setImmediate(() => { socket.receive(turnComplete('early')); controller.enqueue(new TextEncoder().encode('data: [DONE]\n')); controller.close(); }); } }));
+  await (await env.context.fetch('/backend-api/f/conversation', { method: 'POST' })).text();
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(env.snapshot().filter(([name]) => name === 'done'), [['done', { conversationId: 'early', reason: 'turn_complete' }]]);
+});
+
+test('chatgpt recipe: every answer in the same chat gets its own done; an old fallback timer cannot end a later answer', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/x');
+  await runRecipe(['data: {"conversation_id":"same"}\n', 'data: [DONE]\n'], { env });
+  await runRecipe(['data: {"conversation_id":"same"}\n', 'data: [DONE]\n'], { env });
+  assert.equal(env.snapshot().filter(([name]) => name === 'done').length, 2, 'a follow-up message in the same chat is a new answer');
+  await runRecipe(['data: {"conversation_id":"same"}\n'], { abort: true, env });
+  const oldTimer = env.timers.splice(0);
+  await runRecipe(['data: {"conversation_id":"same"}\n'], { abort: true, env });
+  socket.receive(turnComplete('same'));
+  for (const timer of oldTimer) timer.fn?.();
+  const dones = env.snapshot().filter(([name]) => name === 'done').map(([, data]) => data.reason);
+  assert.deepEqual(dones, ['done', 'done', 'turn_complete', 'aborted'], 'turn-complete ends the latest open answer; the older one ends by its own timer');
+  env.fire();
+  assert.equal(env.snapshot().filter(([name]) => name === 'done').length, 4);
+});
+
+test('chatgpt recipe: stream_end is reported even when turn-complete came first', async () => {
+  const env = loadRecipe(recipeContext());
+  const socket = new env.context.WebSocket('wss://ws.chatgpt.com/x');
+  env.fetchImpl = async () => new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode('data: {"conversation_id":"first"}\n'));
+    setTimeout(() => { socket.receive(turnComplete('first')); setTimeout(() => controller.error(new DOMException('aborted', 'AbortError')), 2); }, 2); } }));
+  await (await env.context.fetch('/backend-api/f/conversation', { method: 'POST' })).text().catch(() => {});
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 2));
+  assert.deepEqual(env.snapshot().map(([name, data]) => [name, data.reason]), [['conversation', undefined], ['done', 'turn_complete'], ['stream_end', 'aborted']]);
+  assert.equal(env.timers.length, 0, 'no fallback timer for an answer that already ended');
+});
+
+test('chatgpt recipe: wsTurnEvents table', () => {
+  const env = recipeContext();
+  vm.runInContext(readFileSync(new URL('../docs/recipes/chatgpt-network.js', import.meta.url), 'utf8'), env.context);
+  const parse = env.context.__bezbrowserChatgptNetworkWsTurns;
+  assert.deepEqual(JSON.parse(JSON.stringify([turnComplete('a'), JSON.stringify({ type: 'message', topic_id: 'conversations', payload: { type: 'conversation-turn-complete', payload: { conversation_id: 'b' } } }),
+    JSON.stringify([{ type: 'message', topic_id: 'conversations', payload: { type: 'conversation-created', payload: { conversation_id: 'c' } } }]),
+    JSON.stringify([{ type: 'message', topic_id: 'other', payload: { type: 'conversation-turn-complete', payload: { conversation_id: 'd' } } }]),
+    '{"type":"reply"}', 'garbage', ''].map(text => parse(text)))), [['a'], ['b'], [], [], [], [], []]);
+});
 
 test('chatgpt recipe: conversation id once, done reason, page keeps its body, split chunks', async () => {
   const { emitted, pageText } = await runRecipe(['data: {"type":"resume_conversation_token","conver', 'sation_id":"abc"}\n\n',
