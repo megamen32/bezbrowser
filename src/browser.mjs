@@ -161,6 +161,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       await scriptAck(script.scope.browserId, revision, 5000);
       await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId: script.scope.leaseId },
         context, 'script.run', { code: 'true', script: 'arm' });
+      if (scripts.revision() !== revision) return { armed: false, armError: { code: 'SCRIPT_CHANGED',
+        message: 'Scripts changed while arming; the latest save reports its own armed state.' } };
       return { armed: true };
     } catch (error) { return { armed: false, armError: { code: error.code ?? 'ARM_FAILED', message: error.message } }; }
   }

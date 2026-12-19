@@ -477,6 +477,8 @@ export function createExecutor({ chrome, now = Date.now,
     fallbackRegistrations.set(id, identifiers);
     const current = () => fallbackRegistrations.get(id) === identifiers;
     const wanted = () => current() ? scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now()) : [];
+    // Cleanup bypasses the lease guard in `call`: it must work after the lease is gone.
+    const remove = identifier => chrome.debugger.sendCommand({ tabId: id }, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
     try {
       for (const { identifier } of previous) {
         try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
@@ -485,9 +487,10 @@ export function createExecutor({ chrome, now = Date.now,
         if (!wanted().includes(script)) return;
         const expression = fallbackExpression(script); const worldName = fallbackWorldName(script);
         try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), ...(worldName ? { executionContextName: worldName } : {}) }); } catch {}
+        if (!wanted().includes(script)) return;
         const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression, ...(worldName ? { worldName } : {}) });
         if (!current()) {
-          if (added?.identifier) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: added.identifier }).catch(() => {});
+          if (added?.identifier) await remove(added.identifier);
           return;
         }
         if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
@@ -501,7 +504,7 @@ export function createExecutor({ chrome, now = Date.now,
     } catch (error) {
       if (current()) {
         fallbackRegistrations.delete(id);
-        await Promise.all(identifiers.map(({ identifier }) => call('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
+        await Promise.all(identifiers.map(({ identifier }) => remove(identifier)));
       }
       throw error;
     }
