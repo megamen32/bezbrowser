@@ -20,10 +20,19 @@ export function scopeRequest(scope) {
   fail('INVALID_SCRIPT_SCOPE', 'scope must be {leaseId} or {tabId}.');
 }
 
+/** Pure: does this extension runtime understand world and scope (0.7.0+)? An older runtime would
+ * register a scoped script for the whole profile or run a MAIN script as USER_SCRIPT. */
+export function understandsScriptScope(connection) {
+  const match = /^(\d+)\.(\d+)\./.exec(connection?.runtimeCodeVersion ?? '');
+  return Boolean(match) && (Number(match[1]) > 0 || Number(match[2]) >= 7);
+}
+
 /** Pure: is a saved script delivered to this browser right now? leaseLive(scope) reports
  * whether the scope's lease is still the tab's current lease. */
-export function deliverable(script, { browserId, browserLabel }, leaseLive = () => true) {
+export function deliverable(script, connection, leaseLive = () => true) {
+  const { browserId, browserLabel } = connection;
   if (!script.enabled) return false;
+  if ((script.scope || script.world === 'MAIN') && !understandsScriptScope(connection)) return false;
   if (script.scope) return script.scope.browserId === browserId && (script.scope.leaseId === undefined || leaseLive(script.scope));
   return script.profiles.some(profile => profile === '*' || profile === browserId || profile === browserLabel);
 }
