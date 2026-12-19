@@ -190,6 +190,12 @@ export class LeaseStore {
     return rows.filter(row => row.expires_at > this.now()).map(row => this.publicLease(row, false));
   }
 
+  /** The live lease with this id, or null. */
+  byLeaseId(leaseId) {
+    const row = this.db.prepare('SELECT * FROM leases WHERE lease_id=? AND expires_at>?').get(leaseId, this.now());
+    return row ?? null;
+  }
+
   owned(browserId, tabId, principal) {
     const row = this.row(browserId, tabId);
     return row && row.principal === principal && row.expires_at > this.now() ? this.publicLease(row) : null;

@@ -130,12 +130,41 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // It is never restored against potentially reused Chrome tab IDs after restart.
   const sessionTabs = new Map();
   const scripts = new PageScriptStore(stateDir);
-  const delivered = new Map();
+  const delivered = new Map(); const ackWaiters = new Set();
+  const leaseLive = scope => store.byLeaseId(scope.leaseId)?.tab_id === scope.tabId;
   function syncScripts(connection) {
     if (!scriptsFrameSupported(connection)) return;
     const revision = scripts.revision();
     bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
-      scripts: scripts.forBrowser(connection) });
+      scripts: scripts.forBrowser(connection, leaseLive) });
+  }
+  function resolveScope(requested, args, context) {
+    if (!requested.leaseId) return { browserId: bridge.resolve(args.browserId).browserId, tabId: requested.tabId };
+    const row = store.byLeaseId(requested.leaseId);
+    if (!row || row.principal !== caller(context)) fail('LEASE_REQUIRED', 'scope.leaseId must name a live lease you hold.');
+    return { leaseId: row.lease_id, browserId: row.browser_id, tabId: row.tab_id };
+  }
+  const scriptAck = (browserId, revision, timeoutMs) => new Promise((resolve, reject) => {
+    const done = () => delivered.get(browserId)?.revision >= revision;
+    if (done()) return resolve();
+    const waiter = () => { if (!done()) return; clearTimeout(timer); ackWaiters.delete(waiter); resolve(); };
+    const timer = setTimeout(() => { ackWaiters.delete(waiter);
+      reject(new BrowserError('SCRIPT_SYNC_TIMEOUT', 'The extension did not confirm the script yet; it applies on the next action in the tab.')); }, timeoutMs);
+    ackWaiters.add(waiter);
+  });
+  // A lease-scoped script is installed in its tab right away: wait until the extension holds the
+  // new revision, then run a no-op in the tab, which attaches it and applies the CDP-path scripts.
+  // Failure here is reported, never thrown: the script stays saved and applies on the next action.
+  async function armScript({ script, revision }, context) {
+    if (!script.scope?.leaseId || !script.enabled) return {};
+    try {
+      await scriptAck(script.scope.browserId, revision, 5000);
+      await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId: script.scope.leaseId },
+        context, 'script.run', { code: 'true', script: 'arm' });
+      if (scripts.revision() !== revision) return { armed: false, armError: { code: 'SCRIPT_CHANGED',
+        message: 'Scripts changed while arming; the latest save reports its own armed state.' } };
+      return { armed: true };
+    } catch (error) { return { armed: false, armError: { code: error.code ?? 'ARM_FAILED', message: error.message } }; }
   }
   bridge.on('connected', connection => syncScripts(connection));
   function publishLease(connection, lease, session) {
@@ -208,8 +237,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       }
     }
     if (event.event === 'script') scripts.appendEvent(event);
-    if (event.event === 'scripts.synced') delivered.set(event.browserId, { browserId: event.browserId,
+    if (event.event === 'scripts.synced') { delivered.set(event.browserId, { browserId: event.browserId,
       revision: event.data?.revision, scripts: event.data?.scripts ?? [], userScripts: event.data?.userScripts });
+      for (const waiter of [...ackWaiters]) waiter(); }
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -390,7 +420,10 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     name = aliases[name] || name;
     if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
     if (name === 'browser_script_save') {
-      const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
+      const { browserId: _browser, ...input } = args;
+      const result = scripts.save(input, { resolveScope: requested => resolveScope(requested, args, context) });
+      for (const connection of bridge.list()) syncScripts(connection);
+      return { ...result, ...await armScript(result, context) };
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
       deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));

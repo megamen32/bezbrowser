@@ -71,6 +71,11 @@ jobs:
             echo 'Isolated browser resource acceptance failed.'
             exit 1
           }
+          node --test test/page-scripts-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" 2>&1 || {
+            echo 'Isolated browser MAIN-world page-script acceptance failed:'
+            grep -E 'error:|page-scripts-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" | head -5 || true
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash
