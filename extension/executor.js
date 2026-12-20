@@ -11,6 +11,7 @@ import {createContentAdapters,CONTENT_OPERATIONS} from './content-adapters.js';
 import {createSessionControl,CONTROL_TAB_OPERATIONS} from './session-control.js';
 import {createSitePolicy} from './site-policy.js';
 import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
+import {createAccountTransfer,ACCOUNT_OPERATIONS} from './account-transfer.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
@@ -69,6 +70,7 @@ export function createExecutor({ chrome, now = Date.now,
   const content=createContentAdapters(host);
   const control=createSessionControl(host);
   const ui=createUserInterfaceBridge(host);
+  const accounts=createAccountTransfer();
   const policy=createSitePolicy({chrome,now,emit:(event,data)=>{
     if(event==='ui.control'&&data.action==='pause'&&data.reason!=='handoff')interrupt(runningTabs.get(data.tabId),'USER_PAUSED','The user paused this tab.');
     emit(event,data);
@@ -558,6 +560,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (leased&&!DIALOG_CONTROL.has(command.operation)) await resetHeldInputs(command, connection);
     const module=DOM_OPERATIONS.has(command.operation)?dom:
       TAB_FEATURE_OPERATIONS.has(command.operation)||PROFILE_FEATURE_OPERATIONS.has(command.operation)?features:
+      ACCOUNT_OPERATIONS.has(command.operation)?accounts:
       CONTENT_OPERATIONS.has(command.operation)?content:CONTROL_TAB_OPERATIONS.has(command.operation)?control:
       CHAT_OPERATIONS.has(command.operation)?ui:undefined;
     if(module){const value=await module.run(command,connection);guard(command,connection,leased);return value??null;}

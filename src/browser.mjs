@@ -13,6 +13,7 @@ import {FEATURE_TOOL_OPERATIONS,featureOperationMutates} from './feature-tools.m
 import {contentOperation} from './content-tools.mjs';
 import {CONTROL_TOOL_OPERATIONS} from './control-tools.mjs';
 import {createChatResources} from './chat-resources.mjs';
+import {createAccountTools} from './account-service.mjs';
 
 
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
@@ -130,6 +131,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // It is never restored against potentially reused Chrome tab IDs after restart.
   const sessionTabs = new Map();
   const scripts = new PageScriptStore(stateDir);
+  const accounts = createAccountTools({ bridge, stateDir, requestTimeoutMs });
   const delivered = new Map(); const ackWaiters = new Set();
   const leaseLive = scope => store.byLeaseId(scope.leaseId)?.tab_id === scope.tabId;
   function syncScripts(connection) {
@@ -434,6 +436,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;
     }
     if (name === 'browser_script_events') return scripts.events(args);
+    if (accounts.handles(name)) return accounts.handle(name, args, context);
     if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1, runtimeCodeVersion: RUNTIME_CODE_VERSION, runtimeVerification: 1,
       browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
       profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
@@ -703,5 +706,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   }
 
   return { bridge, store, scripts, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
+    accounts: { purge: () => accounts.purge() },
     async close() { await extensions.close(); await bridge.close(); scripts.close(); store.close(); } };
 }
