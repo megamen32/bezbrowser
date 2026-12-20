@@ -19,9 +19,13 @@ async function fakeBridge() {
   }
   const connections = new Map(devices);
   let collectOriginOverride = null;
+  let applyOverride = null;
+  const currentApplyArgs = [];
   return {
     devices,
     setCollectOrigin(value) { collectOriginOverride = value; },
+    setApplyOverride(handler) { applyOverride = handler; },
+    applyCalls: currentApplyArgs,
     list: () => [...connections.keys()].map(browserId => ({ browserId, browserLabel: browserId })),
     resolve: browserId => {
       const id = browserId ?? [...connections.keys()][0];
@@ -36,15 +40,19 @@ async function fakeBridge() {
         const target = args.recipients[0];
         const built = { cookies: [{ name: 'sid', value: 'v', domain: '.example.com', path: '/', secure: true, httpOnly: true, sameSite: 'lax' }],
           origins: [{ origin, localStorage: [], sessionStorage: [] }] };
-        const header = { ...expiryPlan({ now: 1000, ttlMs: 60000 }), snapshotId: 'snap-e2e',
+        const header = { ...expiryPlan({ now: 1000, ttlMs: 60000 }), snapshotId: '33333333-3333-4333-8333-333333333333',
           originId: await sha256Hex({ subtle }, new TextEncoder().encode(collectOriginOverride ?? origin)), senderKeyId: device.keyId };
         const envelope = await encryptSnapshot({ subtle, random: n => globalThis.crypto.getRandomValues(new Uint8Array(n)),
           header, storageState: built, recipients: args.recipients, senderPrivateKey: device.keyPair.privateKey });
         return { envelope, bytes: 512 };
       }
-      if (operation === 'account.apply') return args.dryRun
-        ? { dryRun: true, applied: false, cookiesSet: 1, cookiesRemoved: 0, storageSet: 0, conflicts: { cookies: 0, localStorage: 0, sessionStorage: 0 } }
-        : { dryRun: false, applied: true, rollbackStored: true, cookiesSet: 1, cookiesRemoved: 0, storageSet: 0, failedCookieSets: 0 };
+      if (operation === 'account.apply') {
+        currentApplyArgs.push(args);
+        if (applyOverride) return applyOverride(args);
+        return args.dryRun
+          ? { dryRun: true, applied: false, cookiesSet: 1, cookiesRemoved: 0, storageSet: 0, conflicts: { cookies: 0, localStorage: 0, sessionStorage: 0 } }
+          : { dryRun: false, applied: true, status: 'applied', rollbackStored: true, cookiesSet: 1, cookiesRemoved: 0, storageSet: 0, failedCookies: [] };
+      }
       throw new Error('unexpected operation ' + operation);
     },
   };
@@ -69,7 +77,7 @@ test('account tools end to end: pair, save, dry-run apply, one-shot apply, misma
     assert.equal(listed.snapshots.length, 0);
 
     const saved = await tools.handle('browser_account_save', { origin, browserId: 'src-browser' });
-    assert.equal(saved.snapshotId, 'snap-e2e');
+    assert.equal(saved.snapshotId, '33333333-3333-4333-8333-333333333333');
     assert.deepEqual(saved.recipients.map(entry => entry.keyId), [bridge.devices.get('tgt-browser').keyId]);
     assert.equal(saved.bytes, 512);
 
@@ -82,6 +90,7 @@ test('account tools end to end: pair, save, dry-run apply, one-shot apply, misma
     // A real apply consumes the snapshot exactly once.
     const applied = await tools.handle('browser_account_apply', { snapshot_id: saved.snapshotId, target_profile: 'tgt-browser', dry_run: false });
     assert.equal(applied.applied, true);
+    assert.equal(applied.status, 'applied');
     assert.equal(applied.rollbackStored, true);
     assert.equal(tools.queue.getRecord(saved.snapshotId, 1000), null);
     await assert.rejects(tools.handle('browser_account_apply', { snapshot_id: saved.snapshotId, target_profile: 'tgt-browser' }),
@@ -95,5 +104,49 @@ test('account tools end to end: pair, save, dry-run apply, one-shot apply, misma
     const revoked = await tools.handle('browser_account_revoke_device', { key_id: bridge.devices.get('tgt-browser').keyId });
     assert.deepEqual(revoked.devices, [bridge.devices.get('src-browser').keyId]);
     await assert.rejects(tools.handle('browser_account_save', { origin, browserId: 'src-browser' }), error => error.code === 'NO_TRUSTED_DEVICES');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('two parallel applies of one snapshot: exactly one wins, the loser sees ALREADY_CLAIMED', async () => {
+  const bridge = await fakeBridge();
+  const { dir, tools } = service(bridge);
+  try {
+    await tools.handle('browser_account_list', { browserId: 'tgt-browser' });
+    const saved = await tools.handle('browser_account_save', { origin, browserId: 'src-browser' });
+    // Each dispatch takes at least a tick, so both pass the pending-state check.
+    bridge.setApplyOverride(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return { dryRun: false, applied: true, status: 'applied', rollbackStored: true, failedCookies: [] };
+    });
+    const results = await Promise.allSettled([
+      tools.handle('browser_account_apply', { snapshot_id: saved.snapshotId, target_profile: 'tgt-browser', dry_run: false }),
+      tools.handle('browser_account_apply', { snapshot_id: saved.snapshotId, target_profile: 'tgt-browser', dry_run: false }),
+    ]);
+    const won = results.filter(result => result.status === 'fulfilled');
+    const lost = results.filter(result => result.status === 'rejected');
+    assert.equal(won.length, 1, 'exactly one apply wins');
+    assert.equal(lost.length, 1);
+    assert.equal(lost[0].reason.code, 'ALREADY_CLAIMED');
+    assert.equal(tools.queue.getRecord(saved.snapshotId, 1000), null, 'the winner consumed the snapshot');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a rolled-back apply reports the failed cookies and does not consume as success', async () => {
+  const bridge = await fakeBridge();
+  const { dir, tools } = service(bridge);
+  try {
+    await tools.handle('browser_account_list', { browserId: 'tgt-browser' });
+    const saved = await tools.handle('browser_account_save', { origin, browserId: 'src-browser' });
+    bridge.setApplyOverride(async () => ({ dryRun: false, applied: false, status: 'rolled_back',
+      rollbackStored: false, failedCookies: ['sid'], cookiesSet: 1 }));
+    await assert.rejects(
+      tools.handle('browser_account_apply', { snapshot_id: saved.snapshotId, target_profile: 'tgt-browser', dry_run: false }),
+      error => {
+        assert.equal(error.code, 'APPLY_INCOMPLETE');
+        assert.deepEqual(error.details?.failedCookies, ['sid']);
+        return true;
+      });
+    // One-shot: the rolled-back snapshot is consumed, not silently reusable as success.
+    assert.equal(tools.queue.getRecord(saved.snapshotId, 1000), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

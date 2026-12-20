@@ -4,10 +4,10 @@
  * (claimability, upsert, revocation, recipient selection) comes from the pure
  * format module; this class only reads and writes files.
  */
-import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, appendFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, linkSync, unlinkSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fail } from './leases.mjs';
-import { claimDecision, registerDeviceDecision, revokeDeviceDecision, recipientsFor, MAX_DEVICES } from '../extension/account-transfer-format.js';
+import { claimDecision, registerDeviceDecision, revokeDeviceDecision, recipientsFor, MAX_DEVICES, SNAPSHOT_ID_PATTERN } from '../extension/account-transfer-format.js';
 
 const AUDIT_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const AUDIT_MAX_BYTES = 1 << 20;
@@ -61,8 +61,14 @@ export class AccountQueue {
 
   recipientsFor(sourceKeyId) { return recipientsFor(sourceKeyId, this.loadDevices()); }
 
-  pendingPath(snapshotId) { return join(this.queueDir, `${snapshotId}.json`); }
-  claimedPath(snapshotId) { return join(this.queueDir, `${snapshotId}.claimed.json`); }
+  // Snapshot ids become queue file names: strict UUID before any path is built.
+  checkedId(snapshotId) {
+    if (typeof snapshotId !== 'string' || !SNAPSHOT_ID_PATTERN.test(snapshotId))
+      fail('INVALID_SNAPSHOT_ID', 'Snapshot id must be a lowercase UUID.');
+    return snapshotId;
+  }
+  pendingPath(snapshotId) { return join(this.queueDir, `${this.checkedId(snapshotId)}.json`); }
+  claimedPath(snapshotId) { return join(this.queueDir, `${this.checkedId(snapshotId)}.claimed.json`); }
 
   saveEnvelope({ envelope, bytes }) {
     const snapshotId = envelope.snapshotId;
@@ -104,12 +110,24 @@ export class AccountQueue {
     if (!record) fail('UNKNOWN_SNAPSHOT', 'No live snapshot carries this id.', { snapshotId });
     const decision = claimDecision(record, this.now());
     if (!decision.ok) fail(decision.code, decision.message);
-    renameSync(this.pendingPath(snapshotId), this.claimedPath(snapshotId));
+    // Atomic check-and-mark: hard link fails with EEXIST when another process
+    // claimed the same snapshot first; the rename-then-unlink leaves no window.
+    try { linkSync(this.pendingPath(snapshotId), this.claimedPath(snapshotId)); }
+    catch (error) {
+      if (error.code === 'EEXIST') fail('ALREADY_CLAIMED', 'Snapshot was already delivered once.');
+      fail('QUEUE_CLAIM_FAILED', 'The snapshot could not be claimed.');
+    }
+    unlinkSync(this.pendingPath(snapshotId));
     return this.readRecord(snapshotId);
   }
 
-  release(snapshotId, reason = 'apply_failed') {
-    try { renameSync(this.claimedPath(snapshotId), this.pendingPath(snapshotId)); } catch {}
+  /** One-shot policy: a claimed snapshot with a failed or unknown outcome is
+   * consumed, never returned to the queue — a timeout after a real apply must
+   * not let a retry apply it a second time. */
+  discard(snapshotId, reason = 'apply_failed') {
+    for (const path of [this.pendingPath(snapshotId), this.claimedPath(snapshotId)]) {
+      try { unlinkSync(path); } catch {}
+    }
     this.audit(reason, { snapshotId });
   }
 

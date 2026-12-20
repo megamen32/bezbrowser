@@ -19,6 +19,8 @@ export const CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const HKDF_INFO = 'bezbrowser:account-transfer:v1';
 export const KEY_ID_PATTERN = /^[0-9a-f]{64}$/;
 export const FINGERPRINT_PATTERN = /^[A-Z0-9]{4}( [A-Z0-9]{4}){3}$/;
+/** Snapshot ids are UUIDs (crypto.randomUUID); they are used as queue file names. */
+export const SNAPSHOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 const encoder = new TextEncoder();
 export const byteLength = text => encoder.encode(text).length;
@@ -123,6 +125,9 @@ export function buildStorageState({ origin, cookies, localStorage, sessionStorag
   return { ok: true, storageState, json, bytes };
 }
 
+/** Cumulative snapshot size in bytes: cookies plus both storage areas of every origin. */
+export const snapshotByteSize = storageState => byteLength(canonicalJson(storageState));
+
 /** Structural validation of an incoming storageState before it is applied. */
 export function validateSnapshotShape(value, { cookieCap = SNAPSHOT_COOKIE_LIMIT, entryCap = SNAPSHOT_ENTRY_LIMIT } = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -160,7 +165,7 @@ export function validateIncomingEnvelope(envelope, { recipientKeyId = null, now,
     return { ok: false, code: 'UNKNOWN_VERSION', message: `Unknown envelope version: ${JSON.stringify(envelope.version)}.` };
   if (envelope.kind !== SNAPSHOT_KIND)
     return { ok: false, code: 'INVALID_ENVELOPE', message: 'Unknown envelope kind.' };
-  if (typeof envelope.snapshotId !== 'string' || envelope.snapshotId.length > 128 ||
+  if (typeof envelope.snapshotId !== 'string' || !SNAPSHOT_ID_PATTERN.test(envelope.snapshotId) ||
     typeof envelope.originId !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.originId) ||
     typeof envelope.senderKeyId !== 'string' || !KEY_ID_PATTERN.test(envelope.senderKeyId))
     return { ok: false, code: 'INVALID_ENVELOPE', message: 'Envelope identifiers are malformed.' };
@@ -213,6 +218,20 @@ export function diffForApply(current, incoming) {
     }
   }
   return plan;
+}
+
+/**
+ * Origin state after an apply attempt: successful writes are in, failed writes
+ * are absent. Input for computing the rollback plan back to `saved`.
+ */
+export function stateAfterApplyAttempt(saved, setResults = [], removeResults = []) {
+  const removed = new Set(removeResults.filter(result => result.ok).map(result => cookieKey(result.cookie)));
+  const overwritten = new Set(setResults.filter(result => result.ok).map(result => cookieKey(result.cookie)));
+  const cookies = [
+    ...(saved?.cookies ?? []).filter(cookie => !removed.has(cookieKey(cookie)) && !overwritten.has(cookieKey(cookie))),
+    ...setResults.filter(result => result.ok).map(result => result.cookie),
+  ];
+  return { cookies, origins: saved?.origins ?? [{ origin: '', localStorage: [], sessionStorage: [] }] };
 }
 
 /** Queue item state machine: pending → claimed (atomic, one-shot) or expired/revoked. */

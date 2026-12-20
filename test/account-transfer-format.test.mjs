@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeOrigin, cookieApplies, buildStorageState, validateSnapshotShape, encodeHeader,
-  validateIncomingEnvelope, diffForApply, claimDecision, recipientsFor, registerDeviceDecision,
-  revokeDeviceDecision, fingerprintFromBytes, resolveTargetProfile, expiryPlan, canonicalJson,
+  validateIncomingEnvelope, diffForApply, stateAfterApplyAttempt, snapshotByteSize, claimDecision, recipientsFor,
+  registerDeviceDecision, revokeDeviceDecision, fingerprintFromBytes, resolveTargetProfile, expiryPlan, canonicalJson,
   MAX_SNAPSHOT_TTL_MS, SNAPSHOT_LIMIT_BYTES, SNAPSHOT_VALUE_LIMIT } from '../extension/account-transfer-format.js';
 
 const KEY = 'a'.repeat(64);
@@ -82,7 +82,7 @@ test('encodeHeader is deterministic across key order', () => {
 });
 
 const envelope = overrides => ({
-  version: 1, kind: 'account-snapshot', snapshotId: 'snap-1', originId: 'c'.repeat(64), senderKeyId: KEY,
+  version: 1, kind: 'account-snapshot', snapshotId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d', originId: 'c'.repeat(64), senderKeyId: KEY,
   issuedAt: 1000, expiresAt: 2000, salt: 'AAAAAAAAAAAAAAAAAAAAAA==',
   wraps: [{ keyId: 'b'.repeat(64), iv: 'AAAAAAAAAAAAAAAA', wrapped: 'AAAA' }],
   body: { iv: 'AAAAAAAAAAAAAAAA', ciphertext: 'AAAA' }, ...overrides,
@@ -114,8 +114,7 @@ test('validateIncomingEnvelope enforces recipient, lifetime and shape', () => {
   assert.equal(validateIncomingEnvelope(envelope(), { now: 1500 }).ok, true);
 });
 
-test('diffForApply plans toSet/toRemove and names conflicting values', () => {
-  const current = {
+test('diffForApply plans toSet/toRemove and names conflicting values', () => {  const current = {
     cookies: [
       { name: 'sid', value: 'old', domain: '.example.com', path: '/' },
       { name: 'gone', value: 'x', domain: 'example.com', path: '/' },
@@ -193,4 +192,48 @@ test('resolveTargetProfile matches by id or unique label', () => {
   assert.equal(resolveTargetProfile('Mac', browsers), null);
   assert.equal(resolveTargetProfile('nope', browsers), null);
   assert.equal(resolveTargetProfile('', browsers), null);
+});
+
+test('envelope snapshot ids must be lowercase UUIDs (they become queue file names)', () => {
+  const recipient = 'b'.repeat(64);
+  for (const bad of ['snap-1', '../../evil', 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'.toUpperCase(),
+    'a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d', `ok${'\u0000'}`, '', null, 42])
+    assert.equal(validateIncomingEnvelope(envelope({ snapshotId: bad }), { recipientKeyId: recipient, now: 1500 }).code,
+      'INVALID_ENVELOPE', String(bad));
+  assert.equal(validateIncomingEnvelope(envelope(), { recipientKeyId: recipient, now: 1500 }).ok, true);
+});
+
+test('size limit covers the cumulative payload before encryption, not a single field', () => {
+  // One field far under the cap: only the total crosses the limit.
+  const piece = 'x'.repeat(60 * 1024); // 60 KiB per entry: under the per-entry cap, five entries cross 256 KiB
+  const combined = buildStorageState({ origin: 'https://example.com', localStorage: [
+    ['a', piece], ['b', piece], ['c', piece], ['d', piece], ['e', piece] ] });
+  assert.equal(combined.ok, false);
+  assert.equal(combined.code, 'SNAPSHOT_TOO_LARGE');
+  const three = buildStorageState({ origin: 'https://example.com', localStorage: [['a', piece], ['b', piece], ['c', piece]] });
+  assert.equal(three.ok, true, `three pieces are ${three.ok ? three.bytes : '?'} bytes, under the limit`);
+  assert.equal(snapshotByteSize(three.storageState), three.bytes);
+  assert.equal(snapshotByteSize(three.storageState) <= SNAPSHOT_LIMIT_BYTES, true);
+});
+
+test('stateAfterApplyAttempt reconstructs the origin state for rollback', () => {
+  const saved = {
+    cookies: [
+      { name: 'sid', value: 'old', domain: '.example.com', path: '/' },
+      { name: 'gone', value: 'x', domain: 'example.com', path: '/' },
+    ],
+    origins: [{ origin: 'https://example.com', localStorage: [{ name: 'theme', value: 'light' }], sessionStorage: [] }],
+  };
+  const setResults = [
+    { cookie: { name: 'sid', value: 'new', domain: '.example.com', path: '/' }, ok: true },
+    { cookie: { name: 'extra', value: 'e', domain: 'example.com', path: '/' }, ok: false },
+  ];
+  const removeResults = [{ cookie: saved.cookies[1], ok: true }];
+  const after = stateAfterApplyAttempt(saved, setResults, removeResults);
+  // Successfully set cookie is in; failed set and successful removal are absent.
+  assert.deepEqual(after.cookies.map(cookie => `${cookie.name}=${cookie.value}`), ['sid=new']);
+  const undo = diffForApply(after, saved);
+  assert.deepEqual(undo.toSet.map(cookie => `${cookie.name}=${cookie.value}`), ['sid=old', 'gone=x']);
+  assert.deepEqual(undo.toRemove.map(cookie => cookie.name), []);
+  assert.deepEqual(undo.storagePlan.localStorage, [{ name: 'theme', value: 'light' }]);
 });

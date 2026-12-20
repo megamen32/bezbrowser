@@ -20,7 +20,7 @@ async function pairedDevices() {
 async function sealedEnvelope() {
   const { source, target, sourcePublicRaw } = await pairedDevices();
   const lifetime = expiryPlan({ now: 1000 });
-  const header = { ...lifetime, snapshotId: 'snap-1', originId: await sha256Hex({ subtle }, new TextEncoder().encode(origin)),
+  const header = { ...lifetime, snapshotId: '11111111-2222-4333-8444-555555555555', originId: await sha256Hex({ subtle }, new TextEncoder().encode(origin)),
     senderKeyId: source.keyId };
   const storageState = { cookies: [{ name: 'sid', value: 'secret-cookie-value', domain: 'example.com', path: '/', secure: true, httpOnly: true, sameSite: 'lax' }],
     origins: [{ origin, localStorage: [{ name: 'theme', value: 'dark' }], sessionStorage: [{ name: 't', value: '1' }] }] };
@@ -47,7 +47,7 @@ test('encrypt → decrypt roundtrip recovers the snapshot for the intended recip
     recipientPrivateKey: target.keyPair.privateKey, senderPublicKeyRaw: sourcePublicRaw, now: 1000 });
   assert.equal(result.ok, true);
   assert.deepEqual(result.storageState, storageState);
-  assert.equal(result.header.snapshotId, 'snap-1');
+  assert.equal(result.header.snapshotId, '11111111-2222-4333-8444-555555555555');
 });
 
 test('wrong recipient, tampered header, tampered body and revocation all fail closed', async () => {
@@ -58,7 +58,7 @@ test('wrong recipient, tampered header, tampered body and revocation all fail cl
     recipientPrivateKey: source.keyPair.privateKey, senderPublicKeyRaw: sourcePublicRaw, now: 1000 });
   assert.equal(wrongRecipient.code, 'WRONG_RECIPIENT');
 
-  const tamperedHeader = { ...envelope, snapshotId: 'snap-2' };
+  const tamperedHeader = { ...envelope, snapshotId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' };
   assert.equal((await decrypt(tamperedHeader)).code, 'DECRYPTION_FAILED');
 
   const tamperedBody = { ...envelope, body: { ...envelope.body, ciphertext: envelope.body.ciphertext.slice(0, -2) + (envelope.body.ciphertext.endsWith('AA') ? 'BB' : 'AA') } };
@@ -88,7 +88,7 @@ test('one envelope carries up to three independent recipient wraps', async () =>
     targets.push({ target, publicKeyRaw: new Uint8Array(await subtle.exportKey('raw', target.keyPair.publicKey)) });
   }
   const lifetime = expiryPlan({ now: 1000 });
-  const header = { ...lifetime, snapshotId: 'snap-2', originId: 'a'.repeat(64), senderKeyId: source.keyId };
+  const header = { ...lifetime, snapshotId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', originId: 'a'.repeat(64), senderKeyId: source.keyId };
   const envelope = await encryptSnapshot({ subtle, random: fakeRandom, header,
     storageState: { cookies: [], origins: [{ origin, localStorage: [], sessionStorage: [] }] },
     recipients: targets.map(({ target }) => ({ keyId: target.keyId, publicKey: target.publicKey })),

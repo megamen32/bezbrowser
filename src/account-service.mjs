@@ -6,7 +6,7 @@
  */
 import { AccountQueue } from './account-queue.mjs';
 import { fail } from './leases.mjs';
-import { validateIncomingEnvelope, resolveTargetProfile } from '../extension/account-transfer-format.js';
+import { validateIncomingEnvelope, resolveTargetProfile, SNAPSHOT_LIMIT_BYTES } from '../extension/account-transfer-format.js';
 import { sha256Hex } from '../extension/account-transfer-crypto.js';
 
 const subtle = globalThis.crypto.subtle;
@@ -35,6 +35,9 @@ export function createAccountTools({ bridge, stateDir, requestTimeoutMs, now = D
       fail('ORIGIN_MISMATCH', 'The collected snapshot does not match the requested origin.');
     const shape = validateIncomingEnvelope(envelope, { recipientKeyId: null, now: now() });
     if (!shape.ok) fail(shape.code, shape.message);
+    // Trust boundary: the reported cumulative payload (cookies + storage) must fit the limit.
+    if (Number(collected.bytes) > SNAPSHOT_LIMIT_BYTES)
+      fail('SNAPSHOT_TOO_LARGE', `The snapshot is ${collected.bytes} bytes; the limit is ${SNAPSHOT_LIMIT_BYTES}.`);
     if (envelope.senderKeyId !== registered.keyId)
       fail('RECIPIENT_MISMATCH', 'The snapshot was not encrypted by the source device.');
     const wrapIds = new Set(envelope.wraps.map(wrap => wrap.keyId));
@@ -83,8 +86,14 @@ export function createAccountTools({ bridge, stateDir, requestTimeoutMs, now = D
         args: { envelope: record.envelope, sender: { keyId: sender.keyId, publicKey: sender.publicKey }, dryRun },
         signal: context.signal, timeoutMs: timeout(args) });
     } catch (error) {
-      if (!dryRun) queue.release(snapshotId, 'apply_failed');
+      // Outcome unknown (timeout counts): the claimed snapshot is consumed, not re-queued.
+      if (!dryRun) queue.discard(snapshotId, 'apply_failed');
       throw error;
+    }
+    if (!dryRun && result?.applied !== true) {
+      queue.discard(snapshotId, 'apply_rolled_back');
+      fail('APPLY_INCOMPLETE', 'The target rolled a partial apply back to the saved state; save a fresh snapshot.',
+        { failedCookies: result?.failedCookies ?? [] });
     }
     if (!dryRun) queue.consume(snapshotId);
     return { snapshotId, targetBrowserId: target, dryRun, ...result };

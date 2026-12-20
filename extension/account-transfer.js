@@ -6,8 +6,8 @@
  * module only performs effects in the order those decisions prescribe.
  */
 import { ExecutorError } from './common.js';
-import { normalizeOrigin, buildStorageState, validateSnapshotShape, diffForApply,
-  validateIncomingEnvelope, expiryPlan, SNAPSHOT_LIMIT_BYTES, MAX_RECIPIENTS } from './account-transfer-format.js';
+import { normalizeOrigin, buildStorageState, validateSnapshotShape, diffForApply, stateAfterApplyAttempt,
+  validateIncomingEnvelope, expiryPlan, snapshotByteSize, SNAPSHOT_LIMIT_BYTES, SNAPSHOT_ID_PATTERN, MAX_RECIPIENTS } from './account-transfer-format.js';
 import { generateDeviceKeys, encryptSnapshot, decryptSnapshot, sha256Hex } from './account-transfer-crypto.js';
 
 export const ACCOUNT_OPERATIONS = new Set(['account.device', 'account.collect', 'account.apply']);
@@ -42,7 +42,7 @@ const idbPut = async (key, value) => {
 };
 
 /** One device identity per extension profile, kept in IndexedDB. */
-async function ensureDevice() {
+async function loadOrCreateDevice() {
   const existing = await idbGet('device');
   if (existing) return existing;
   const device = await generateDeviceKeys({ subtle, random });
@@ -105,20 +105,23 @@ const cookieSetDetails = (origin, cookie) => ({
   ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}),
 });
 
-const writeStorageEntries = tabId => async plan => {
+const writeStorageEntries = tabId => async ({ set, remove }) => {
   const result = await chrome.scripting.executeScript({
     target: { tabId, allFrames: false },
     func: payload => {
-      for (const [name, value] of JSON.parse(payload).localStorage) localStorage.setItem(name, value);
-      for (const [name, value] of JSON.parse(payload).sessionStorage) sessionStorage.setItem(name, value);
+      for (const [name, value] of JSON.parse(payload).set.localStorage) localStorage.setItem(name, value);
+      for (const name of JSON.parse(payload).remove.localStorage) localStorage.removeItem(name);
+      for (const [name, value] of JSON.parse(payload).set.sessionStorage) sessionStorage.setItem(name, value);
+      for (const name of JSON.parse(payload).remove.sessionStorage) sessionStorage.removeItem(name);
       return true;
     },
-    args: [JSON.stringify(plan)],
+    args: [JSON.stringify({ set, remove })],
   });
   return result?.[0]?.result === true;
 };
 
-export function createAccountTransfer() {
+export function createAccountTransfer({ device: injectedDevice = null } = {}) {
+  const ensureDevice = async () => injectedDevice ?? loadOrCreateDevice();
   async function run(command) {
     const args = command.args ?? {};
     if (command.operation === 'account.device') {
@@ -156,6 +159,11 @@ export function createAccountTransfer() {
       const decrypted = await decryptSnapshot({ subtle, envelope: args.envelope, recipientKeyId: device.keyId,
         recipientPrivateKey: device.keyPair.privateKey, senderPublicKeyRaw: args.sender.publicKey, now: Date.now() });
       if (!decrypted.ok) fail(decrypted.code, decrypted.message);
+      // Trust boundary: a decrypted payload is untrusted input; enforce the cumulative limit here too.
+      if (snapshotByteSize(decrypted.storageState) > SNAPSHOT_LIMIT_BYTES)
+        fail('SNAPSHOT_TOO_LARGE', `The decrypted snapshot exceeds the ${SNAPSHOT_LIMIT_BYTES}-byte limit.`);
+      if (!SNAPSHOT_ID_PATTERN.test(args.envelope.snapshotId))
+        fail('INVALID_SNAPSHOT_ID', 'The envelope snapshot id is malformed.');
       const origin = decrypted.storageState.origins[0].origin;
       const current = await collectAtOrigin(origin);
       const currentShape = validateSnapshotShape({ cookies: current.cookies, origins: [{ origin,
@@ -165,32 +173,64 @@ export function createAccountTransfer() {
         storageSet: plan.storagePlan.localStorage.length + plan.storagePlan.sessionStorage.length,
         conflicts: { cookies: plan.conflicts.cookies.length, localStorage: plan.conflicts.localStorage.length, sessionStorage: plan.conflicts.sessionStorage.length } };
       if (args.dryRun) return { dryRun: true, applied: false, ...summary };
+      const savedState = currentShape.ok ? currentShape.storageState : { cookies: [], origins: [{ origin, localStorage: [], sessionStorage: [] }] };
       // Rollback first: the current state of the target origin, wrapped for this
       // device only and kept in chrome.storage.local under the origin id.
       const rollbackHeader = { issuedAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
         snapshotId: crypto.randomUUID(), originId: summary.originId, senderKeyId: device.keyId };
       const rollback = await encryptSnapshot({ subtle, random, header: rollbackHeader,
-        storageState: currentShape.ok ? currentShape.storageState : { cookies: [], origins: [{ origin, localStorage: [], sessionStorage: [] }] },
-        recipients: [{ keyId: device.keyId, publicKey: device.publicKey }], senderPrivateKey: device.keyPair.privateKey });
+        storageState: savedState, recipients: [{ keyId: device.keyId, publicKey: device.publicKey }],
+        senderPrivateKey: device.keyPair.privateKey });
       await chrome.storage.local.set({ [ROLLBACK_PREFIX + summary.originId]: rollback });
       const tab = await tabAtOrigin(origin);
-      let failedCookieSets = 0;
+      const setResults = [];
+      const removeResults = [];
       for (const cookie of plan.toSet) {
-        try { await chrome.cookies.set(cookieSetDetails(origin, cookie)); }
-        catch { failedCookieSets += 1; }
+        try { await chrome.cookies.set(cookieSetDetails(origin, cookie)); setResults.push({ cookie, ok: true }); }
+        catch { setResults.push({ cookie, ok: false }); }
       }
       for (const cookie of plan.toRemove) {
         const url = origin + (cookie.path || '/');
-        await chrome.cookies.remove({ name: cookie.name, url,
-          ...(cookie.domain?.startsWith('.') ? { domain: cookie.domain } : {}),
-          ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}) }).catch(() => {});
+        try {
+          await chrome.cookies.remove({ name: cookie.name, url,
+            ...(cookie.domain?.startsWith('.') ? { domain: cookie.domain } : {}),
+            ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}) });
+          removeResults.push({ cookie, ok: true });
+        } catch { removeResults.push({ cookie, ok: false }); }
       }
-      await writeStorageEntries(tab.tabId)({ localStorage: plan.storagePlan.localStorage.map(entry => [entry.name, entry.value]),
-        sessionStorage: plan.storagePlan.sessionStorage.map(entry => [entry.name, entry.value]) });
+      const storageSet = { localStorage: plan.storagePlan.localStorage.map(entry => [entry.name, entry.value]),
+        sessionStorage: plan.storagePlan.sessionStorage.map(entry => [entry.name, entry.value]) };
+      let storageOk = true;
+      try { storageOk = await writeStorageEntries(tab.tabId)({ set: storageSet, remove: { localStorage: [], sessionStorage: [] } }) === true; }
+      catch { storageOk = false; }
       await chrome.tabs.reload(tab.tabId).catch(() => {});
-      return { dryRun: false, applied: true, rollbackStored: true, failedCookieSets, ...summary };
+      const failedCookies = [...setResults, ...removeResults].filter(result => !result.ok).map(result => result.cookie.name);
+      if (failedCookies.length || !storageOk) {
+        // All-or-nothing: replay the saved state over whatever the attempt changed.
+        const after = stateAfterApplyAttempt(savedState, setResults, removeResults);
+        const undo = diffForApply(after, savedState);
+        for (const cookie of undo.toSet) {
+          try { await chrome.cookies.set(cookieSetDetails(origin, cookie)); } catch {}
+        }
+        for (const cookie of undo.toRemove) {
+          try { await chrome.cookies.remove({ name: cookie.name, url: origin + (cookie.path || '/'),
+            ...(cookie.domain?.startsWith('.') ? { domain: cookie.domain } : {}) }); } catch {}
+        }
+        const savedAreas = savedState.origins?.[0] ?? {};
+        await writeStorageEntries(tab.tabId)({ set: {
+          localStorage: (savedAreas.localStorage ?? []).map(entry => [entry.name, entry.value]),
+          sessionStorage: (savedAreas.sessionStorage ?? []).map(entry => [entry.name, entry.value]) },
+          remove: {
+            localStorage: storageSet.localStorage.map(([name]) => name).filter(name => !(savedAreas.localStorage ?? []).some(entry => entry.name === name)),
+            sessionStorage: storageSet.sessionStorage.map(([name]) => name).filter(name => !(savedAreas.sessionStorage ?? []).some(entry => entry.name === name)) } }).catch(() => {});
+        await chrome.storage.local.remove(ROLLBACK_PREFIX + summary.originId).catch(() => {});
+        await chrome.tabs.reload(tab.tabId).catch(() => {});
+        return { dryRun: false, applied: false, status: 'rolled_back', rollbackStored: false, failedCookies, ...summary };
+      }
+      // Success: the saved copy is no longer needed.
+      await chrome.storage.local.remove(ROLLBACK_PREFIX + summary.originId).catch(() => {});
+      return { dryRun: false, applied: true, status: 'applied', rollbackStored: true, failedCookies: [], ...summary };
     }
-    fail('UNKNOWN_OPERATION', 'Unknown account transfer operation: ' + command.operation);
-  }
+    fail('UNKNOWN_OPERATION', 'Unknown account transfer operation: ' + command.operation);  }
   return { run, OPERATIONS: ACCOUNT_OPERATIONS };
 }
