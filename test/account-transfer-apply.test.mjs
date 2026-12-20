@@ -121,7 +121,8 @@ test('apply success: every cookie set lands and the plan is reported as applied'
     assert.equal([...fake.jar.values()].some(cookie => cookie.name === 'sid' && cookie.value === 'v1'), true);
     assert.equal([...fake.jar.values()].some(cookie => cookie.name === 'old'), false, 'replaced cookie removed');
     assert.equal(fake.localStore.theme, 'dark');
-    assert.equal(Object.keys(fake.storageLocal).some(key => key.startsWith('accountRollback.')), false);
+    // The tool contract promises a stored rollback copy; it outlives a successful apply.
+    assert.equal(Object.keys(fake.storageLocal).some(key => key.startsWith('accountRollback.')), true);
   } finally { delete globalThis.chrome; }
 });
 
@@ -140,7 +141,24 @@ test('partial cookie failure rolls the origin back to the saved state', async ()
     assert.equal(restored?.value, 'keep');
     assert.deepEqual(fake.localStore, { pre: '1' }, 'storage restored to the saved values');
     assert.equal(fake.cookieCalls.sets.filter(name => name === 'old').length >= 1, true, 'rollback re-set the saved cookie');
-    assert.equal(Object.keys(fake.storageLocal).some(key => key.startsWith('accountRollback.')), false, 'rollback copy removed');
+    assert.equal(Object.keys(fake.storageLocal).some(key => key.startsWith('accountRollback.')), false, 'rollback copy removed after a complete rollback');
+  } finally { delete globalThis.chrome; }
+});
+
+test('a failed rollback keeps the saved copy and reports rollback_incomplete', async () => {
+  const { fake, apply } = await setup({ failCookieNames: new Set(['sid']),
+    initialCookies: [{ name: 'old', value: 'keep', domain: '.example.com', path: '/' }], initialLocal: { pre: '1' } });
+  globalThis.chrome = fake.chrome;
+  try {
+    // Break rollback restores: every restore-time cookie set also fails.
+    fake.cookieCalls.sets.length = 0;
+    fake.chrome.cookies.set = async details => { throw new Error('store is shutting down'); };
+    const result = await apply({ dryRun: false });
+    assert.equal(result.applied, false);
+    assert.equal(result.status, 'rollback_incomplete');
+    assert.equal(result.rollbackOk, false);
+    assert.equal(result.rollbackStored, true, 'the saved copy survives an incomplete rollback');
+    assert.equal(Object.keys(fake.storageLocal).some(key => key.startsWith('accountRollback.')), true);
   } finally { delete globalThis.chrome; }
 });
 

@@ -92,8 +92,8 @@ export function createAccountTools({ bridge, stateDir, requestTimeoutMs, now = D
     }
     if (!dryRun && result?.applied !== true) {
       queue.discard(snapshotId, 'apply_rolled_back');
-      fail('APPLY_INCOMPLETE', 'The target rolled a partial apply back to the saved state; save a fresh snapshot.',
-        { failedCookies: result?.failedCookies ?? [] });
+      fail('APPLY_INCOMPLETE', 'The target could not fully apply the snapshot and consumed its one-shot delivery; save a fresh snapshot.',
+        { status: result?.status ?? 'unknown', failedCookies: result?.failedCookies ?? [] });
     }
     if (!dryRun) queue.consume(snapshotId);
     return { snapshotId, targetBrowserId: target, dryRun, ...result };

@@ -98,13 +98,21 @@ export class AccountQueue {
 
   list(now) {
     this.purge(now);
-    return readdirSync(this.queueDir).map(name => {
+    // One record per snapshot id; a claimed marker wins over a pending file
+    // left behind by a crash between claim's link and unlink steps.
+    const byId = new Map();
+    for (const name of readdirSync(this.queueDir)) {
       const match = name.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.claimed)?\.json$/);
-      if (!match) return null; // strays in the queue directory are ignored, not fatal
+      if (!match) continue; // strays in the queue directory are ignored, not fatal
       const record = this.readRecord(match[1]);
-      return record ? { snapshotId: record.snapshotId, originId: record.originId ?? record.envelope?.originId,
-        bytes: record.bytes, createdAt: record.createdAt, expiresAt: record.expiresAt, state: record.state, wraps: record.wraps } : null;
-    }).filter(Boolean);
+      if (!record) continue;
+      const entry = { snapshotId: record.snapshotId, originId: record.originId ?? record.envelope?.originId,
+        bytes: record.bytes, createdAt: record.createdAt, expiresAt: record.expiresAt,
+        state: match[2] ? 'claimed' : record.state, wraps: record.wraps };
+      const existing = byId.get(record.snapshotId);
+      if (!existing || (existing.state !== 'claimed' && entry.state === 'claimed')) byId.set(record.snapshotId, entry);
+    }
+    return [...byId.values()];
   }
 
   claim(snapshotId) {

@@ -74,6 +74,11 @@ test('claim survives a crash between link and unlink (EEXIST wins)', () => {
     // Simulate the crash window: both files exist, as after link but before unlink.
     writeFileSync(join(dir, 'account-transfer', 'queue', `${id}.claimed.json`), readFileSync(join(dir, 'account-transfer', 'queue', `${id}.json`), 'utf8'));
     assert.throws(() => queue.claim(id), error => error.code === 'ALREADY_CLAIMED');
+    // The listing shows one claimed record, not a duplicated pending pair.
+    const listed = queue.list(1000);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].state, 'claimed');
+    assert.equal(listed[0].snapshotId, id);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -209,28 +209,33 @@ export function createAccountTransfer({ device: injectedDevice = null } = {}) {
         // All-or-nothing: replay the saved state over whatever the attempt changed.
         const after = stateAfterApplyAttempt(savedState, setResults, removeResults);
         const undo = diffForApply(after, savedState);
+        let rollbackOk = true;
         for (const cookie of undo.toSet) {
-          try { await chrome.cookies.set(cookieSetDetails(origin, cookie)); } catch {}
+          try { await chrome.cookies.set(cookieSetDetails(origin, cookie)); } catch { rollbackOk = false; }
         }
         for (const cookie of undo.toRemove) {
           try { await chrome.cookies.remove({ name: cookie.name, url: origin + (cookie.path || '/'),
-            ...(cookie.domain?.startsWith('.') ? { domain: cookie.domain } : {}) }); } catch {}
+            ...(cookie.domain?.startsWith('.') ? { domain: cookie.domain } : {}),
+            ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}) }); } catch { rollbackOk = false; }
         }
         const savedAreas = savedState.origins?.[0] ?? {};
-        await writeStorageEntries(tab.tabId)({ set: {
+        const undoStorage = await writeStorageEntries(tab.tabId)({ set: {
           localStorage: (savedAreas.localStorage ?? []).map(entry => [entry.name, entry.value]),
           sessionStorage: (savedAreas.sessionStorage ?? []).map(entry => [entry.name, entry.value]) },
           remove: {
             localStorage: storageSet.localStorage.map(([name]) => name).filter(name => !(savedAreas.localStorage ?? []).some(entry => entry.name === name)),
-            sessionStorage: storageSet.sessionStorage.map(([name]) => name).filter(name => !(savedAreas.sessionStorage ?? []).some(entry => entry.name === name)) } }).catch(() => {});
-        await chrome.storage.local.remove(ROLLBACK_PREFIX + summary.originId).catch(() => {});
+            sessionStorage: storageSet.sessionStorage.map(([name]) => name).filter(name => !(savedAreas.sessionStorage ?? []).some(entry => entry.name === name)) } }).catch(() => null);
+        if (undoStorage !== true) rollbackOk = false;
         await chrome.tabs.reload(tab.tabId).catch(() => {});
-        return { dryRun: false, applied: false, status: 'rolled_back', rollbackStored: false, failedCookies, ...summary };
+        // Only a proven-complete rollback may discard the saved copy; otherwise
+        // the backup stays so the origin can still be recovered from it.
+        if (rollbackOk) await chrome.storage.local.remove(ROLLBACK_PREFIX + summary.originId).catch(() => {});
+        return { dryRun: false, applied: false, status: rollbackOk ? 'rolled_back' : 'rollback_incomplete',
+          rollbackStored: true, rollbackOk, failedCookies, ...summary };
       }
-      // Success: the saved copy is no longer needed.
-      await chrome.storage.local.remove(ROLLBACK_PREFIX + summary.originId).catch(() => {});
       return { dryRun: false, applied: true, status: 'applied', rollbackStored: true, failedCookies: [], ...summary };
     }
-    fail('UNKNOWN_OPERATION', 'Unknown account transfer operation: ' + command.operation);  }
+    fail('UNKNOWN_OPERATION', 'Unknown account transfer operation: ' + command.operation);
+  }
   return { run, OPERATIONS: ACCOUNT_OPERATIONS };
 }
