@@ -98,8 +98,10 @@ export class AccountQueue {
 
   list(now) {
     this.purge(now);
-    return readdirSync(this.queueDir).filter(name => name.endsWith('.json')).map(name => {
-      const record = this.readRecord(name.replace(/\.claimed\.json$|\.json$/, ''));
+    return readdirSync(this.queueDir).map(name => {
+      const match = name.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(\.claimed)?\.json$/);
+      if (!match) return null; // strays in the queue directory are ignored, not fatal
+      const record = this.readRecord(match[1]);
       return record ? { snapshotId: record.snapshotId, originId: record.originId ?? record.envelope?.originId,
         bytes: record.bytes, createdAt: record.createdAt, expiresAt: record.expiresAt, state: record.state, wraps: record.wraps } : null;
     }).filter(Boolean);

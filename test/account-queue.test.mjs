@@ -94,6 +94,9 @@ test('malformed snapshot ids are rejected before any filesystem access', () => {
     assert.throws(() => queue.saveEnvelope({ envelope: envelopeFor('../evil'), bytes: 1 }),
       error => error.code === 'INVALID_SNAPSHOT_ID');
     assert.deepEqual(before(), []);
+    // A stray non-UUID file in the queue directory is ignored by list(), not fatal.
+    writeFileSync(join(dir, 'account-transfer', 'queue', 'notes.json'), '{}');
+    assert.deepEqual(queue.list(1000), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
