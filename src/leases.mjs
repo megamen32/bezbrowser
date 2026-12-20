@@ -3,6 +3,8 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { bindingState, bindDecision, claimGuard } from './tab-routes.mjs';
+import { LeaseHistory } from './lease-history-store.mjs';
+import { shouldRecordExpiry, tabKey } from './lease-history.mjs';
 
 export class BrowserError extends Error {
   constructor(code, message, details = {}) {
@@ -16,11 +18,12 @@ const tokenEqual = (a, b) => typeof a === 'string' && typeof b === 'string' &&
 export const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
 
 export class LeaseStore {
-  constructor(stateDir, { now = Date.now, ttlMs = DEFAULT_LEASE_TTL_MS } = {}) {
+  constructor(stateDir, { now = Date.now, ttlMs = DEFAULT_LEASE_TTL_MS, history } = {}) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000) fail('INVALID_TTL', 'ttlMs must be an integer of at least 1000 milliseconds.');
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.now = now;
     this.ttlMs = ttlMs;
+    this.history = history ?? new LeaseHistory(stateDir);
     this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS leases (
@@ -43,6 +46,16 @@ export class LeaseStore {
       this.db.exec('ALTER TABLE leases ADD COLUMN origin TEXT');
     const error = JSON.stringify({ code: 'OUTCOME_UNKNOWN', message: 'Server restarted after dispatch; inspect the browser before retrying.', details: { outcomeUnknown: true } });
     this.db.prepare("UPDATE commands SET status='unknown',updated_at=?,error_json=? WHERE status='sent'").run(now(), error);
+  }
+
+  // Journal writes never throw (LeaseHistory fails open), so they cannot break a lease operation.
+  journal(event, lease, holder, origin) {
+    this.history.record({ event, lease, now: this.now(), holder, origin });
+  }
+
+  journalExpiry(row) {
+    const last = this.history.index.get(tabKey(row.browser_id, row.tab_id))?.last;
+    if (shouldRecordExpiry(last, row, this.now())) this.journal('expire', this.publicLease(row), row.principal, row.origin);
   }
 
   transaction(fn) {
@@ -118,7 +131,10 @@ export class LeaseStore {
         expires_at=excluded.expires_at,ttl_ms=excluded.ttl_ms,origin=excluded.origin`).run(
         next.browser_id, next.tab_id, next.lease_id, next.fence, next.principal,
         next.owner_label, next.expires_at, next.ttl_ms, next.origin);
-      return this.publicLease(next);
+      if (current) this.journalExpiry(current);
+      const granted = this.publicLease(next);
+      this.journal('acquire', granted, principal, origin);
+      return granted;
     });
   }
 
@@ -145,6 +161,7 @@ export class LeaseStore {
       current.expires_at = 0; current.fence++;
       this.db.prepare('UPDATE leases SET expires_at=0,fence=? WHERE browser_id=? AND tab_id=?')
         .run(current.fence, browserId, tabId);
+      this.journal('release', this.publicLease(current), principal, current.origin);
       return this.publicLease(current);
     });
   }
@@ -152,19 +169,31 @@ export class LeaseStore {
   revokeTab(browserId, tabId) {
     const current = this.row(browserId, tabId);
     if (!current) return null;
+    const wasActive = current.expires_at > this.now();
     this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE browser_id=? AND tab_id=?').run(browserId, tabId);
-    return this.publicLease(this.row(browserId, tabId));
+    const revoked = this.publicLease(this.row(browserId, tabId));
+    if (wasActive) this.journal('revoke', revoked, current.principal, current.origin);
+    return revoked;
   }
 
   revokeBrowser(browserId) {
+    const rows = browserId ? this.db.prepare('SELECT * FROM leases WHERE browser_id=? AND expires_at>?').all(browserId, this.now())
+      : this.db.prepare('SELECT * FROM leases WHERE expires_at>?').all(this.now());
     if (browserId) this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE browser_id=? AND expires_at>0').run(browserId);
     else this.db.prepare('UPDATE leases SET expires_at=0,fence=fence+1 WHERE expires_at>0').run();
+    for (const row of rows) this.journal('revoke', this.publicLease({ ...row, fence: row.fence + 1, expires_at: 0 }), row.principal, row.origin);
   }
 
   list(browserId) {
     const rows = browserId ? this.db.prepare('SELECT * FROM leases WHERE browser_id=?').all(browserId)
       : this.db.prepare('SELECT * FROM leases').all();
     return rows.filter(row => row.expires_at > this.now()).map(row => this.publicLease(row, false));
+  }
+
+  /** The live lease with this id, or null. */
+  byLeaseId(leaseId) {
+    const row = this.db.prepare('SELECT * FROM leases WHERE lease_id=? AND expires_at>?').get(leaseId, this.now());
+    return row ?? null;
   }
 
   owned(browserId, tabId, principal) {

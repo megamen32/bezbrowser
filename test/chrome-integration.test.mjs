@@ -155,8 +155,14 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     const readA=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#value").value'})).structuredContent;
     const readB=(await call('browser_evaluate',{...argsB,expression:'document.querySelector("#value").value'},'agent-b')).structuredContent;
     assert.ok(JSON.stringify(readA).includes('value-a'),JSON.stringify(readA));assert.ok(JSON.stringify(readB).includes('value-b'),JSON.stringify(readB));
-    const denied=await rpc('tools/call',{name:'browser_evaluate',arguments:{browserId,...argsA,expression:'1'}},'agent-b');
-    assert.equal(denied.isError,true);assert.match(JSON.stringify(denied),/LEASE_REQUIRED/);
+    const shared=await call('browser_evaluate',{...argsA,expression:'document.querySelector("#value").value'},'agent-b');
+    assert.deepEqual(shared.structuredContent,readA);
+    await call('browser_evaluate',{...argsA,expression:`document.body.insertAdjacentHTML('beforeend','<fieldset disabled><button id="blocked">Blocked</button><input id="locked"></fieldset>');true`});
+    for (const [name,input] of [['browser_click',{selector:'#blocked'}],['browser_type',{selector:'#locked',text:'ignored'}]]) {
+      const result=await rpc('tools/call',{name,arguments:{browserId,...argsA,...input}},'agent-a');
+      assert.equal(result.isError,true,name);
+      assert.match(JSON.stringify(result),/disabled/i);
+    }
     await call('browser_click',{...argsA,selector:'#go'});
     const clicked=(await call('browser_evaluate',{...argsA,expression:'document.body.dataset.clicked'})).structuredContent;
     assert.ok(JSON.stringify(clicked).includes('yes'));
@@ -174,6 +180,8 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     assert.equal(selection.source,'document');
     const snapshot=(await call('browser_snapshot',argsA)).structuredContent;
     assert.ok(snapshot.nodes.some(node=>node.name==='Selected fixture text'));
+    assert.ok(snapshot.nodes.some(node=>node.name==='Blocked' && node.properties?.some(p=>p.name==='disabled' && p.value==='true')));
+    if(process.env.BEZBROWSER_ACTIONS_ONLY) return;
     const scroll=(await call('browser_scroll',{...argsA,selector:'#attention'})).structuredContent;
     assert.equal(scroll.inViewport,true);
     const highlighted=(await call('browser_highlight',{...argsA,selector:'#attention',durationMs:1000})).structuredContent;
@@ -191,8 +199,7 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     await call('browser_evaluate',{...argsA,expression:`(() => {const el=document.querySelector('#value');el.type='password';el.focus();el.select()})()`});
     assert.equal((await call('browser_selection',argsA)).structuredContent.text,'');
     for (const [name,extra] of [['browser_highlight',{selector:'#attention'}],['browser_scroll',{selector:'#attention'}],['browser_selection',{}]]) {
-      const foreign=await rpc('tools/call',{name,arguments:{browserId,...argsA,...extra}},'agent-b');
-      assert.equal(foreign.isError,true); assert.match(JSON.stringify(foreign),/LEASE_REQUIRED/);
+      await call(name,{...argsA,...extra},'agent-b');
     }
     const missing=await rpc('tools/call',{name:'browser_scroll',arguments:{browserId,...argsA,selector:'#nonexistent'}});
     assert.equal(missing.isError,true); assert.match(JSON.stringify(missing),/Selector did not match/);

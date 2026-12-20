@@ -1,0 +1,197 @@
+mod protocol;
+mod receipts;
+mod tabs;
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use subtle::ConstantTimeEq;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Config {
+    host: String,
+    port: u16,
+    bearer_token: String,
+    device_key: String,
+    state_dir: String,
+    version: Option<u8>,
+}
+impl Config {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.host == "127.0.0.1" && self.version.unwrap_or(1) == 1,
+            "prototype supports local v1 configurations only"
+        );
+        ensure!(
+            self.bearer_token.len() >= 32 && !self.bearer_token.contains(char::is_whitespace),
+            "invalid bearer token"
+        );
+        ensure!(
+            self.device_key.len() == 64 && self.device_key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid device key"
+        );
+        ensure!(!self.state_dir.is_empty(), "missing state directory");
+        Ok(())
+    }
+}
+struct App {
+    receipts: receipts::Store,
+    bridge: bezbrowser_bridge::Bridge,
+    leases: std::sync::Mutex<tabs::Leases>,
+    port: u16,
+    auth: String,
+    catalog: Value,
+}
+
+fn boundary(headers: &HeaderMap, port: u16) -> bool {
+    let allowed = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    headers.get_all(header::HOST).iter().count() == 1
+        && allowed.iter().any(|h| headers[header::HOST] == h.as_str())
+        && headers
+            .get_all(header::ORIGIN)
+            .iter()
+            .all(|v| allowed.iter().any(|h| v == format!("http://{h}").as_str()))
+}
+async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if !boundary(h, app.port) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Host or Origin not allowed"})),
+        )
+            .into_response();
+    }
+    if req.uri().path() != "/mcp" {
+        return next.run(req).await;
+    }
+    let mut auth = h.get_all(header::AUTHORIZATION).iter();
+    if !auth
+        .next()
+        .is_some_and(|v| bool::from(v.as_bytes().ct_eq(app.auth.as_bytes())))
+        || auth.next().is_some()
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                (header::WWW_AUTHENTICATE, "Bearer realm=\"bezbrowser\""),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Json(json!({"error":"Valid bearer token required"})),
+        )
+            .into_response();
+    }
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"ok":true,"service":protocol::NAME,"version":app.catalog["version"]}))
+}
+async fn rpc(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    let client = headers
+        .get("x-bezbrowser-client-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("default");
+    let mut peers = app.bridge.list().await;
+    let catalog = tabs::catalog(&app.catalog, &mut peers);
+    let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
+        tabs::execute(&app, client, &request["params"], &catalog, peers).await
+    } else {
+        None
+    };
+    match protocol::reply(&request, &catalog, browser_result) {
+        Some(v) => Json(v).into_response(),
+        None => Response::builder().status(202).body(Body::empty()).unwrap(),
+    }
+}
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    ensure!(
+        args.len() == 3 && args[0] == "serve" && args[1] == "--config",
+        "expected serve --config PATH"
+    );
+    let file = fs::File::open(&args[2])?;
+    ensure!(
+        file.metadata()?.permissions().mode() & 0o077 == 0,
+        "config must be private"
+    );
+    let config: Config = serde_json::from_reader(file).context("invalid config")?;
+    config.validate()?;
+    let socket = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
+    let port = socket.local_addr()?.port();
+    let app = Arc::new(App {
+        receipts: receipts::Store::open(&config.state_dir)?,
+        bridge: bezbrowser_bridge::Bridge::new(config.device_key),
+        leases: Default::default(),
+        port,
+        auth: format!("Bearer {}", config.bearer_token),
+        catalog: serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json")))?,
+    });
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/mcp", post(rpc))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app.clone())
+        .merge(app.bridge.clone().router());
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    eprintln!("[bezbrowser] Listening on 127.0.0.1:{port}; MCP /mcp");
+    axum::serve(socket, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_local_requests() {
+        for (host, origin, ok) in [
+            ("localhost:9", "http://127.0.0.1:9", true),
+            ("localhost:8", "http://localhost:9", false),
+            ("localhost:9", "https://foreign.invalid", false),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            h.insert(header::ORIGIN, origin.parse().unwrap());
+            assert_eq!(boundary(&h, 9), ok)
+        }
+    }
+    #[test]
+    fn local_config_only() {
+        let mut c = Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            bearer_token: "x".repeat(32),
+            device_key: "a".repeat(64),
+            state_dir: "state".into(),
+            version: None,
+        };
+        assert!(c.validate().is_ok());
+        c.host = "0.0.0.0".into();
+        assert!(c.validate().is_err());
+    }
+}

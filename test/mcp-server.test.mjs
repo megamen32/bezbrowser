@@ -133,8 +133,8 @@ test('full MCP to authenticated WebSocket executes owned tabs and returns image 
   const claimed = await alice.callTool({ name: 'browser_tab_claim', arguments: { tabId: 1 } });
   const lease = claimed.structuredContent;
   assert.ok(lease.leaseId, JSON.stringify(claimed));
-  const foreign = await bob.callTool({ name: 'browser_evaluate', arguments: { tabId: 1, leaseId: lease.leaseId, expression: '1+1' } });
-  assert.equal(foreign.isError, true);
+  const shared = await bob.callTool({ name: 'browser_evaluate', arguments: { tabId: 1, expression: '1+1' } });
+  assert.deepEqual(shared.structuredContent, { value: 42 });
   const evaluation = await alice.callTool({ name: 'browser_evaluate', arguments: { tabId: 1, leaseId: lease.leaseId, expression: '1+1' } });
   assert.deepEqual(evaluation.structuredContent, { value: 42 });
   const screenshot = await alice.callTool({ name: 'browser_screenshot', arguments: { tabId: 1, leaseId: lease.leaseId } });

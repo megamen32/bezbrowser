@@ -13,6 +13,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: cargo fmt --manifest-path rust-server/Cargo.toml --check
+      - run: cargo test --manifest-path rust-server/Cargo.toml --locked
+      - run: cargo build --manifest-path rust-server/Cargo.toml --locked
+      - run: cargo test --manifest-path rust-server/bridge/Cargo.toml --locked
+      - run: cargo build --manifest-path rust-server/bridge/Cargo.toml --locked --example contract
+      - run: RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract" node --test test/bridge-contract.test.mjs
+      - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
+
   test-and-package:
     name: Node 24 tests and package
     runs-on: ubuntu-24.04
@@ -52,6 +69,11 @@ jobs:
           }
           node --test test/features-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-resource-test.log" 2>&1 || {
             echo 'Isolated browser resource acceptance failed.'
+            exit 1
+          }
+          node --test test/page-scripts-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" 2>&1 || {
+            echo 'Isolated browser MAIN-world page-script acceptance failed:'
+            grep -E 'error:|page-scripts-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" | head -5 || true
             exit 1
           }
 

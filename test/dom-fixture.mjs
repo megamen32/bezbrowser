@@ -120,7 +120,15 @@ export async function domFixture() {
     return { origin,crossOrigin,run,command,automation,connection,calls,held,evaluate,goto,
       setFrameCheck(check) {host.checkFrame=check;},
       failAfterInput(predicate) { fault=predicate; },
-      async html(html) { await goto();await evaluate(`document.body.innerHTML=${JSON.stringify(html)}`); },
+      async html(html) {
+        await goto();
+        // The parent is already complete when innerHTML starts the child navigations.
+        await evaluate(`(() => {
+          document.body.innerHTML=${JSON.stringify(html)};
+          return Promise.all([...document.querySelectorAll('iframe[src]')].map(frame=>
+            new Promise(resolve=>frame.addEventListener('load',()=>resolve(true),{once:true}))));
+        })()`);
+      },
       close,
     };
   } catch (error) {

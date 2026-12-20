@@ -1,0 +1,7 @@
+# BezBrowser browser core
+
+Edit `src/**/*.ts` and `src/**/*.mts`. The JavaScript in `extension/`, `src/` marked generated and the single classic script in `v1/` are build products. Keep decisions pure, pass observations in, and execute effects at the boundary. The standalone host contract and example are in [v1](v1/README.md).
+
+Run `npm ci --ignore-scripts`, `npm run build:core`, then `npm test` at repository root. The build checks formatted sources (600 lines maximum per handwritten file), strict types, optional fields, indexed access and exhaustive returns before writing output. Tests first verify every generated file against a fresh compilation. Format with `npx prettier --write --print-width 110 --single-quote packages/browser-core/src`. No compiler or Node runtime is shipped to the page.
+
+For DOMBrowser, run `node scripts/context-extension.mjs /absolute/new-directory` after the build. This creates a separate split-incognito MV3 package. Only the owning browser process calls the worker, using the browser context and exact target. No URL matching or shared storage credentials. The isolated script uses the same document, target and receipt engine as Embedded and routes native input through the extension executor. The worker does not emulate focus (Chrome must still freeze pages during storage transfers). The host handles navigation, tabs and cross-document retries. Use navigation only on a host-authorized tab. A lost action response is not a request to dispatch again.

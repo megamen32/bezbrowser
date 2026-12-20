@@ -353,6 +353,25 @@ async function profileDisplayName(binding) {
   return name || binding.identity.directory;
 }
 
+async function readDeveloperMode(binding) {
+  const { developerModeValue } = await import('./lib/extension-linux-ui-policy.mjs');
+  const documents = await Promise.all(['Preferences', 'Secure Preferences'].map(name => readJson(path.join(binding.profilePath, name), {})));
+  return developerModeValue(documents);
+}
+
+async function installOnLinuxDesktop(binding, prepared, beforeInstall) {
+  const { withLinuxExtensionInstall, nativeLinuxApi } = await import('./extension-worker-linux-ui.mjs');
+  const { linuxUiSupport } = await import('./lib/extension-linux-ui-policy.mjs');
+  const api = { ...nativeLinuxApi, processes: async () => (await currentProcesses(binding)).processes,
+    support: async () => linuxUiSupport({ platform: process.platform, family: binding.browser.family,
+      display: process.env.DISPLAY, tools: await nativeLinuxApi.desktop().tools() }) };
+  return withLinuxExtensionInstall({ extensionId: prepared.extensionId, directory: prepared.directory, executable: binding.executable,
+    profileName: await profileDisplayName(binding), launch: ['--user-data-dir=' + binding.userDataDir, '--profile-directory=' + binding.identity.directory, '--new-window', ...binding.launchArgs, 'about:blank'],
+    developerMode: await readDeveloperMode(binding), beforeInstall,
+    readEntry: async extensionId => (await readNativeExtensions(binding)).find(entry => entry.extensionId === extensionId),
+    readDeveloperMode: () => readDeveloperMode(binding) }, api);
+}
+
 async function verifyRunning(binding, journal, save) {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -626,15 +645,17 @@ async function updateFiles(request, binding, locations, journal, save, previous,
 }
 
 async function installFast(request, binding, locations, journal, save, previous, signal) {
-  assert(process.platform === 'darwin' && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
-    'Fast install currently requires a running macOS Google Chrome profile. Retry with lifecycle:"restart".');
+  const mac = process.platform === 'darwin', linux = process.platform === 'linux';
+  assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
+    'Fast install currently requires a running macOS or Linux Google Chrome profile. Retry with lifecycle:"restart".');
   const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
-  await checkMacConsoleSession(binding.identity.uid);
+  if (mac) await checkMacConsoleSession(binding.identity.uid);
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
     await save();
   };
-  if (!request.browserConnected) await connectProfile(binding, journal, save);
+  // Linux opens its own temporary window below, which also connects an offline profile.
+  if (!request.browserConnected && mac) await connectProfile(binding, journal, save);
   const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
   let parsed = parseExtensionSource(request.source);
   let extensionName;
@@ -652,6 +673,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   }
   journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
   if (parsed.kind === 'store') {
+    assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only. Retry with lifecycle:"restart".');
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
     const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
@@ -667,8 +689,8 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (previous && previous.extensionId === prepared.extensionId)
     throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
   journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
-  const ui = await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
-    directory: prepared.directory, mode: 'unpacked', beforeInstall });
+  const ui = mac ? await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
+    directory: prepared.directory, mode: 'unpacked', beforeInstall }) : await installOnLinuxDesktop(binding, prepared, beforeInstall);
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
     installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };

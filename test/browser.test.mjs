@@ -500,8 +500,8 @@ test('tab actions without leaseId reuse the caller lease or claim an unleased ta
   await f.service.callTool('browser_evaluate',{tabId:1,expression:'2'},{principal:'a'});
   assert.equal(f.service.store.owned('test-browser',1,'a').leaseId, owned.leaseId, 'the same lease is reused');
   await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,expression:'3'},{principal:'b'}),{code:'TAB_LEASED'});
-  await assert.rejects(f.service.callTool('browser_evaluate',{tabId:1,leaseId:'wrong',expression:'4'},{principal:'a'}),{code:'LEASE_REQUIRED'});
-  assert.equal(seen.length,2);
+  await f.service.callTool('browser_evaluate',{tabId:1,leaseId:'wrong',expression:'4'},{principal:'a'});
+  assert.equal(seen.length,3);
 });
 
 test('multi-tab event waits return independent outcomes and do not claim foreign leases', async t => {

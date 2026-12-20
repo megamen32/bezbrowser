@@ -4,6 +4,50 @@ One bezbrowser extension connects directly to one standalone bezbrowser-server-m
 
 The extension does not require a local bezbrowser server or a second extension. The optional native executor is a short-lived process on the browser's computer. It is used for installing or removing packages and for browser/profile lifecycle operations. It exposes no listening port.
 
+## Quick reference: which call works where
+
+`browser_extensions` is the tool. Every mutating call takes a stable `requestId`, and `profileId` comes
+from `browser_profiles` `action:"list"`. "Restart" means the worker closes and reopens the whole Chrome
+of that user-data directory; "no restart" leaves Chrome, its windows and its tabs as they are.
+
+| Goal | Linux X11 | macOS | Source |
+| --- | --- | --- | --- |
+| Install into a profile without a restart | `lifecycle:"ui"` | `lifecycle:"ui"` | unpacked directory, CRX or ZIP file |
+| Install a Chrome Web Store extension without a restart | restart only | `lifecycle:"ui"` | store ID or link |
+| Update bezbrowser itself in a registered profile without a restart | `update` | `update` | unpacked directory, ZIP or CRX |
+| Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
+| Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
+| Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
+
+On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
+extracted directory.
+
+Install an unpacked directory into a running Chrome:
+
+~~~json
+{"action":"install","profileId":"chrome-carevio","source":"/opt/packages/my-extension","lifecycle":"ui","requestId":"install-my-extension-001"}
+~~~
+
+On Linux X11 the profile `env` needs `DISPLAY` (and `XAUTHORITY` where the X server requires it) and the
+host needs `xdotool` and `xprop`; a Latin keyboard layout must be active. See
+[Linux X11 install without restart](#linux-x11-install-without-restart) below. On macOS the session must
+be unlocked.
+
+Move a registered bezbrowser to another release without a restart (the profile keeps its `bootstrap.json`
+and browser ID):
+
+~~~json
+{"action":"update","profileId":"chrome-carevio","extensionId":"mhomnhlegnokooemahgpeambkjdcjcni","source":"/opt/bezbrowser/current/extension","requestId":"bezbrowser-0.4.5-001"}
+~~~
+
+A directory that was loaded by hand is not managed yet. Read its pins with the worker's `adoption_probe`
+and admit it with `adopt_existing` once, as described under
+[Initial adoption of an existing Bezbrowser directory](#initial-adoption-of-an-existing-bezbrowser-directory).
+
+Without `lifecycle`, `install` uses the restart lifecycle. Read `verification.live` in the receipt: only
+`"verified"` was confirmed by the connected profile; `"pending"` waits for the bridge and is read again
+with `status` and the same `requestId`.
+
 ## Tools
 
 | Tool/action | Runs through | Purpose |
@@ -37,7 +81,7 @@ All operations are in the same MCP. Normal browser tools and extension list/get/
 With the macOS session unlocked and ordinary Google Chrome running, pass the browser host's unpacked directory, ZIP or CRX to `update`. This selects an extension-only reload. Chrome must expose its developer Reload control and macOS must allow the native helper to operate it. The manager verifies the physical profile, registered directory and extension ID before applying the update. A directory already registered with Chrome can be edited in place and passed as the source. Copying files from a different directory requires a manager-owned destination. Local bootstrap settings stay with the profile.
 
 ~~~json
-{"action":"update","profileId":"mac-main","extensionId":"gobhoocjlpfamhhjpnckaclmedbidoha","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
+{"action":"update","profileId":"mac-main","extensionId":"mhomnhlegnokooemahgpeambkjdcjcni","source":"/Users/me/Downloads/bezbrowser.zip","requestId":"file-rollout-001"}
 ~~~
 
 `native.changed` compares package contents even when the manifest version stays the same. The receipt includes SHA-256 fingerprints and Chrome's reload confirmation. When updating bezbrowser itself, live verification also checks the authenticated background worker's boot ID. `verification.live="pending"` means this last check has yet to succeed. Read `status` with the original child request ID after it reconnects to verify without reapplying files. The file path never falls back to restarting Chrome. To choose the previous browser-wide method explicitly, pass `"updateMode":"restart"`. Updates from the Web Store and HTTPS sources keep the previous lifecycle.
@@ -63,7 +107,7 @@ node /absolute/release/scripts/extension-worker.mjs < adoption-probe.json
 {
   "version": 1,
   "action": "adoption_probe",
-  "extensionId": "gobhoocjlpfamhhjpnckaclmedbidoha",
+  "extensionId": "mhomnhlegnokooemahgpeambkjdcjcni",
   "stateDir": "/Users/me/.local/share/bezbrowser/state/extension-management",
   "expectedPath": "/Users/me/Downloads/bezbrowser-0.4.0/extension",
   "profile": {
@@ -111,6 +155,21 @@ deleting the gate or issuing a replacement request. Adoption does not reconnect
 an offline bridge or replace the separate live runtime verification.
 
 Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. With `"lifecycle":"ui"`, local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Opted-in Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
+
+### Linux X11 install without restart
+
+On Linux with Google Chrome running in an X11 session, `"lifecycle":"ui"` loads an unpacked directory
+the way a user does, without closing Chrome or any of its other windows. The profile `env` must carry
+`DISPLAY` (and `XAUTHORITY` when the X server requires it), and `xdotool` and `xprop` must be installed
+on the browser host. The worker opens one temporary window in the exact profile, navigates it to
+`chrome://extensions`, uses the keyboard focus order of Chrome 152 (search field, Developer mode, Load
+unpacked), types the directory into the folder dialog and waits until the profile preferences hold the
+new registration. Each key is sent only after the window was rechecked as both active and focused, and
+the temporary window is closed at the end. A Web Search title, a window titled for another profile,
+another dialog or a missing registration stops the install with a definite error. Chrome Web Store
+installs through the UI remain macOS-only. Verified on 2026-12-14 with Google Chrome 152.0.7977.64 and
+xdg-desktop-portal-gtk on an isolated Xvfb display: a fresh profile and a profile with Developer mode
+already enabled were both installed with `attempts:1` and `nativeRegistration:"observed"`.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out

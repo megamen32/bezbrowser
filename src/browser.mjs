@@ -2,10 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
-import { parseRouteKey, bindingState, projectTab } from './tab-routes.mjs';
+import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
-import { PageScriptStore, scriptsFrameSupported } from './page-scripts.mjs';
+import { PageScriptStore, scriptsFrameSupported, understandsScriptScope } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -28,12 +28,8 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-const focusExpression = selector => `(() => {
-  const el = document.querySelector(${JSON.stringify(selector)});
-  if (!el) throw new Error('Selector did not match an element');
-  el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); el.focus();
-  return true;
-})()`;
+import {attentionExpression,focusExpression,submit,typeAndSubmit} from '../extension/tab-tools.js';
+export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
 // Login fields are tagged so later steps address them by a stable selector.
 // The page reports only whether a field holds a value, never the value.
@@ -69,41 +65,11 @@ export function multiEventWaitPlan(args) {
     fail('INVALID_ARGUMENT', 'Supply distinct tabs, cursors, event methods and a bounded wait.');
   return args.tabs.map(tab=>({...tab,browserId:args.browserId,methods:args.methods,domains:args.domains,waitMs,timeoutMs:waitMs+1000}));
 }
-export function submissionConfirmationPlan(selector, text, before, timeoutMs = 3000) {
-  if (!selector) return null;
-  if (!Number.isSafeInteger(before) || before < 0)
-    fail('CONFIRMATION_BASELINE_UNAVAILABLE', 'Cannot establish the page confirmation baseline; submission was not attempted.', { dispatched: false });
-  return `new Promise(resolve => { const end=Date.now()+${timeoutMs}; const check=()=>{ const items=[...document.querySelectorAll(${JSON.stringify(selector)})]; if(items.length>${before} && items.slice(${before}).some(el=>el.textContent.includes(${JSON.stringify(text)}))) return resolve(true); if(Date.now()>=end)return resolve(false); setTimeout(check,50); }; check(); })`;
-}
 const LOGIN_STATE = `(() => {
   const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
   const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
   return { username: state(document.querySelector('${USER_FIELD}')), password: state(document.querySelector('${PASS_FIELD}')) };
 })()`;
-// Chrome's CDP Enter keyDown carries no text, so it never triggers implicit form
-// submission. A field inside a form is submitted with a trusted click on its submit
-// button (or requestSubmit); a field outside a form gets Enter, which editors handle.
-const SUBMIT_FIELD = '[data-bezbrowser-submit]';
-const submitLocateExpression = fieldSelector => `(() => {
-  for (const el of document.querySelectorAll('[data-bezbrowser-submit]')) el.removeAttribute('data-bezbrowser-submit');
-  const field = ${fieldSelector === null ? 'document.activeElement' : `document.querySelector(${JSON.stringify(fieldSelector)})`};
-  const form = field?.form ?? field?.closest?.('form');
-  if (!form) return 'key';
-  const button = [...form.querySelectorAll('button:not([type]), button[type=submit], input[type=submit], input[type=image]')]
-    .find(el => !el.disabled && el.getClientRects().length > 0);
-  if (button) { button.setAttribute('data-bezbrowser-submit', ''); return 'click'; }
-  form.requestSubmit();
-  return 'form';
-})()`;
-async function submit(step, fieldSelector = null) {
-  const how = evaluated(await step('evaluate', { expression: submitLocateExpression(fieldSelector), awaitPromise: false }));
-  if (how === 'click') await step('click', { selector: SUBMIT_FIELD });
-  else if (how === 'key') {
-    if (fieldSelector !== null) await step('evaluate', { expression: focusExpression(fieldSelector), awaitPromise: false });
-    await step('key', { key: 'Enter' });
-  }
-  return how;
-}
 
 const PAUSE = ms => ({ expression: `new Promise(resolve => setTimeout(() => resolve(true), ${ms}))`, awaitPromise: true });
 const fieldFilled = field => field?.filled === true;
@@ -166,12 +132,43 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   const sessionTabs = new Map();
   const scripts = new PageScriptStore(stateDir);
   const accounts = createAccountTools({ bridge, stateDir, requestTimeoutMs });
-  const delivered = new Map();
+  const delivered = new Map(); const ackWaiters = new Set();
+  const leaseLive = scope => store.byLeaseId(scope.leaseId)?.tab_id === scope.tabId;
   function syncScripts(connection) {
     if (!scriptsFrameSupported(connection)) return;
     const revision = scripts.revision();
     bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
-      scripts: scripts.forBrowser(connection) });
+      scripts: scripts.forBrowser(connection, leaseLive) });
+  }
+  function resolveScope(requested, args, context) {
+    if (!requested.leaseId) return { browserId: bridge.resolve(args.browserId).browserId, tabId: requested.tabId };
+    const row = store.byLeaseId(requested.leaseId);
+    if (!row || row.principal !== caller(context)) fail('LEASE_REQUIRED', 'scope.leaseId must name a live lease you hold.');
+    return { leaseId: row.lease_id, browserId: row.browser_id, tabId: row.tab_id };
+  }
+  const scriptAck = (browserId, revision, timeoutMs) => new Promise((resolve, reject) => {
+    const done = () => delivered.get(browserId)?.revision >= revision;
+    if (done()) return resolve();
+    const waiter = () => { if (!done()) return; clearTimeout(timer); ackWaiters.delete(waiter); resolve(); };
+    const timer = setTimeout(() => { ackWaiters.delete(waiter);
+      reject(new BrowserError('SCRIPT_SYNC_TIMEOUT', 'The extension did not confirm the script yet; it applies on the next action in the tab.')); }, timeoutMs);
+    ackWaiters.add(waiter);
+  });
+  // A lease-scoped script is installed in its tab right away: wait until the extension holds the
+  // new revision, then run a no-op in the tab, which attaches it and applies the CDP-path scripts.
+  // Failure here is reported, never thrown: the script stays saved and applies on the next action.
+  async function armScript({ script, revision }, context) {
+    if (!script.scope?.leaseId || !script.enabled) return {};
+    try {
+      if (!understandsScriptScope(bridge.resolve(script.scope.browserId))) return { armed: false, armError: { code: 'EXTENSION_TOO_OLD',
+        message: 'This browser runs a bezbrowser extension older than 0.7.0; it receives the script once it updates.' } };
+      await scriptAck(script.scope.browserId, revision, 5000);
+      await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId: script.scope.leaseId },
+        context, 'script.run', { code: 'true', script: 'arm' });
+      if (scripts.revision() !== revision) return { armed: false, armError: { code: 'SCRIPT_CHANGED',
+        message: 'Scripts changed while arming; the latest save reports its own armed state.' } };
+      return { armed: true };
+    } catch (error) { return { armed: false, armError: { code: error.code ?? 'ARM_FAILED', message: error.message } }; }
   }
   bridge.on('connected', connection => syncScripts(connection));
   function publishLease(connection, lease, session) {
@@ -244,8 +241,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       }
     }
     if (event.event === 'script') scripts.appendEvent(event);
-    if (event.event === 'scripts.synced') delivered.set(event.browserId, { browserId: event.browserId,
+    if (event.event === 'scripts.synced') { delivered.set(event.browserId, { browserId: event.browserId,
       revision: event.data?.revision, scripts: event.data?.scripts ?? [], userScripts: event.data?.userScripts });
+      for (const waiter of [...ackWaiters]) waiter(); }
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -346,11 +344,17 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
 
   // A tab action needs a lease. An explicit leaseId is checked as before; without one,
   // the caller's own live lease is used, or an unleased tab is claimed for the caller.
+  // Client labels coordinate agents using one credential; they are not access boundaries.
+  function sameCredential(a,b) { return a.split('/client:')[0] === b.split('/client:')[0]; }
+
   async function leaseFor(connection, args, context) {
     const principal = caller(context);
-    const explicit = typeof args.leaseId === 'string' && args.leaseId ? args.leaseId : undefined;
-    const leaseId = explicit ?? store.owned(connection.browserId, args.tabId, principal)?.leaseId;
-    if (leaseId) return store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId, principal });
+    const row = store.row(connection.browserId, args.tabId);
+    if (row && row.expires_at > store.now()) {
+      if (sameCredential(row.principal, principal))
+        return store.check({ browserId: connection.browserId, tabId: args.tabId, leaseId: row.lease_id, principal: row.principal });
+      if (args.leaseId) fail('LEASE_REQUIRED', 'This tab belongs to another credential.');
+    }
     const result = await bridge.command({ browserId: connection.browserId, operation: 'tabs.list', args: {}, recordReceipt: false });
     if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'The browser changed while claiming its tab. Inspect again.');
     if (context.signal?.aborted) fail('ABORTED', 'Cancelled before acquiring the tab lease.', { dispatched: false });
@@ -420,7 +424,10 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     name = aliases[name] || name;
     if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
     if (name === 'browser_script_save') {
-      const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
+      const { browserId: _browser, ...input } = args;
+      const result = scripts.save(input, { resolveScope: requested => resolveScope(requested, args, context) });
+      for (const connection of bridge.list()) syncScripts(connection);
+      return { ...result, ...await armScript(result, context) };
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
       deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));
@@ -567,7 +574,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (Date.now() >= deadline) fail('PROFILE_BUSY', 'The claim deadline expired before acquiring the tab lease.', {
           dispatched: false, browserId: connection.browserId, tabId: args.tabId,
         });
-        const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
+        const current = store.row(connection.browserId,args.tabId);
+        const reuse = !args.expectedRoute && current && sameCredential(current.principal,caller(context));
+        const lease = store.acquire({ ...args, force: args.force || Boolean(reuse), browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
           ...(args.expectedRoute ? { snapshot: routeSnapshot(connection.browserId, tab) } : {}) });
         const session = tabSession(args, context, context.requestId ?? randomUUID());
         const sessionId=publishLease(connection,lease,session);
@@ -587,6 +596,12 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       return store.bindRoute({ snapshot, principal: caller(context), routeKey: args.routeKey, leaseId: args.leaseId });
     }, { signal: context.signal });
 
+    if (name === 'browser_tab_history') {
+      const browserId = args.browserId ?? (bridge.list().length === 1 ? bridge.list()[0].browserId : undefined);
+      if (args.tabId === undefined) return { tabs: store.history.list(browserId) };
+      if (!browserId) fail('BROWSER_REQUIRED', 'browserId is required when several browsers or none are connected.');
+      return store.history.tab(browserId, args.tabId);
+    }
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
       tabSessions.get(connection.browserId)?.delete(lease.tabId);
@@ -642,7 +657,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (replay && (!owned || current?.fence !== owned.fence || current.session.sessionGroup.id !== sessionGroup.id)) {
           fail('LEASE_LOST', 'This tab was previously created and its lease has ended or changed. Claim it explicitly to resume.', { tabId });
         }
-        const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs, origin: tabOrigin(result.url) });
+        const lease = owned ?? store.acquire({ browserId: connection.browserId, tabId, principal: caller(context), owner: args.owner, ttlMs: args.ttlMs, origin: createdTabOrigin(args.url, result.url) });
         const priorTab=sessionTabs.get(`${connection.browserId}:${tabId}`);
         const activeSession = publishLease(connection, lease, { sessionId, sessionGroup });
         sessionTabs.set(`${connection.browserId}:${tabId}`,{browserId:connection.browserId,tabId,principal:caller(context),sessionId:activeSession,created:true,status:replay&&priorTab?.status?priorTab.status:'temporary'});
@@ -665,34 +680,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     }
     // UI attention tools reuse the existing leased evaluate operation. No extension upgrade is needed.
     if (['browser_highlight', 'browser_scroll', 'browser_selection'].includes(name)) {
-      let expression;
-      if (name === 'browser_selection') {
-        expression = `(() => {
-          const el = document.activeElement;
-          const isInput = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
-          if (isInput && el.type === 'password') return { text: '', source: 'none', truncated: false };
-          const input = isInput && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number';
-          const text = input ? el.value.slice(el.selectionStart, el.selectionEnd) : (getSelection()?.toString() ?? '');
-          return { text: text.slice(0, 16384), source: text ? (input ? 'input' : 'document') : 'none', truncated: text.length > 16384 };
-        })()`;
-      } else {
-        if (typeof args.selector !== 'string' || !args.selector.trim()) fail('INVALID_SELECTOR', 'Supply a CSS selector.');
-        const duration = args.durationMs ?? 3000;
-        if (name === 'browser_highlight' && (!Number.isInteger(duration) || duration < 100 || duration > 10000))
-          fail('INVALID_DURATION', 'durationMs must be an integer between 100 and 10000.');
-        const action = name === 'browser_scroll'
-          ? "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
-          : `el.animate([{outline:'3px solid #a855f7',outlineOffset:'3px'},{outline:'3px solid #a855f7',outlineOffset:'3px'}], {duration:${duration},fill:'none'});`;
-        expression = `(() => {
-          const el = document.querySelector(${JSON.stringify(args.selector)});
-          if (!el) throw new Error('Selector did not match an element');
-          if (!el.getClientRects().length) throw new Error('Element has no rendered box');
-          ${action}
-          const r = el.getBoundingClientRect();
-          return { x: r.x, y: r.y, width: r.width, height: r.height,
-            inViewport: r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight };
-        })()`;
-      }
+      const expression=attentionExpression(name,args);
       const result = await withLease(connection, args, context, 'evaluate', { expression, awaitPromise: false });
       return result.result.value;
     }
@@ -702,15 +690,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
       fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
-    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, async step => {
-      const count = args.confirmationSelector ? `document.querySelectorAll(${JSON.stringify(args.confirmationSelector)}).length` : null;
-      const before = count ? evaluated(await step('evaluate', { expression: count, awaitPromise: false })) : null;
-      const expression = submissionConfirmationPlan(args.confirmationSelector, args.text, before, 3000);
-      const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
-      const submitMethod = await submit(step, args.selector ?? null);
-      const submitted = expression ? evaluated(await step('evaluate', { expression, awaitPromise: true })) === true : false;
-      return { ...typed, submitAttempted: true, submitted, submitMethod };
-    });
+    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, step => typeAndSubmit(step,args));
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };

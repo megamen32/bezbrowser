@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRouteKey, bindingState, bindDecision, projectTab, claimGuard } from '../src/tab-routes.mjs';
+import { parseRouteKey, bindingState, bindDecision, projectTab, claimGuard, createdTabOrigin } from '../src/tab-routes.mjs';
 import { epochStep, createRouteEpochs } from '../extension/route-epochs.js';
 
 test('route keys accept only bounded opaque ASCII', () => {
@@ -114,4 +114,14 @@ test('binding, projection and conditional claim decisions', () => {
     [expected, snapshot, row, 'alice', null, { force: true }, 'invalid'],
     [expected, snapshot, row, 'alice', null, { leaseId: 'x' }, 'invalid'],
   ]) assert.equal(claimGuard(condition, snap, binding, principal, current, 10, options), result);
+});
+
+test('a created tab lease is bound to the requested origin until its navigation commits', () => {
+  assert.equal(createdTabOrigin('https://chatgpt.com/', ''), 'https://chatgpt.com');
+  assert.equal(createdTabOrigin('https://chatgpt.com/c/abc', ''), 'https://chatgpt.com');
+  assert.equal(createdTabOrigin('https://chatgpt.com/', 'https://chatgpt.com/c/abc'), 'https://chatgpt.com');
+  assert.equal(createdTabOrigin('https://a.example/', 'https://b.example/path'), 'https://b.example');
+  assert.equal(createdTabOrigin(undefined, ''), null);
+  assert.equal(createdTabOrigin('about:blank', ''), null);
+  assert.equal(createdTabOrigin('file:///tmp/x.html', ''), null);
 });

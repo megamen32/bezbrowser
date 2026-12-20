@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGptadminNativePolicy } from '../scripts/lib/gptadmin-native-policy.mjs';
 
-const ownExtensionId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const ownExtensionId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const policy = createGptadminNativePolicy({ ownExtensionId });
 const profile = { id: 'profile-one', browserId: 'browser-one', expectedHost: 'physical-host', expectedUid: 501, userDataDir: '/profiles', directory: 'Default' };
 const binding = { profile, stateDir: '/state' };

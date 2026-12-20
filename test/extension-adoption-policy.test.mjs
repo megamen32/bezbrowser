@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAdoptionPolicy, adoptionProfile } from '../scripts/lib/extension-adoption-policy.mjs';
 
-const bridgeId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const bridgeId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const policy = createAdoptionPolicy({ bridgeId, identifyExtension: key => key === 'own-key' ? bridgeId : 'foreign' });
 const request = { extensionId: bridgeId, expectedPath: '/installed/extension', action: 'adoption_probe' };
 const entry = { extensionId: bridgeId, installType: 'development', persistent: true, enabled: true, path: request.expectedPath, version: '0.4.0' };

@@ -2,6 +2,7 @@ import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
   serializeError, hmacProof, verifyHmacProof } from './common.js';
 import { createExecutor, RUNTIME_CODE_VERSION } from './executor.js';
 import { createPageScripts } from './page-scripts.js';
+import { tabTools } from './tab-tools.js';
 
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used. */
 export function createTransport({
@@ -98,6 +99,20 @@ export function createTransport({
     closeContext(context, 'PROTOCOL_ERROR', message);
   }
 
+  // Unpacked installs ship bootstrap.json; a policy-installed CRX cannot, so the same three values may come
+  // from chrome.storage.managed (enterprise policy 3rdparty/extensions/<id>). Credentials are never logged.
+  async function readBootstrapDocument() {
+    try {
+      const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
+      if (response.ok) return await response.json();
+    } catch { /* bootstrap.json is optional */ }
+    try {
+      const managed = await chrome.storage.managed?.get(null);
+      if (managed && typeof managed.serverUrl === 'string' && managed.serverUrl) return managed;
+    } catch { /* no managed policy */ }
+    return null;
+  }
+
   async function loadConfiguration({ refreshBootstrap = false } = {}) {
     const stored = await chrome.storage.local.get([
       'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision', 'explicitOptions',
@@ -108,22 +123,17 @@ export function createTransport({
     }
     browserId = writes.browserId ?? stored.browserId;
     if (refreshBootstrap && fetch && !stored.explicitOptions) {
-      try {
-        const response = await fetch(chrome.runtime.getURL('bootstrap.json'), { cache: 'no-store' });
-        if (response.ok) {
-          const document = await response.json();
-          const bootstrap = normalizeConfig(document);
-          const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
-            ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
-          // Repair stale managed bindings until the user explicitly saves options.
-          for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
-            if (bootstrap[key]) writes[key] = bootstrap[key];
-          }
-          writes.bootstrapRevision = revision;
-          writes.bootstrapInitialized = true;
+      const document = await readBootstrapDocument();
+      if (document) {
+        const bootstrap = normalizeConfig(document);
+        const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
+          ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
+        // Repair stale managed bindings until the user explicitly saves options.
+        for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
+          if (bootstrap[key]) writes[key] = bootstrap[key];
         }
-      } catch {
-        // bootstrap.json is optional. Credentials and file contents are never logged.
+        writes.bootstrapRevision = revision;
+        writes.bootstrapInitialized = true;
       }
     }
     if (Object.keys(writes).length) await chrome.storage.local.set(writes);
@@ -156,6 +166,7 @@ export function createTransport({
         `bezbrowser:v1:${message.nonce}:${browserId}:${bootId}`);
       send(context, { type: 'hello', protocol: PROTOCOL, browserId,
         browserLabel: config.browserLabel, bootId,
+        tabTools: Array.from(tabTools.values(), tool=>tool.schema),
         runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version, userScripts: pageScripts.status(), ...(routeEpochs ? { routeLabelsVersion: 1 } : {}), proof });
       return;
     }

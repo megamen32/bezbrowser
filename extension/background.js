@@ -4,10 +4,12 @@ import { listenForLeaseExpiry } from './session-expiry.js';
 import { RECONNECT_ALARM } from './common.js';
 import {installUserInterface} from './user-interface.js';
 import { createRouteEpochs } from './route-epochs.js';
+import { installUpdateCheck } from './update-check.js';
 
 const routeEpochs = createRouteEpochs(chrome);
 const transport = createTransport({ routeEpochs });
 installUserInterface({chrome,transport});
+installUpdateCheck({ chrome });
 listenForLeaseExpiry(chrome, tabId => reconcileLeaseTab(chrome, tabId));
 // The previous worker's socket and its server leases ended with that worker.
 // Finish its visual cleanup before this worker can receive fresh lease grants.
