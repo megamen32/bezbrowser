@@ -11,12 +11,13 @@
     <header><span class="mark">b</span><div><h1>bezbrowser</h1><p>Этот профиль Chrome и ваш MCP-сервер</p></div></header>
     <section class="connection" aria-live="polite">
       <span id="indicator" class="indicator"></span>
-      <div><strong id="state">Проверяем подключение</strong><p id="detail"></p></div>
+      <div><strong id="state">Проверяем подключение</strong><p id="detail"></p><p id="activeUrl" class="hint"></p></div>
     </section>
     <form id="settings">
-      <label for="serverUrl">Адрес сервера</label>
-      <input id="serverUrl" name="serverUrl" type="url" required spellcheck="false" placeholder="wss://browser.example.com/bridge">
-      <p class="hint">Для сервера на этом компьютере подходит ws://127.0.0.1:PORT/bridge.</p>
+      <label for="serverUrls">Адреса bridge (по одному на строку, первый — основной)</label>
+      <textarea id="serverUrls" name="serverUrls" rows="3" spellcheck="false" placeholder="wss://browser.example.com/bridge"></textarea>
+      <p id="urlWarnings" class="hint" role="status"></p>
+      <p class="hint">Если основной адрес недоступен, расширение переходит к следующему по порядку. Для сервера на этом компьютере подходит ws://127.0.0.1:PORT/bridge.</p>
       <label for="deviceKey">Ключ подключения</label>
       <input id="deviceKey" name="deviceKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из установки bezbrowser-server-mcp">
       <p id="keyHint" class="hint">Ключ хранится только в этом профиле Chrome.</p>
