@@ -5,6 +5,11 @@
       "title": "bezbrowser bridge URL",
       "type": "string"
     },
+    "serverUrls": {
+      "title": "bezbrowser bridge URLs (ordered failover list)",
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "deviceKey": {
       "title": "Device key",
       "type": "string"

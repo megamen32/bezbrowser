@@ -1,5 +1,6 @@
 import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
-  serializeError, hmacProof, verifyHmacProof } from './common.js';
+  serializeError, hmacProof, verifyHmacProof, chooseBridge, recordBridgeFailure, recordBridgeSuccess,
+  pruneRetryState, isUsableBootstrap } from './common.js';
 import { createExecutor, RUNTIME_CODE_VERSION } from './executor.js';
 import { createPageScripts } from './page-scripts.js';
 import { tabTools } from './tab-tools.js';
@@ -21,10 +22,10 @@ export function createTransport({
 } = {}) {
   const bootId = crypto.randomUUID();
   let browserId;
-  let config = { serverUrl: '', deviceKey: '', browserLabel: '' };
+  let config = { serverUrl: '', serverUrls: [], deviceKey: '', browserLabel: '' };
   let current;
   let reconnectTimer;
-  let failures = 0;
+  let retryState = {};
   let desired = false;
   let state = 'stopped';
   let lastError;
@@ -37,7 +38,8 @@ export function createTransport({
   function isCurrent(context) { return desired && current === context && !context.closed; }
   function isAuthenticated(context) { return isCurrent(context) && context.authenticated; }
   function getStatus() {
-    return { state, serverUrl: config.serverUrl, browserId, browserLabel: config.browserLabel,
+    return { state, serverUrl: config.serverUrl, serverUrls: config.serverUrls, activeUrl: current?.url,
+      browserId, browserLabel: config.browserLabel,
       bootId, protocol: PROTOCOL, runtimeCodeVersion: RUNTIME_CODE_VERSION, extensionVersion: chrome.runtime.getManifest().version,
       hasDeviceKey: Boolean(config.deviceKey),
       ...(current?.authenticated ? { epoch: current.epoch, connectedSince: current.connectedSince } : {}),
@@ -69,16 +71,15 @@ export function createTransport({
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
   }
-  function scheduleReconnect() {
-    if (!desired || !config.serverUrl || !config.deviceKey || reconnectTimer !== undefined) return;
+  function scheduleReconnect(waitMs) {
+    if (!desired || reconnectTimer !== undefined) return;
     state = 'backoff';
-    const delay = Math.min(30000, 500 * 2 ** Math.min(failures++, 6));
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined;
       ensureConnected();
-    }, Math.round(delay * (0.8 + random() * 0.4)));
+    }, waitMs);
   }
-  function endContext(context) {
+  function endContext(context, failed = false) {
     if (context.closed) return;
     context.closed = true;
     executor.disconnect(context.connection);
@@ -86,13 +87,14 @@ export function createTransport({
     if (context.heartbeatTimer !== undefined) clearInterval(context.heartbeatTimer);
     if (current === context) {
       current = undefined;
-      scheduleReconnect();
+      if (failed) retryState = recordBridgeFailure(retryState, context.url, now(), random);
+      ensureConnected();
     }
   }
   function closeContext(context, code, message) {
     if (!context || context.closed) return;
     if (isCurrent(context) && code) lastError = { code, message };
-    endContext(context);
+    endContext(context, Boolean(code));
     try { context.socket.close(1000, code ? 'Transport reset' : 'Reconfigured'); } catch { /* already closed */ }
   }
   function protocolError(context, message = 'Сервер прислал недопустимое сообщение протокола.') {
@@ -108,14 +110,14 @@ export function createTransport({
     } catch { /* bootstrap.json is optional */ }
     try {
       const managed = await chrome.storage.managed?.get(null);
-      if (managed && typeof managed.serverUrl === 'string' && managed.serverUrl) return managed;
+      if (isUsableBootstrap(managed)) return managed;
     } catch { /* no managed policy */ }
     return null;
   }
 
   async function loadConfiguration({ refreshBootstrap = false } = {}) {
     const stored = await chrome.storage.local.get([
-      'serverUrl', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision', 'explicitOptions',
+      'serverUrl', 'serverUrls', 'deviceKey', 'browserLabel', 'browserId', 'bootstrapInitialized', 'bootstrapRevision', 'explicitOptions',
     ]);
     const writes = {};
     if (!stored.browserId || typeof stored.browserId !== 'string') {
@@ -132,6 +134,7 @@ export function createTransport({
         for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
           if (bootstrap[key]) writes[key] = bootstrap[key];
         }
+        if (bootstrap.serverUrls.length) writes.serverUrls = bootstrap.serverUrls;
         writes.bootstrapRevision = revision;
         writes.bootstrapInitialized = true;
       }
@@ -187,7 +190,7 @@ export function createTransport({
         (event, data) => send(context, { type: 'event', epoch: context.epoch, event, data }));
       clearTimeout(context.handshakeTimer);
       context.handshakeTimer = undefined;
-      failures = 0; lastError = undefined; state = 'connected';
+      retryState = recordBridgeSuccess(retryState, context.url); lastError = undefined; state = 'connected';
       startHeartbeats(context);
       for (const listener of connectedListeners) {
         try { Promise.resolve(listener(getStatus())).catch(() => {}); } catch {}
@@ -236,17 +239,24 @@ export function createTransport({
     }).finally(() => context.inflight.delete(message.id));
   }
 
+  // Sequential failover: exactly one socket at a time, chosen by chooseBridge.
   function ensureConnected() {
-    if (!desired || current || !config.serverUrl || !config.deviceKey) return;
+    if (!desired || current || !config.serverUrls.length || !config.deviceKey) return;
     clearReconnect();
+    const choice = chooseBridge(config.serverUrls, retryState, now());
+    if (choice.url === undefined) { scheduleReconnect(choice.waitMs); return; }
+    openSocket(choice.url);
+  }
+  function openSocket(url) {
     state = 'connecting';
     let socket;
-    try { socket = new WebSocket(config.serverUrl); }
+    try { socket = new WebSocket(url); }
     catch {
       lastError = { code: 'CONNECTION_FAILED', message: 'Не удалось открыть соединение с сервером.' };
-      scheduleReconnect(); return;
+      retryState = recordBridgeFailure(retryState, url, now(), random);
+      ensureConnected(); return;
     }
-    const context = { socket, deviceKey: config.deviceKey, closed: false, authenticated: false,
+    const context = { url, socket, deviceKey: config.deviceKey, closed: false, authenticated: false,
       lastReceived: now(), inflight: new Set(), seen: new Set(), messagePump: Promise.resolve() };
     current = context;
     context.handshakeTimer = setTimeout(() => closeContext(context,
@@ -264,7 +274,7 @@ export function createTransport({
       if (isCurrent(context) && !context.authenticated && event?.code === 1008) {
         lastError = { code: 'AUTHENTICATION_FAILED', message: 'Сервер не принял ключ подключения.' };
       }
-      endContext(context);
+      endContext(context, true);
     };
   }
 
@@ -275,19 +285,20 @@ export function createTransport({
       if (current) closeContext(current);
       config = { serverUrl: '', deviceKey: '', browserLabel: '' };
       clearReconnect(); state = 'unconfigured';
+      config = { serverUrl: '', serverUrls: [], deviceKey: '', browserLabel: '' };
       lastError = error instanceof ExecutorError ? serializeError(error) :
         { code: 'CONFIGURATION_FAILED', message: 'Не удалось прочитать настройки расширения.' };
       return getStatus();
     }
-    const changed = next.serverUrl !== config.serverUrl || next.deviceKey !== config.deviceKey ||
-      next.browserLabel !== config.browserLabel;
+    const keyChanged = next.deviceKey !== config.deviceKey || next.browserLabel !== config.browserLabel;
+    const activeRemoved = Boolean(current) && !next.serverUrls.includes(current.url);
     config = next;
-    if (changed) {
+    retryState = keyChanged ? {} : pruneRetryState(retryState, next.serverUrls);
+    if (keyChanged || activeRemoved) {
       clearReconnect();
       if (current) closeContext(current);
-      clearReconnect(); failures = 0;
     }
-    if (!config.serverUrl || !config.deviceKey) {
+    if (!config.serverUrls.length || !config.deviceKey) {
       if (current) closeContext(current);
       clearReconnect(); state = 'unconfigured';
     } else if (desired) ensureConnected();
@@ -307,8 +318,9 @@ export function createTransport({
   }
   function reconnect() {
     clearReconnect();
+    retryState = {};
     if (current) closeContext(current);
-    clearReconnect(); failures = 0;
+    clearReconnect();
     return start();
   }
   function stop() {
