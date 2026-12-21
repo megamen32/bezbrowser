@@ -96,6 +96,42 @@ export function planBridgeConnections(currentUrls = [], nextUrls = []) {
   };
 }
 
+export function bridgeBackoffMs(failures, random) {
+  return Math.round(Math.min(30000, 500 * 2 ** Math.min(failures, 6)) * (0.8 + random() * 0.4));
+}
+
+// Ordered failover: the first address in urls whose backoff has expired wins.
+export function chooseBridge(urls = [], retryState = {}, now = 0) {
+  const ready = urls.find(url => {
+    const notBefore = retryState[url]?.notBefore;
+    return notBefore === undefined || notBefore <= now;
+  });
+  if (ready !== undefined) return { url: ready };
+  if (urls.length === 0) return { waitMs: null };
+  const earliest = Math.min(...urls.map(url => retryState[url].notBefore));
+  return { waitMs: earliest - now };
+}
+
+export function recordBridgeFailure(retryState = {}, url, now, random) {
+  const previous = retryState[url] ?? { failures: 0 };
+  return { ...retryState, [url]: { failures: previous.failures + 1,
+    notBefore: now + bridgeBackoffMs(previous.failures, random) } };
+}
+
+export function recordBridgeSuccess(retryState = {}, url) {
+  const { [url]: _cleared, ...rest } = retryState;
+  return rest;
+}
+
+export function pruneRetryState(retryState = {}, urls = []) {
+  return Object.fromEntries(Object.entries(retryState).filter(([url]) => urls.includes(url)));
+}
+
+export function isUsableBootstrap(document) {
+  return Boolean(document) && ((typeof document.serverUrl === 'string' && document.serverUrl !== '') ||
+    splitServerUrlList(document.serverUrls).length > 0);
+}
+
 export async function hmacProof(crypto, deviceKey, message) {
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', encoder.encode(deviceKey),
