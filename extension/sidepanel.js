@@ -1,5 +1,7 @@
 import { CHAT_STORAGE_KEY, PAUSED_TABS_KEY, CHAT_PROVIDER_KEY } from './user-interface.js';
 
+import { withActiveBridge } from './bridge-settings.js';
+
 const $ = id => document.getElementById(id);
 const explicitTab = new URL(location.href).searchParams.get('tabId');
 if (explicitTab !== null) document.body.classList.add('standalone');
@@ -111,7 +113,7 @@ async function refresh() {
     for (const id of ['pause', 'open-chat', 'attach-selection', 'attach-page', 'send']) $(id).disabled = !owner;
     const state = await rpc('state', { tabId: owner?.tabId });
     const connected = state.status.state === 'connected';
-    $('connection').textContent = connected ? 'MCP подключён' : ({ backoff: 'Переподключение', connecting: 'Подключение', stopped: 'Не подключён', authenticating: 'Авторизация' }[state.status.state] ?? state.status.state);
+    $('connection').textContent = withActiveBridge(connected ? 'MCP подключён' : ({ backoff: 'Переподключение', connecting: 'Подключение', stopped: 'Не подключён', authenticating: 'Авторизация' }[state.status.state] ?? state.status.state), state.status);
     $('connection').classList.toggle('connected', connected);
     paused = Boolean(state.paused); $('paused-notice').hidden = !paused;
     $('pause').textContent = paused ? 'Продолжить управление' : 'Приостановить';
