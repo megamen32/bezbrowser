@@ -16,3 +16,14 @@ test('LeaseStore uses WAL with synchronous=NORMAL to avoid an fsync per commit',
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('LeaseStore leaves WAL checkpoints to the checkpointer worker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lease-durability-checkpoint-'));
+  const store = new LeaseStore(dir, { ttlMs: 60000 });
+  try {
+    assert.equal(Object.values(store.db.prepare('PRAGMA wal_autocheckpoint').get())[0], 0);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

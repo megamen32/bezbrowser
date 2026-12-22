@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "bezbrowser",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "update_url": "https://github.com/megamen32/bezbrowser/releases/latest/download/updates.xml",
   "description": "Browser automation, semantic locators, shared-agent sessions and a user-controlled sidepanel.",
   "minimum_chrome_version": "125",
