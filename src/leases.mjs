@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { openBrowserDb } from './browser-db.mjs';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -25,11 +25,9 @@ export class LeaseStore {
     this.now = now;
     this.ttlMs = ttlMs;
     this.history = history ?? new LeaseHistory(stateDir);
-    this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
-    // WAL with synchronous=NORMAL keeps the database intact; on power loss the last receipts may be lost. FULL fsyncs every commit and blocked the event loop.
-    // Automatic checkpoints fsync on the main thread; wal-checkpointer.mjs runs them in a worker instead.
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS leases (
+    this.db = openBrowserDb(join(stateDir, 'browser.sqlite'));
+    // Pragmas come from browser-db.mjs: no fsync on this thread; wal-checkpointer.mjs checkpoints in a worker.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS leases (
         browser_id TEXT NOT NULL, tab_id INTEGER NOT NULL, lease_id TEXT NOT NULL,
         fence INTEGER NOT NULL, principal TEXT NOT NULL, owner_label TEXT NOT NULL,
         expires_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, origin TEXT,
