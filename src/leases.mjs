@@ -5,6 +5,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { bindingState, bindDecision, claimGuard } from './tab-routes.mjs';
 import { LeaseHistory } from './lease-history-store.mjs';
 import { shouldRecordExpiry, tabKey } from './lease-history.mjs';
+import { DEFAULT_COMMAND_RETENTION_MS, pruneCutoff } from './command-retention.mjs';
 
 export class BrowserError extends Error {
   constructor(code, message, details = {}) {
@@ -270,6 +271,13 @@ export class LeaseStore {
   commandOutstandingNative() {
     return this.db.prepare("SELECT * FROM commands WHERE operation LIKE 'extensions.native.%' AND status IN ('sent','unknown') ORDER BY created_at,id").all()
       .map(row => this.decodeCommand(row));
+  }
+
+  /** Deletes up to one batch of finished receipts older than the retention window. Sent and unknown rows are never pruned. */
+  pruneCommands({ now, retentionMs = DEFAULT_COMMAND_RETENTION_MS, batch = 2000 }) {
+    return this.db.prepare(`DELETE FROM commands WHERE rowid IN (
+        SELECT rowid FROM commands WHERE updated_at < ? AND status NOT IN ('sent','unknown')
+        ORDER BY rowid LIMIT ?)`).run(pruneCutoff(now, retentionMs), batch).changes;
   }
 
   close() { this.db.close(); }
