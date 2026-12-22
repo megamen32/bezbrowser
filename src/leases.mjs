@@ -26,7 +26,8 @@ export class LeaseStore {
     this.ttlMs = ttlMs;
     this.history = history ?? new LeaseHistory(stateDir);
     this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    // WAL with synchronous=NORMAL keeps the database intact; on power loss the last receipts may be lost. FULL fsyncs every commit and blocked the event loop.
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS leases (
         browser_id TEXT NOT NULL, tab_id INTEGER NOT NULL, lease_id TEXT NOT NULL,
         fence INTEGER NOT NULL, principal TEXT NOT NULL, owner_label TEXT NOT NULL,
