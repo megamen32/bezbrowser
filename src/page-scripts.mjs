@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import { openBrowserDb } from './browser-db.mjs';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -108,7 +108,7 @@ export class PageScriptStore {
   constructor(stateDir, { now = Date.now, fetch = globalThis.fetch } = {}) {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.now = now; this.fetch = fetch; this.eventsLog = []; this.nextSeq = 0; this.waiters = new Set();
-    this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
+    this.db = openBrowserDb(join(stateDir, 'browser.sqlite'));
     this.db.exec(`CREATE TABLE IF NOT EXISTS page_scripts (
       id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, code TEXT NOT NULL, matches TEXT NOT NULL,
       exclude_matches TEXT NOT NULL, run_at TEXT NOT NULL, all_frames INTEGER NOT NULL,
