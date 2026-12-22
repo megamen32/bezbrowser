@@ -16,7 +16,7 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.1';
+export const RUNTIME_CODE_VERSION = '0.8.2';
 
 import {tabTools} from './tab-tools.js';
 import { bindingScriptEvent, fallbackBinding, fallbackExpression, fallbackWorldName, scriptRunPlan, scriptsForTab } from './page-scripts.js';

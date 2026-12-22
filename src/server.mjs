@@ -7,6 +7,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createBrowserService } from './browser.mjs';
 import { normalizeExtensionProfiles } from './extension-manager.mjs';
 import { TaskStore } from './tasks.mjs';
+import { startWalCheckpointer } from './wal-checkpointer.mjs';
 import { createMcpRuntime } from './mcp.mjs';
 import { createMcpHttp } from './mcp-http.mjs';
 import { SERVER_INFO } from './mcp-wire.mjs';
@@ -135,7 +136,7 @@ function boundaryAllowed(request, config, actualPort) {
 
 export async function startServer(input, { service: suppliedService, onError = error => process.stderr.write(`[bezbrowser] ${error.message}\n`) } = {}) {
   const config = normalizeConfig(input);
-  let service, tasks, mcp, unlock, closed = false, closing, pruneTimer;
+  let service, tasks, mcp, unlock, checkpointer, closed = false, closing, pruneTimer;
   const httpServer = createServer(toNodeHandler({
     async fetch(request) {
       const actualPort = httpServer.address()?.port ?? config.port;
@@ -180,6 +181,8 @@ export async function startServer(input, { service: suppliedService, onError = e
     service = suppliedService ?? createBrowserService({ stateDir: config.stateDir, deviceKey: config.deviceKey,
       requestTimeoutMs: config.requestTimeoutMs, leaseTtlMs: config.leaseTtlMs, extensionProfiles: config.extensionProfiles });
     tasks = new TaskStore({ stateDir: config.stateDir });
+    // Checkpoints run on a worker thread so the event loop never waits on an fsync.
+    checkpointer = startWalCheckpointer({ dbPath: join(config.stateDir, 'browser.sqlite'), onError });
     tasks.on('schedulerError', onError);
     const runtime = createMcpRuntime({ service, tasks, onError });
     mcp = createMcpHttp({ runtime, onError });
@@ -188,6 +191,7 @@ export async function startServer(input, { service: suppliedService, onError = e
     pruneTimer.unref();
   } catch (error) {
     await mcp?.close().catch(() => {});
+    await checkpointer?.close().catch(() => {});
     await service?.close().catch(() => {});
     await tasks?.close().catch(() => {});
     await closeHttp();
@@ -203,6 +207,7 @@ export async function startServer(input, { service: suppliedService, onError = e
         if (closed) return;
         closed = true;
         clearInterval(pruneTimer);
+        await checkpointer?.close();
         await mcp.close();
         await service.close();
         await tasks.close();
