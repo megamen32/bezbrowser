@@ -10,6 +10,7 @@ import { TaskStore } from './tasks.mjs';
 import { createMcpRuntime } from './mcp.mjs';
 import { createMcpHttp } from './mcp-http.mjs';
 import { SERVER_INFO } from './mcp-wire.mjs';
+import { DEFAULT_COMMAND_RETENTION_MS, PRUNE_BATCH, shouldContinuePrune } from './command-retention.mjs';
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const hash = value => createHash('sha256').update(value).digest();
@@ -48,6 +49,18 @@ export function loadConfig(filename) {
     throw new Error(`Config must be private (chmod 600): ${path}`);
   }
   return normalizeConfig(JSON.parse(readFileSync(path, 'utf8')), { baseDir: dirname(path) });
+}
+
+// Fail open: a prune failure is reported through onError and never stops the server.
+function pruneCommandReceipts(store, onError) {
+  try {
+    const started = performance.now();
+    let deleted, passes = 0;
+    do {
+      deleted = store.pruneCommands({ now: Date.now(), retentionMs: DEFAULT_COMMAND_RETENTION_MS, batch: PRUNE_BATCH });
+      passes++;
+    } while (shouldContinuePrune({ deleted, batch: PRUNE_BATCH, passes, elapsedMs: performance.now() - started }));
+  } catch (error) { onError(error); }
 }
 
 function acquireStateLock(stateDir) {
@@ -171,7 +184,7 @@ export async function startServer(input, { service: suppliedService, onError = e
     const runtime = createMcpRuntime({ service, tasks, onError });
     mcp = createMcpHttp({ runtime, onError });
     service.bridge.attach(httpServer, { path: config.bridgePath });
-    pruneTimer = setInterval(() => { try { tasks.prune(); service.accounts?.purge(); } catch (error) { onError(error); } }, 60000);
+    pruneTimer = setInterval(() => { try { tasks.prune(); service.accounts?.purge(); } catch (error) { onError(error); } pruneCommandReceipts(service.store, onError); }, 60000);
     pruneTimer.unref();
   } catch (error) {
     await mcp?.close().catch(() => {});

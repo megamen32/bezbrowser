@@ -5,6 +5,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { bindingState, bindDecision, claimGuard } from './tab-routes.mjs';
 import { LeaseHistory } from './lease-history-store.mjs';
 import { shouldRecordExpiry, tabKey } from './lease-history.mjs';
+import { DEFAULT_COMMAND_RETENTION_MS, pruneCutoff } from './command-retention.mjs';
 
 export class BrowserError extends Error {
   constructor(code, message, details = {}) {
@@ -25,7 +26,8 @@ export class LeaseStore {
     this.ttlMs = ttlMs;
     this.history = history ?? new LeaseHistory(stateDir);
     this.db = new DatabaseSync(join(stateDir, 'browser.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    // WAL with synchronous=NORMAL keeps the database intact; on power loss the last receipts may be lost. FULL fsyncs every commit and blocked the event loop.
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS leases (
         browser_id TEXT NOT NULL, tab_id INTEGER NOT NULL, lease_id TEXT NOT NULL,
         fence INTEGER NOT NULL, principal TEXT NOT NULL, owner_label TEXT NOT NULL,
@@ -270,6 +272,13 @@ export class LeaseStore {
   commandOutstandingNative() {
     return this.db.prepare("SELECT * FROM commands WHERE operation LIKE 'extensions.native.%' AND status IN ('sent','unknown') ORDER BY created_at,id").all()
       .map(row => this.decodeCommand(row));
+  }
+
+  /** Deletes up to one batch of finished receipts older than the retention window. Sent and unknown rows are never pruned. */
+  pruneCommands({ now, retentionMs = DEFAULT_COMMAND_RETENTION_MS, batch = 2000 }) {
+    return this.db.prepare(`DELETE FROM commands WHERE rowid IN (
+        SELECT rowid FROM commands WHERE updated_at < ? AND status NOT IN ('sent','unknown')
+        ORDER BY rowid LIMIT ?)`).run(pruneCutoff(now, retentionMs), batch).changes;
   }
 
   close() { this.db.close(); }
