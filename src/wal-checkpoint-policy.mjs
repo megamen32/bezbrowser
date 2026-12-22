@@ -1,11 +1,12 @@
 // Pure decisions for the WAL checkpointer. No I/O, no clocks: inputs come in as arguments.
-export const CHECKPOINT_MODES = ['PASSIVE', 'TRUNCATE'];
-export const WAL_TRUNCATE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+// Always PASSIVE: TRUNCATE waits for readers and holds the write lock, so main-thread writes
+// would block on busy_timeout. PASSIVE never blocks writers, whatever the WAL size.
+export const CHECKPOINT_MODES = ['PASSIVE'];
 export const CHECKPOINT_INTERVAL_MS = 30000;
 export const MIN_RESTART_INTERVAL_MS = 60000;
 
-export function checkpointMode({ walBytes, thresholdBytes = WAL_TRUNCATE_THRESHOLD_BYTES }) {
-  return walBytes > thresholdBytes ? 'TRUNCATE' : 'PASSIVE';
+export function checkpointMode({ walBytes }) {
+  return 'PASSIVE';
 }
 
 export function isFullyCheckpointed({ busy, log, checkpointed }) {

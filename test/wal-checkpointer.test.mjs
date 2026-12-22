@@ -51,3 +51,21 @@ test('checkpointer fails open when its database cannot be opened', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('checkpointNow skips a request while one is still in flight', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wal-checkpointer-busy-'));
+  const dbPath = join(dir, 'browser.sqlite');
+  const store = new LeaseStore(dir, { ttlMs: 60000 });
+  const checkpointer = startWalCheckpointer({ dbPath, timer: false });
+  try {
+    insertRoutes(store, 10);
+    const first = checkpointer.checkpointNow();
+    assert.equal(await checkpointer.checkpointNow(), null, 'a second request while the first is pending is skipped');
+    assert.equal((await first).mode, 'PASSIVE');
+    assert.notEqual(await checkpointer.checkpointNow(), null, 'requests resume once the first has settled');
+  } finally {
+    await checkpointer.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

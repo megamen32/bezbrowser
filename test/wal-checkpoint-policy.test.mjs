@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { checkpointMode, isFullyCheckpointed, mayRestartWorker, WAL_TRUNCATE_THRESHOLD_BYTES, MIN_RESTART_INTERVAL_MS } from '../src/wal-checkpoint-policy.mjs';
+import { checkpointMode, isFullyCheckpointed, mayRestartWorker, MIN_RESTART_INTERVAL_MS } from '../src/wal-checkpoint-policy.mjs';
 
-test('checkpointMode uses TRUNCATE only when the WAL is above the threshold', () => {
+test('checkpointMode is always PASSIVE, even when the WAL is far above 64 MB', () => {
   const table = [
     [{ walBytes: 0 }, 'PASSIVE'],
-    [{ walBytes: WAL_TRUNCATE_THRESHOLD_BYTES }, 'PASSIVE'],
-    [{ walBytes: WAL_TRUNCATE_THRESHOLD_BYTES + 1 }, 'TRUNCATE'],
-    [{ walBytes: 5, thresholdBytes: 5 }, 'PASSIVE'],
-    [{ walBytes: 6, thresholdBytes: 5 }, 'TRUNCATE'],
+    [{ walBytes: 64 * 1024 * 1024 }, 'PASSIVE'],
+    [{ walBytes: 64 * 1024 * 1024 + 1 }, 'PASSIVE'],
+    [{ walBytes: 1024 * 1024 * 1024 }, 'PASSIVE'],
   ];
   for (const [input, expected] of table) assert.equal(checkpointMode(input), expected, JSON.stringify(input));
 });

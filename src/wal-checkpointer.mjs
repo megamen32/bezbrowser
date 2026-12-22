@@ -38,7 +38,8 @@ export function startWalCheckpointer({ dbPath, intervalMs = CHECKPOINT_INTERVAL_
   };
 
   const checkpointNow = async () => {
-    if (closed) return null;
+    // A request still in flight (e.g. a stalled fsync) blocks new ones so they cannot pile up.
+    if (closed || pending.size > 0) return null;
     const started = ensureWorker();
     if (!started) return null;
     const mode = checkpointMode({ walBytes: walBytes() });
