@@ -574,9 +574,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (Date.now() >= deadline) fail('PROFILE_BUSY', 'The claim deadline expired before acquiring the tab lease.', {
           dispatched: false, browserId: connection.browserId, tabId: args.tabId,
         });
-        const current = store.row(connection.browserId,args.tabId);
-        const reuse = !args.expectedRoute && current && sameCredential(current.principal,caller(context));
-        const lease = store.acquire({ ...args, force: args.force || Boolean(reuse), browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
+        // Same full principal and owner label renews the live lease; anything else needs force:true.
+        const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
           ...(args.expectedRoute ? { snapshot: routeSnapshot(connection.browserId, tab) } : {}) });
         const session = tabSession(args, context, context.requestId ?? randomUUID());
         const sessionId=publishLease(connection,lease,session);

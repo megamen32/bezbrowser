@@ -5,6 +5,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { bindingState, bindDecision, claimGuard } from './tab-routes.mjs';
 import { LeaseHistory } from './lease-history-store.mjs';
 import { shouldRecordExpiry, tabKey } from './lease-history.mjs';
+import { claimAction } from './lease-claim.mjs';
 import { DEFAULT_COMMAND_RETENTION_MS, pruneCutoff } from './command-retention.mjs';
 
 export class BrowserError extends Error {
@@ -115,15 +116,17 @@ export class LeaseStore {
       if (guard === 'invalid') fail('INVALID_ARGUMENT', 'Conditional claim cannot use force or leaseId.');
       if (guard === 'mismatch') fail('ROUTE_MISMATCH', 'The expected route is not present on this tab.');
       if (guard === 'busy') fail('LEASE_BUSY', 'This tab has an active lease.');
-      const same = current && tokenEqual(current.lease_id, leaseId) && current.principal === principal;
-      const reclaim = current && owner && current.owner_label === owner && current.principal === principal;
-      if (current?.expires_at > this.now() && !same && !reclaim && !force)
-        fail('TAB_LEASED', 'This tab has an active lease. Use its leaseId, wait for expiry, or explicitly request force:true.', this.publicLease(current, false));
+      const leaseIdMatches = Boolean(current) && tokenEqual(current.lease_id, leaseId);
+      const action = claimAction({ current, now: this.now(), principal, owner, leaseIdMatches, force });
+      if (action === 'deny') fail('TAB_LEASED', 'This tab has an active lease held by another owner. Use its leaseId, wait for expiry, or explicitly request force:true.',
+        { ...this.publicLease(current, false), holder: current.principal });
+      const renewing = action === 'renew';
+      const keepsLabel = renewing || (leaseIdMatches && current.principal === principal);
       const next = {
         browser_id: browserId, tab_id: tabId,
-        lease_id: same && current.expires_at > this.now() ? current.lease_id : randomUUID(),
-        fence: same && current.expires_at > this.now() ? current.fence : (current?.fence ?? 0) + 1,
-        principal, owner_label: owner || (same ? current.owner_label : principal),
+        lease_id: renewing ? current.lease_id : randomUUID(),
+        fence: renewing ? current.fence : (current?.fence ?? 0) + 1,
+        principal, owner_label: owner || (keepsLabel ? current.owner_label : principal),
         expires_at: this.now() + ttlMs, ttl_ms: ttlMs, origin,
       };
       this.db.prepare(`INSERT INTO leases (browser_id,tab_id,lease_id,fence,principal,owner_label,expires_at,ttl_ms,origin) VALUES (?,?,?,?,?,?,?,?,?)

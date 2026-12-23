@@ -231,7 +231,10 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     await waitFor(()=>runtime.service.bridge.list().length===1);
     assert.equal(runtime.service.bridge.list()[0].browserId,browserId);
     const persisted=await rpc('tasks/get',{taskId:created.taskId},'agent-a',true);assert.equal(persisted.status,'completed');
-    const reclaimedA=(await call('browser_tab_claim',{tabId:argsA.tabId})).structuredContent;
+    // agent-b holds this tab now: a plain claim is refused (TAB_LEASED); agent-a takes it back explicitly.
+    const refused=await call('browser_tab_claim',{tabId:argsA.tabId}).then(()=>null,error=>error);
+    assert.match(refused?.message??'no refusal',/TAB_LEASED/);
+    const reclaimedA=(await call('browser_tab_claim',{tabId:argsA.tabId,force:true})).structuredContent;
     const reclaimedB=(await call('browser_tab_claim',{tabId:argsB.tabId},'agent-b')).structuredContent;
     assert.notEqual(reclaimedA.leaseId,argsA.leaseId);
     await call('browser_tabs',{action:'close',tabId:argsA.tabId,leaseId:reclaimedA.leaseId});
