@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
+import { IMPLICIT_LEASE_TTL_MS, implicitLeaseNote } from './lease-claim.mjs';
 import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
@@ -361,9 +362,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     const tabs = Array.isArray(result) ? result : result?.tabs;
     if (!Array.isArray(tabs)) fail('TAB_NOT_FOUND', 'Unable to verify tabs in this browser.');
     const tab = tabs.find(tab => (tab.tabId ?? tab.id) === args.tabId);
-    const lease = store.acquire({ browserId: connection.browserId, tabId: args.tabId, principal, origin: tabOrigin(tab?.url) });
+    const lease = store.acquire({ browserId: connection.browserId, tabId: args.tabId, principal, ttlMs: IMPLICIT_LEASE_TTL_MS, origin: tabOrigin(tab?.url) });
     publishLease(connection, lease, tabSession(args, context, context.requestId ?? randomUUID()));
-    return lease;
+    return { ...lease, implicit: true };
   }
 
   // Runs one or more leased operations as a single queued tab action. Every step
@@ -396,7 +397,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId },
           context, lease, { requestId: requestId ?? randomUUID(), timeoutMs: remaining });
       };
-      return steps(step);
+      const result = await steps(step);
+      return lease.implicit && result && typeof result === 'object' && !Array.isArray(result)
+        ? { ...result, implicitLease: implicitLeaseNote(lease) } : result;
     });
     let timer;
     const wait = new Promise((resolve, reject) => {

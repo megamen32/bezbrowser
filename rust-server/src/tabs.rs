@@ -12,7 +12,10 @@ pub struct Lease {
     client: String,
     epoch: String,
     wire: Value,
+    // Taken by a tab action without a claim: short, and an explicit claim with an owner takes it over.
+    implicit: bool,
 }
+const IMPLICIT_TTL_MS: u64 = 300_000;
 
 fn transition(
     old: Option<&Lease>,
@@ -27,7 +30,10 @@ fn transition(
         old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
-    if let Some(l) = active.filter(|_| claim && same.is_none() && args["force"] != json!(true)) {
+    let takeover = |l: &&Lease| l.implicit && args["owner"].is_string();
+    if let Some(l) =
+        active.filter(|l| claim && same.is_none() && args["force"] != json!(true) && !takeover(l))
+    {
         let mut details = l.wire.clone();
         details.as_object_mut().unwrap().remove("leaseId");
         details["holder"] = json!(format!("owner/client:{}", l.client));
@@ -50,6 +56,7 @@ fn transition(
     let token = same.map_or(Value::String(fresh), |l| l.wire["leaseId"].clone());
     let expiry = if claim { now + ttl } else { 0 };
     Ok(Lease {
+        implicit: false,
         client: client.into(),
         epoch: epoch.into(),
         wire: json!({"browserId":args["browserId"],"tabId":args["tabId"],"leaseId":token,"fence":fence,"expiresAt":expiry,"ttlMs":ttl,"owner":args["owner"].as_str().unwrap_or(client)}),
@@ -322,11 +329,15 @@ fn for_action(
         old,
         client,
         epoch,
-        &json!({"browserId":args["browserId"],"tabId":args["tabId"]}),
+        &json!({"browserId":args["browserId"],"tabId":args["tabId"],"ttlMs":IMPLICIT_TTL_MS}),
         true,
         now,
         fresh,
     )
+    .map(|lease| Lease {
+        implicit: true,
+        ..lease
+    })
 }
 
 fn tab_command(args: &Value, epoch: &str) -> Result<Value, Value> {
@@ -565,5 +576,51 @@ mod tests {
         };
         assert_eq!(forced.wire["fence"], 2);
         assert_eq!(forced.wire["leaseId"], "new");
+    }
+    #[test]
+    fn implicit_lease_is_short_and_taken_over_by_an_explicit_claim() {
+        let Ok(implicit) = for_action(None, "diag", "e", &json!({"tabId":1}), 0, "imp".into())
+        else {
+            panic!("implicit lease")
+        };
+        assert!(implicit.implicit);
+        assert_eq!(implicit.wire["ttlMs"], IMPLICIT_TTL_MS);
+        let Ok(claimed) = transition(
+            Some(&implicit),
+            "runner",
+            "e",
+            &json!({"owner":"runner"}),
+            true,
+            10,
+            "new".into(),
+        ) else {
+            panic!("explicit claim must take an implicit lease over")
+        };
+        assert_eq!(claimed.wire["fence"], 2);
+        assert!(!claimed.implicit);
+        assert!(
+            transition(
+                Some(&implicit),
+                "runner",
+                "e",
+                &json!({}),
+                true,
+                10,
+                "x".into()
+            )
+            .is_err()
+        );
+        assert!(
+            transition(
+                Some(&claimed),
+                "diag",
+                "e",
+                &json!({"owner":"diag"}),
+                true,
+                20,
+                "y".into()
+            )
+            .is_err()
+        );
     }
 }
