@@ -27,6 +27,14 @@ fn transition(
         old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
+    if let Some(l) = active.filter(|_| claim && same.is_none() && args["force"] != json!(true)) {
+        let mut details = l.wire.clone();
+        details.as_object_mut().unwrap().remove("leaseId");
+        details["holder"] = json!(format!("owner/client:{}", l.client));
+        return Err(
+            json!({"code":"TAB_LEASED","message":"This tab has an active lease held by another owner. Use its leaseId, wait for expiry, or explicitly request force:true.","details":details}),
+        );
+    }
     if !claim && same.is_none() {
         return Err(
             json!({"code":"LEASE_REQUIRED","message":"The current leaseId is required to release a tab."}),
@@ -520,7 +528,7 @@ mod tests {
         .unwrap();
         for (client, epoch, time, claim, result) in [
             ("a", "first", 10, true, 1),
-            ("b", "first", 10, true, 2),
+            ("b", "first", 10, true, 0),
             ("b", "first", 10, false, 0),
             ("a", "first", 1000, true, 2),
             ("a", "next", 10, true, 2),
@@ -537,5 +545,25 @@ mod tests {
             );
             assert_eq!(r.map_or(0, |l| l.wire["fence"].as_u64().unwrap()), result);
         }
+        let Err(refused) = transition(Some(&old), "b", "first", &json!({}), true, 10, "new".into())
+        else {
+            panic!("claim of a live foreign lease must be refused")
+        };
+        assert_eq!(refused["code"], "TAB_LEASED");
+        assert_eq!(refused["details"]["holder"], "owner/client:a");
+        assert!(refused["details"].get("leaseId").is_none());
+        let Ok(forced) = transition(
+            Some(&old),
+            "b",
+            "first",
+            &json!({"force":true}),
+            true,
+            10,
+            "new".into(),
+        ) else {
+            panic!("force must transfer")
+        };
+        assert_eq!(forced.wire["fence"], 2);
+        assert_eq!(forced.wire["leaseId"], "new");
     }
 }
