@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { PageScriptStore, scriptsFrameSupported } from '../src/page-scripts.mjs';
 import { createBrowserService } from '../src/browser.mjs';
-import { createPageScripts, deliveryPlan, scriptsForTab, registrations, relayId, fallbackExpression, fallbackWorldName } from '../extension/page-scripts.js';
+import { createPageScripts, deliveryPlan, scriptsForTab, armingChanged, registrations, relayId, fallbackExpression, fallbackWorldName } from '../extension/page-scripts.js';
 import { scopeRequest, deliverable, eventAccepted, eventWorld, understandsScriptScope } from '../src/page-scripts.mjs';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -230,8 +230,18 @@ test('scriptsForTab table', () => {
   assert.deepEqual(names(1, { leaseId: 'A', expiresAt: 200 }), ['g', 't', 'l']);
   assert.deepEqual(names(1, { leaseId: 'B', expiresAt: 200 }), ['g', 't']);
   assert.deepEqual(names(2, { leaseId: 'A', expiresAt: 200 }), ['g', 'o']);
-  assert.deepEqual(names(1, { leaseId: 'A', expiresAt: 50 }), []);
-  assert.deepEqual(names(1, undefined), []);
+  assert.deepEqual(names(1, { leaseId: 'A', expiresAt: 50 }), ['t']);
+  assert.deepEqual(names(1, undefined), ['t']);
+  assert.deepEqual(names(2, undefined), ['o']);
+  assert.deepEqual(names(1, { leaseId: 'B', expiresAt: 50 }), ['t']);
+});
+
+test('scriptsForTab: unscoped and leaseId-scoped scripts still need a live lease', () => {
+  const unscoped = { name: 'u' }; const leased = { name: 'l', scope: { tabId: 1, leaseId: 'A' } };
+  const names = (held) => scriptsForTab([unscoped, leased], 1, held, 100).map(script => script.name);
+  assert.deepEqual(names(undefined), []);
+  assert.deepEqual(names({ leaseId: 'A', expiresAt: 100 }), []);
+  assert.deepEqual(names({ leaseId: 'A', expiresAt: 101 }), ['u', 'l']);
 });
 
 test('registrations: USER_SCRIPT stays one item, MAIN gets a relay sharing a private channel', () => {
@@ -422,17 +432,26 @@ test('eventWorld and fallbackWorldName tables', () => {
     .map(fallbackWorldName), [undefined, undefined, 'bezbrowser-scripts', 'bezbrowser-scripts', undefined]);
 });
 
-test('CDP-path prelude keeps 100 queued emits and counts timer retries, not emits', () => {
+test('CDP-path prelude keeps 200 emits across a missing binding, backs off to 2 s, counts overflow and reports it', () => {
   const calls = []; const timers = [];
-  const context = vm.createContext({ JSON, Date, location: { href: 'https://chat.test/' }, setTimeout: fn => { timers.push(fn); return timers.length; } });
+  const context = vm.createContext({ JSON, Date, location: { href: 'https://chat.test/' }, setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; } });
   context.globalThis = context; vm.runInContext('var window=globalThis; var top=globalThis;', context);
-  vm.runInContext(fallbackExpression({ name: 'n', code: 'for(let i=0;i<100;i++)bezbrowser.emit("e",i)', matches: ['<all_urls>'] }), context);
-  assert.equal(timers.length, 1, 'one pending retry timer');
-  for (let i = 0; i < 10; i++) timers.shift()();
+  vm.runInContext(fallbackExpression({ name: 'n', code: 'for(let i=0;i<205;i++)bezbrowser.emit("e",i)', matches: ['<all_urls>'] }), context);
+  const delays = [];
+  for (let i = 0; i < 500; i++) {
+    assert.equal(timers.length, 1, 'one pending retry at a time');
+    const next = timers.shift(); delays.push(next.ms); next.fn();
+  }
+  assert.equal(Math.max(...delays), 2000, 'retries back off up to 2 s');
+  assert.equal(Math.min(...delays), 50);
+  assert.equal(timers.length, 1, 'no cutoff: retries continue while the binding is missing');
   context['__bezbrowserEmit:n'] = payload => calls.push(JSON.parse(payload));
-  timers.shift()();
-  assert.equal(calls.length, 100);
-  assert.equal(calls[0].world, 'MAIN');
+  timers.shift().fn();
+  assert.equal(calls.length, 201);
+  assert.deepEqual(calls.slice(0, 2).map(call => [call.name, call.data]), [['e', 0], ['e', 1]]);
+  assert.equal(calls[199].data, 199);
+  assert.deepEqual([calls[200].name, calls[200].data.count], ['bezbrowser.dropped', 5]);
+  assert.equal(timers.length, 0, 'nothing left to retry');
 });
 
 test('older extension runtimes never receive scoped or MAIN scripts', () => {
@@ -474,4 +493,30 @@ test('scriptRunPlan binds emits to this command and wraps the code', async () =>
   assert.deepEqual([plan.identity, plan.binding], ['run:c1', '__bezbrowserEmit:run:c1']);
   assert.ok(plan.expression.startsWith('(()=>{const bezbrowser=Object.freeze({script:"probe"'));
   assert.ok(plan.expression.endsWith('return 1\n})()'));
+});
+
+test('deliverable: tab-scoped scripts need no lease, leaseId-scoped ones need the lease to be live', () => {
+  const conn = { browserId: 'b1', browserLabel: 'work', runtimeCodeVersion: '0.8.4' };
+  const base = { enabled: true, profiles: ['*'], matches: ['<all_urls>'] };
+  const cases = [
+    [{ ...base, scope: { browserId: 'b1', tabId: 1 } }, () => false, true],
+    [{ ...base, scope: { browserId: 'b2', tabId: 1 } }, () => false, false],
+    [{ ...base, scope: { browserId: 'b1', tabId: 1, leaseId: 'L' } }, () => false, false],
+    [{ ...base, scope: { browserId: 'b1', tabId: 1, leaseId: 'L' } }, () => true, true],
+    [{ ...base, enabled: false, scope: { browserId: 'b1', tabId: 1 } }, () => true, false],
+  ];
+  for (const [script, live, expected] of cases) assert.equal(deliverable(script, conn, live), expected, JSON.stringify(script.scope));
+});
+
+test('armingChanged: a lease change re-arms a tab only when its set of armed scripts changes', () => {
+  const scripts = [{ name: 'g' }, { name: 't', scope: { tabId: 1 } }, { name: 'l', scope: { tabId: 1, leaseId: 'A' } }];
+  const live = (leaseId, expiresAt = 200) => ({ leaseId, expiresAt });
+  const cases = [
+    [live('A'), live('B'), true, 'leaseId script of A is no longer armed'],
+    [live('A'), { leaseId: 'A', expiresAt: 0 }, true, 'expiry disarms the leaseId and unscoped scripts'],
+    [live('B'), live('B', 300), false, 'renewal keeps the same armed set'],
+    [{ leaseId: 'B', expiresAt: 50 }, { leaseId: 'C', expiresAt: 0 }, false, 'tab-scoped only: no leaseId or unscoped script'],
+  ];
+  for (const [before, after, expected, name] of cases) assert.equal(armingChanged(scripts, 1, before, after, 100), expected, name);
+  assert.equal(armingChanged([{ name: 't', scope: { tabId: 1 } }], 1, live('A'), { leaseId: 'B', expiresAt: 0 }, 100), false);
 });

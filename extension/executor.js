@@ -16,10 +16,10 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.3';
+export const RUNTIME_CODE_VERSION = '0.8.4';
 
 import {tabTools} from './tab-tools.js';
-import { bindingScriptEvent, fallbackBinding, fallbackExpression, fallbackWorldName, scriptRunPlan, scriptsForTab } from './page-scripts.js';
+import { armingChanged, bindingScriptEvent, fallbackBinding, fallbackExpression, fallbackWorldName, scriptRunPlan, scriptsForTab } from './page-scripts.js';
 const TAB_OPERATIONS = new Set([
   'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -254,13 +254,12 @@ export function createExecutor({ chrome, now = Date.now,
     if (previous && (lease.fence < previous.fence ||
       (lease.fence === previous.fence && (lease.leaseId !== previous.leaseId ||
         (previous.expiresAt === 0 && lease.expiresAt !== 0))))) return false;
-    if(previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now())){
-      dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
-      void clearFallback(id);
-    }
+    const changed=previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now());
+    if(changed){dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);}
     clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
     connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt,
       ...(sessionGroup?{sessionGroup}:previous?.sessionGroup?{sessionGroup:previous.sessionGroup}:{}) });
+    if(changed&&armingChanged(fallbackScripts,id,previous,lease,now())) void refreshFallback(id);
     void policy.lease(lease).catch(error=>emit('policy.error',{message:error.message}));
     if(lease.expiresAt>now()){
       const expire=()=>{
@@ -268,7 +267,7 @@ export function createExecutor({ chrome, now = Date.now,
         if(current?.fence!==lease.fence||current.leaseId!==lease.leaseId)return;
         const remaining=current.expiresAt-now();
         if(remaining>0){const timer=setTimeout(expire,Math.min(remaining,2147483647));timer?.unref?.();leaseTimers.set(id,timer);return;}
-        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);void clearFallback(id);
+        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);void refreshFallback(id);
         void policy.lease({...current,expiresAt:0}).catch(()=>{});
       };
       const timer=setTimeout(expire,Math.min(lease.expiresAt-now(),2147483647));timer?.unref?.();leaseTimers.set(id,timer);
@@ -441,10 +440,11 @@ export function createExecutor({ chrome, now = Date.now,
       throw error;
     }
   }
+  // Re-arms a tab's CDP scripts for its current lease: lease-scoped ones follow the lease, tab-scoped stay armed.
+  const refreshFallback = id => applyFallback(id, (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)).catch(() => {});
   async function syncScripts(scripts) {
     fallbackScripts = scripts;
-    await Promise.all([...attached].map(id => (latestConnection?.leases.get(id)?.expiresAt > now() ? applyFallback(id,
-      (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)) : clearFallback(id)).catch(() => {})));
+    await Promise.all([...attached].map(refreshFallback));
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {

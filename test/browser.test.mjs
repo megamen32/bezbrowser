@@ -226,9 +226,9 @@ test('default lease survives idle time, can heartbeat and be reclaimed by its ow
     assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'p',owner:'other'}),{code:'TAB_LEASED'});
     assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'other',owner:'herder'}),{code:'TAB_LEASED'});
     const reclaimed=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
-    assert.notEqual(reclaimed.leaseId,a.leaseId);
-    assert.equal(reclaimed.fence,a.fence+1);
-    assert.throws(()=>store.check({...a,principal:'p'}),{code:'LEASE_REQUIRED'});
+    assert.equal(reclaimed.leaseId,a.leaseId,'the same owner keeps its live lease');
+    assert.equal(reclaimed.fence,a.fence);
+    assert.equal(store.check({...a,principal:'p',renew:false}).leaseId,a.leaseId,'the token stays valid across a same-owner reclaim');
     assert.equal(store.acquire({browserId:'b',tabId:2,ttlMs:1000}).ttlMs,1000);
     assert.throws(()=>store.acquire({browserId:'b',tabId:3,ttlMs:999}),{code:'INVALID_TTL'});
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
@@ -642,4 +642,34 @@ test('browser_login types a supplied password without echoing it', async t => {
   assert.equal(result.source,'supplied'); assert.equal(result.passwordFilled,true);
   assert.equal(typed.length,2); assert.equal(typed[1].text,'s3cr3t-value');
   assert.ok(!JSON.stringify(result).includes('s3cr3t'));
+});
+
+test('the same owner re-claiming its active tab keeps the lease id and fence and extends expiry', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const herder = { principal: 'owner/client:herder-chatgpt' };
+  const first = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' }, herder);
+  const again = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' }, herder);
+  assert.equal(again.leaseId, first.leaseId, 'same owner keeps its lease token');
+  assert.equal(again.fence, first.fence, 'same owner does not advance the fence');
+  assert.ok(again.expiresAt >= first.expiresAt, 'the lease is renewed');
+});
+
+test('a live lease of another owner is not taken without force, and the refusal names its holder', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const held = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' },
+    { principal: 'owner/client:herder-chatgpt-maha-srv' });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect' },
+    { principal: 'owner/client:rc2-lead-0323' }), error => {
+    assert.equal(error.code, 'TAB_LEASED');
+    assert.equal(error.details.owner, 'herder-chatgpt');
+    assert.equal(error.details.holder, 'owner/client:herder-chatgpt-maha-srv');
+    assert.equal(error.details.fence, held.fence);
+    assert.equal(Object.hasOwn(error.details, 'leaseId'), false, 'the refusal never reveals the lease token');
+    return true;
+  });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect' },
+    { principal: 'owner/client:herder-chatgpt-maha-srv' }), { code: 'TAB_LEASED' }, 'same full principal, other owner label');
+  const taken = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect', force: true },
+    { principal: 'owner/client:rc2-lead-0323' });
+  assert.equal(taken.fence, held.fence + 1, 'an explicit force takes the tab and advances the fence');
 });

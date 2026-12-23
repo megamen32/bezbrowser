@@ -31,12 +31,25 @@ export function deliveryPlan(scripts, userScriptsAvailable) {
   return { register: scripts.filter(script => !isScoped(script)), fallback: scripts.filter(isScoped) };
 }
 
-/** Pure: the CDP-path scripts for one tab given its current lease as the extension sees it. */
+/** Pure: the CDP-path scripts for one tab given its current lease as the extension sees it.
+ * A tab-scoped script stays armed without a lease, so its events keep flowing; a leaseId-scoped
+ * script and an unscoped one need the tab's live lease, as before. */
 export function scriptsForTab(scripts, tabId, lease, now) {
-  if (!(lease?.expiresAt > now)) return [];
-  return scripts.filter(script => !script.scope || (script.scope.tabId === tabId &&
-    (script.scope.leaseId === undefined || script.scope.leaseId === lease.leaseId)));
+  const live = lease?.expiresAt > now;
+  return scripts.filter(script => {
+    if (!script.scope) return live;
+    if (script.scope.tabId !== tabId) return false;
+    if (script.scope.leaseId === undefined) return true;
+    return live && script.scope.leaseId === lease.leaseId;
+  });
 }
+
+/** Pure: does a lease change alter which CDP scripts a tab should have? Tab-scoped scripts do not
+ * depend on the lease, so when the set is unchanged their registrations are left alone. */
+export const armingChanged = (scripts, tabId, before, after, now) => {
+  const names = lease => scriptsForTab(scripts, tabId, lease, now).map(script => script.name).join('\u0000');
+  return names(before) !== names(after);
+};
 
 const escapeRegex = value => value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
 const splitPort = host => { const match = /^(.*?)(?::(\*|\d+))?$/.exec(host); return [match[1], match[2]]; };
@@ -56,12 +69,16 @@ export const fallbackBinding = name => `__bezbrowserEmit:${name}`;
 /** Pure: a scoped USER_SCRIPT gets its own isolated CDP world; every other CDP-path script runs in
  * the page's main world (unscoped scripts always did, before world existed). */
 export const fallbackWorldName = script => script.scope && (script.world ?? 'USER_SCRIPT') === 'USER_SCRIPT' ? 'bezbrowser-scripts' : undefined;
-/** Pure: the CDP-path source. The binding can arrive a moment after a new document starts, so emits
- * wait in a bounded queue served by one retry timer (at most 100 events, about 5 s). */
+/** The CDP-path emit queue: events wait for the binding, which can arrive a moment after a new
+ * document starts or after a lease change. Retries back off from firstRetryMs to maxRetryMs with
+ * no give-up; events beyond capacity are counted and reported once when the binding returns. */
+export const EMIT_QUEUE = Object.freeze({ capacity: 200, firstRetryMs: 50, maxRetryMs: 2000 });
+/** Pure: the CDP-path source. */
 export function fallbackExpression(script) {
   const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
   const binding = fallbackBinding(script.name); const world = fallbackWorldName(script) ? 'USER_SCRIPT' : 'MAIN';
-  const prelude = `const bezbrowser=(()=>{const b=${JSON.stringify(binding)},q=[],S=JSON.stringify,T=setTimeout;let tries=0,timer=0;const flush=()=>{timer=0;const f=globalThis[b];if(typeof f==="function"){tries=0;while(q.length)f(q.shift());return}if(++tries>100){q.length=0;tries=0;return}if(q.length)timer=T(flush,50)};return Object.freeze({script:${JSON.stringify(script.name)},world:${JSON.stringify(world)},url:location.href,emit(name,data){if(q.length<100)q.push(S({name,data,url:location.href,ts:Date.now(),world:${JSON.stringify(world)}}));if(!timer)flush()}})})();\n`;
+  const { capacity, firstRetryMs, maxRetryMs } = EMIT_QUEUE;
+  const prelude = `const bezbrowser=(()=>{const b=${JSON.stringify(binding)},W=${JSON.stringify(world)},q=[],S=JSON.stringify,T=setTimeout;let dropped=0,wait=${firstRetryMs},timer=0;const flush=()=>{timer=0;const f=globalThis[b];if(typeof f!=="function"){if(q.length||dropped){timer=T(flush,wait);wait=Math.min(wait*2,${maxRetryMs})}return}wait=${firstRetryMs};while(q.length)f(q.shift());if(dropped){const n=dropped;dropped=0;f(S({name:"bezbrowser.dropped",data:{count:n},url:location.href,ts:Date.now(),world:W}))}};return Object.freeze({script:${JSON.stringify(script.name)},world:W,url:location.href,emit(name,data){if(q.length<${capacity})q.push(S({name,data,url:location.href,ts:Date.now(),world:W}));else dropped++;if(!timer)flush()}})})();\n`;
   return `(()=>{const u=location.href;if(${script.allFrames ? 'true' : 'window===window.top'}&&${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
 }
 
