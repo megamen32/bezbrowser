@@ -16,10 +16,10 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.5';
+export const RUNTIME_CODE_VERSION = '0.8.6';
 
 import {tabTools} from './tab-tools.js';
-import { armingChanged, bindingScriptEvent, fallbackBinding, fallbackExpression, fallbackWorldName, scriptRunPlan, scriptsForTab } from './page-scripts.js';
+import { armingChanged, bindingScriptEvent, eventNames, fallbackBinding, fallbackEntry, planFallback, scriptRunPlan, scriptsForTab } from './page-scripts.js';
 const TAB_OPERATIONS = new Set([
   'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -99,7 +99,7 @@ export function createExecutor({ chrome, now = Date.now,
         'Runtime.addBinding', { name: fallbackBinding(name), ...(executionContextName ? { executionContextName } : {}) }).catch(() => {});
     if (method === 'Runtime.bindingCalled') {
       const event = bindingScriptEvent(params, { tabId: source.tabId, frameId: executionFrames.get(contextKey(params?.executionContextId)),
-        fallbackNames: (fallbackRegistrations.get(source.tabId) ?? []).map(item => item.name), runs: runRegistrations.get(source.tabId) });
+        fallbackNames: eventNames(fallbackScripts, source.tabId), runs: runRegistrations.get(source.tabId) });
       if (event) emit('script', event);
     }
     emit('cdp', { ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
@@ -400,23 +400,22 @@ export function createExecutor({ chrome, now = Date.now,
     await Promise.all(previous.map(({ identifier }) => chrome.debugger.sendCommand({ tabId: id },
       'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
   }
-  // Re-checked after every await: a lease change or clearFallback during registration wins,
-  // and a failed registration leaves no entry, so the next action in the tab retries it.
+  // Kept registrations are not re-evaluated. A failed registration leaves no entry, so the next action retries it.
   async function applyFallback(id, call) {
-    const previous = fallbackRegistrations.get(id) ?? [];
-    const identifiers = [];
+    const existing = fallbackRegistrations.get(id) ?? [];
+    const wantedScripts = () => scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now());
+    const plan = planFallback(existing, wantedScripts().map(fallbackEntry));
+    const identifiers = [...plan.keep];
     fallbackRegistrations.set(id, identifiers);
+    // Re-checked after every await: a lease change or clearFallback during registration wins.
     const current = () => fallbackRegistrations.get(id) === identifiers;
-    const wanted = () => current() ? scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now()) : [];
-    // Cleanup bypasses the lease guard in `call`: it must work after the lease is gone.
+    const wanted = () => current() ? wantedScripts() : [];
     const remove = identifier => chrome.debugger.sendCommand({ tabId: id }, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
     try {
-      for (const { identifier } of previous) {
-        try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
-      }
-      for (const script of wanted()) {
+      for (const { identifier } of plan.remove) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+      for (const entry of plan.add) {
+        const { script, expression, worldName } = entry;
         if (!wanted().includes(script)) return;
-        const expression = fallbackExpression(script); const worldName = fallbackWorldName(script);
         try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), ...(worldName ? { executionContextName: worldName } : {}) }); } catch {}
         if (!wanted().includes(script)) return;
         const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression, ...(worldName ? { worldName } : {}) });
@@ -424,7 +423,7 @@ export function createExecutor({ chrome, now = Date.now,
           if (added?.identifier) await remove(added.identifier);
           return;
         }
-        if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
+        if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name, expression, worldName });
         if (!wanted().includes(script)) return;
         if (!worldName) { await call('Runtime.evaluate', { expression, returnByValue: true }); continue; }
         const { frameTree } = await call('Page.getFrameTree', {});

@@ -11,13 +11,27 @@ const MAX_CODE = 256 * 1024;
 const MAX_EVENTS = 10_000;
 const WORLDS = new Set(['USER_SCRIPT', 'MAIN']);
 
-/** Pure: shape of a requested scope. Resolution against live leases happens in the service. */
+/** Pure: shape of a requested scope. Resolution against live leases happens in the service.
+ * {leaseId, tabId} is a tab scope authorised by that lease; {leaseId} alone is a lease scope. */
 export function scopeRequest(scope) {
   if (scope === undefined || scope === null) return undefined;
   if (typeof scope !== 'object' || Array.isArray(scope)) fail('INVALID_SCRIPT_SCOPE', 'scope must be {leaseId} or {tabId}.');
-  if (typeof scope.leaseId === 'string' && scope.leaseId) return { leaseId: scope.leaseId };
-  if (Number.isSafeInteger(scope.tabId) && scope.tabId >= 0) return { tabId: scope.tabId };
+  const tabValid = Number.isSafeInteger(scope.tabId) && scope.tabId >= 0;
+  if (scope.tabId !== undefined && !tabValid) fail('INVALID_SCRIPT_SCOPE', 'scope must be {leaseId} or {tabId}.');
+  if (typeof scope.leaseId === 'string' && scope.leaseId) return { leaseId: scope.leaseId, ...(tabValid ? { tabId: scope.tabId } : {}) };
+  if (tabValid) return { tabId: scope.tabId };
   fail('INVALID_SCRIPT_SCOPE', 'scope must be {leaseId} or {tabId}.');
+}
+
+/** Pure: the stored scope for a requested leaseId, given the caller's lease row (or none). A lease
+ * scope stores its lease; a tab scope stores only the tab, and the lease just proves the caller
+ * holds that tab. */
+export function leaseScope(requested, row, principal) {
+  if (!row || row.principal !== principal) fail('LEASE_REQUIRED', 'scope.leaseId must name a live lease you hold.');
+  if (requested.tabId !== undefined && requested.tabId !== row.tab_id)
+    fail('LEASE_REQUIRED', 'scope.leaseId must name a live lease on the scoped tab.');
+  const tab = { browserId: row.browser_id, tabId: row.tab_id };
+  return requested.tabId !== undefined ? tab : { leaseId: row.lease_id, ...tab };
 }
 
 /** Pure: does this extension runtime understand world and scope (0.7.0+)? An older runtime would
