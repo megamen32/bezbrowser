@@ -66,6 +66,22 @@ export function matchRegex(pattern) {
 }
 
 export const fallbackBinding = name => `__bezbrowserEmit:${name}`;
+/** Pure: the script names whose emits this tab delivers: unscoped scripts and those scoped to this tab.
+ * A lease only arms a script; it never gates the events of a script that is still saved for the tab. */
+export const eventNames = (scripts, tabId) => (scripts ?? []).filter(script => !script.scope || script.scope.tabId === tabId)
+  .map(script => script.name);
+/** Pure: the registration a script needs in the page, keyed by what would change the page's code. */
+export const fallbackEntry = script => ({ name: script.name, expression: fallbackExpression(script),
+  worldName: fallbackWorldName(script), script });
+/** Pure: which CDP-path registrations to keep, remove and add. A registration whose script and
+ * expression are unchanged is kept as it is, so a refresh neither re-registers nor re-evaluates it. */
+export function planFallback(existing, wanted) {
+  const same = (entry, want) => entry.name === want.name && entry.expression === want.expression && entry.worldName === want.worldName;
+  const keep = existing.filter(entry => wanted.some(want => same(entry, want)));
+  const add = wanted.filter(want => !existing.some(entry => same(entry, want)));
+  const remove = existing.filter(entry => !keep.includes(entry));
+  return { keep, remove, add };
+}
 /** Pure: a scoped USER_SCRIPT gets its own isolated CDP world; every other CDP-path script runs in
  * the page's main world (unscoped scripts always did, before world existed). */
 export const fallbackWorldName = script => script.scope && (script.world ?? 'USER_SCRIPT') === 'USER_SCRIPT' ? 'bezbrowser-scripts' : undefined;

@@ -6,7 +6,7 @@ import { IMPLICIT_LEASE_TTL_MS, implicitLeaseNote } from './lease-claim.mjs';
 import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
-import { PageScriptStore, scriptsFrameSupported, understandsScriptScope } from './page-scripts.mjs';
+import { PageScriptStore, leaseScope, scriptsFrameSupported, understandsScriptScope } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -143,9 +143,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   }
   function resolveScope(requested, args, context) {
     if (!requested.leaseId) return { browserId: bridge.resolve(args.browserId).browserId, tabId: requested.tabId };
-    const row = store.byLeaseId(requested.leaseId);
-    if (!row || row.principal !== caller(context)) fail('LEASE_REQUIRED', 'scope.leaseId must name a live lease you hold.');
-    return { leaseId: row.lease_id, browserId: row.browser_id, tabId: row.tab_id };
+    return leaseScope(requested, store.byLeaseId(requested.leaseId), caller(context));
   }
   const scriptAck = (browserId, revision, timeoutMs) => new Promise((resolve, reject) => {
     const done = () => delivered.get(browserId)?.revision >= revision;
@@ -158,13 +156,14 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // A lease-scoped script is installed in its tab right away: wait until the extension holds the
   // new revision, then run a no-op in the tab, which attaches it and applies the CDP-path scripts.
   // Failure here is reported, never thrown: the script stays saved and applies on the next action.
-  async function armScript({ script, revision }, context) {
-    if (!script.scope?.leaseId || !script.enabled) return {};
+  async function armScript({ script, revision }, context, requestedLeaseId) {
+    const leaseId = script.scope?.leaseId ?? requestedLeaseId;
+    if (!script.scope || !leaseId || !script.enabled) return {};
     try {
       if (!understandsScriptScope(bridge.resolve(script.scope.browserId))) return { armed: false, armError: { code: 'EXTENSION_TOO_OLD',
         message: 'This browser runs a bezbrowser extension older than 0.7.0; it receives the script once it updates.' } };
       await scriptAck(script.scope.browserId, revision, 5000);
-      await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId: script.scope.leaseId },
+      await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId },
         context, 'script.run', { code: 'true', script: 'arm' });
       if (scripts.revision() !== revision) return { armed: false, armError: { code: 'SCRIPT_CHANGED',
         message: 'Scripts changed while arming; the latest save reports its own armed state.' } };
@@ -430,7 +429,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const { browserId: _browser, ...input } = args;
       const result = scripts.save(input, { resolveScope: requested => resolveScope(requested, args, context) });
       for (const connection of bridge.list()) syncScripts(connection);
-      return { ...result, ...await armScript(result, context) };
+      return { ...result, ...await armScript(result, context, input.scope?.leaseId) };
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
       deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));

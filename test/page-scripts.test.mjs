@@ -7,8 +7,8 @@ import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { PageScriptStore, scriptsFrameSupported } from '../src/page-scripts.mjs';
 import { createBrowserService } from '../src/browser.mjs';
-import { createPageScripts, deliveryPlan, scriptsForTab, armingChanged, registrations, relayId, fallbackExpression, fallbackWorldName } from '../extension/page-scripts.js';
-import { scopeRequest, deliverable, eventAccepted, eventWorld, understandsScriptScope } from '../src/page-scripts.mjs';
+import { createPageScripts, deliveryPlan, scriptsForTab, armingChanged, registrations, relayId, fallbackExpression, fallbackWorldName, eventNames, planFallback, fallbackEntry } from '../extension/page-scripts.js';
+import { scopeRequest, deliverable, eventAccepted, eventWorld, understandsScriptScope, leaseScope } from '../src/page-scripts.mjs';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { event } from './extension-fixtures.mjs';
@@ -184,7 +184,7 @@ test('scopeRequest table', () => {
   assert.equal(scopeRequest(null), undefined);
   assert.deepEqual(scopeRequest({ leaseId: 'L' }), { leaseId: 'L' });
   assert.deepEqual(scopeRequest({ tabId: 0 }), { tabId: 0 });
-  assert.deepEqual(scopeRequest({ leaseId: 'L', tabId: 3 }), { leaseId: 'L' });
+  assert.deepEqual(scopeRequest({ leaseId: 'L', tabId: 3 }), { leaseId: 'L', tabId: 3 });
   for (const bad of [{}, [], 'x', { tabId: -1 }, { tabId: 1.5 }, { leaseId: '' }])
     assert.throws(() => scopeRequest(bad), { code: 'INVALID_SCRIPT_SCOPE' });
 });
@@ -519,4 +519,53 @@ test('armingChanged: a lease change re-arms a tab only when its set of armed scr
   ];
   for (const [before, after, expected, name] of cases) assert.equal(armingChanged(scripts, 1, before, after, 100), expected, name);
   assert.equal(armingChanged([{ name: 't', scope: { tabId: 1 } }], 1, live('A'), { leaseId: 'B', expiresAt: 0 }, 100), false);
+});
+
+test('leaseScope table: a leaseId names the live lease the caller holds; with a tabId the scope pins the tab, not the lease', () => {
+  const row = { lease_id: 'L', principal: 'p', browser_id: 'b', tab_id: 3 };
+  const cases = [
+    [{ leaseId: 'L' }, row, 'p', { leaseId: 'L', browserId: 'b', tabId: 3 }],
+    [{ leaseId: 'L', tabId: 3 }, row, 'p', { browserId: 'b', tabId: 3 }],
+    [{ leaseId: 'L', tabId: 4 }, row, 'p', 'LEASE_REQUIRED'],
+    [{ leaseId: 'L' }, row, 'other', 'LEASE_REQUIRED'],
+    [{ leaseId: 'L', tabId: 3 }, undefined, 'p', 'LEASE_REQUIRED'],
+    [{ leaseId: 'L', tabId: 3 }, { ...row, principal: 'other' }, 'p', 'LEASE_REQUIRED'],
+  ];
+  for (const [requested, lease, principal, expected] of cases) {
+    if (typeof expected === 'string') assert.throws(() => leaseScope(requested, lease, principal), { code: expected }, JSON.stringify(requested));
+    else assert.deepEqual(leaseScope(requested, lease, principal), expected, JSON.stringify(requested));
+  }
+});
+
+test('eventNames table: a script still saved for a tab keeps its name for that tab whatever its lease', () => {
+  const scripts = [
+    { name: 'unscoped' },
+    { name: 'tab', scope: { browserId: 'b', tabId: 1 } },
+    { name: 'lease', scope: { browserId: 'b', tabId: 1, leaseId: 'L' } },
+    { name: 'other', scope: { browserId: 'b', tabId: 2 } },
+  ];
+  assert.deepEqual(eventNames(scripts, 1), ['unscoped', 'tab', 'lease']);
+  assert.deepEqual(eventNames(scripts, 2), ['unscoped', 'other']);
+  assert.deepEqual(eventNames([], 1), []);
+  assert.deepEqual(eventNames(undefined, 1), []);
+});
+
+test('planFallback table: keep a registration whose script and expression are unchanged, add and remove the rest', () => {
+  const kept = { identifier: 'i1', name: 'a', expression: 'x', worldName: undefined, evaluated: true };
+  const cases = [
+    [[], [{ name: 'a', expression: 'x' }], { keep: [], remove: [], add: [{ name: 'a', expression: 'x' }] }],
+    [[kept], [{ name: 'a', expression: 'x' }], { keep: [kept], remove: [], add: [] }],
+    [[kept], [], { keep: [], remove: [kept], add: [] }],
+    [[kept], [{ name: 'a', expression: 'y' }], { keep: [], remove: [kept], add: [{ name: 'a', expression: 'y' }] }],
+    [[kept], [{ name: 'a', expression: 'x', worldName: 'w' }], { keep: [], remove: [kept], add: [{ name: 'a', expression: 'x', worldName: 'w' }] }],
+  ];
+  for (const [existing, wanted, expected] of cases) assert.deepEqual(planFallback(existing, wanted), expected, JSON.stringify(wanted));
+});
+
+test('fallbackEntry keys a registration by name, world and the exact expression the page would get', () => {
+  const script = { name: 'e', code: 'bezbrowser.emit("a",1)', matches: ['<all_urls>'], scope: { browserId: 'b', tabId: 1 }, world: 'MAIN' };
+  const entry = fallbackEntry(script);
+  assert.deepEqual([entry.name, entry.worldName, entry.script], ['e', undefined, script]);
+  assert.equal(entry.expression, fallbackExpression(script));
+  assert.equal(fallbackEntry({ ...script, world: 'USER_SCRIPT' }).worldName, 'bezbrowser-scripts');
 });
