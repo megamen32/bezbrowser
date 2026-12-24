@@ -673,3 +673,25 @@ test('a live lease of another owner is not taken without force, and the refusal 
     { principal: 'owner/client:rc2-lead-0323' });
   assert.equal(taken.fence, held.fence + 1, 'an explicit force takes the tab and advances the fence');
 });
+
+test('a tab action without a lease takes a short implicit lease that an explicit claim of the same credential takes over', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const before = Date.now();
+  const result = await f.service.callTool('browser_evaluate', { tabId: 1, expression: '1' }, { principal: 'owner/client:diagnostic' });
+  assert.ok(result.implicitLease, 'the reply reports the implicit lease');
+  assert.ok(result.implicitLease.expiresAt <= before + 5 * 60 * 1000 + 1000, 'an implicit lease is short, not six hours');
+  assert.equal(Object.hasOwn(result.implicitLease, 'leaseId'), false);
+  const row = f.service.store.row('test-browser', 1);
+  assert.ok(row.ttl_ms <= 5 * 60 * 1000);
+  const runner = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'autopilot-runner' }, { principal: 'owner/client:herder-runner' });
+  assert.ok(runner.fence > row.fence, 'the explicit claim takes the implicit lease without force');
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'other' }, { principal: 'owner/client:diagnostic' }),
+    { code: 'TAB_LEASED' }, 'explicit leases stay protected');
+});
+
+test('an implicit lease of one client does not block the same client claiming with an owner label', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  await f.service.callTool('browser_cdp', { tabId: 1, method: 'Runtime.evaluate', params: { expression: '1' } }, { principal: 'owner/client:herder-runner' });
+  const claimed = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'autopilot-runner' }, { principal: 'owner/client:herder-runner' });
+  assert.equal(claimed.owner, 'autopilot-runner');
+});
