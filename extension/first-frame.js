@@ -1,11 +1,15 @@
 // Chrome drops presses and keys, but not mouse moves, until a page has painted for the first time. A background tab
-// is never painted, so after a navigation a click there answered "clicked" and did nothing. A screenshot makes Chrome
-// draw one frame; the picture itself is thrown away. This runs as its own step before the input: the frame also gives
-// a password manager its chance to cut the debugger off, and here that costs nothing and may be repeated.
+// is never painted, so after a navigation a click there answered "clicked" and did nothing. A tab that is told it has
+// the focus is drawn like the one in front, so it is told so for one frame. A screenshot would not do: in such a tab
+// it may hang, and a small one makes the page small for a moment. This runs as its own steps before the input: the
+// focus also gives a password manager its chance to cut the debugger off, and here that may be repeated.
 import { repeatable, suggestionsSettled } from './foreign-frames.js';
 
 export const NEVER_PAINTED = `document.visibilityState === 'hidden' && performance.getEntriesByType('paint').length === 0`;
-const ONE_FRAME = { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } };
+const painted = leave => `new Promise(done => {
+  setTimeout(done, 1000); new PerformanceObserver(done).observe({ type: 'paint', buffered: true });
+  requestAnimationFrame(() => requestAnimationFrame(done));
+})${leave ? '.then(() => { document.activeElement?.blur?.(); })' : ''}`;
 
 const PRESSING = new Set(['click', 'key']);
 const WITHOUT_INPUT = new Set(['read', 'count']);
@@ -23,17 +27,20 @@ export const readyExpression = leave => `(() => { ${leave ? 'if (!document.hasFo
 
 // What is left to do once the page has said whether it was never painted.
 // The first frame also carries out autofocus, so the field is left again after it.
-export const preparationPlan = (neverPainted, leave) => !neverPainted ? [] : ['draw', 'settle', ...(leave ? ['ready'] : [])];
+export const preparationPlan = (neverPainted, leave) => !neverPainted ? [] : ['focus', 'draw', 'unfocus', 'settle', ...(leave ? ['ready'] : [])];
 
 // A page that cannot be drawn gets its input as before.
 export async function paintFirst(step, leave = false) {
+  const focus = enabled => repeatable(() => step('cdp', { method: 'Emulation.setFocusEmulationEnabled', params: { enabled } }));
   const effects = {
     ready: () => repeatable(() => step('evaluate', { expression: readyExpression(leave), awaitPromise: false })),
-    draw: () => repeatable(() => step('cdp', { method: 'Page.captureScreenshot', params: ONE_FRAME })),
+    focus: () => focus(true),
+    draw: () => repeatable(() => step('evaluate', { expression: painted(leave), awaitPromise: true })),
+    unfocus: () => focus(false),
     settle: () => suggestionsSettled(step),
   };
-  try {
-    const answer = await effects.ready();
-    for (const effect of preparationPlan(answer?.result?.value === true, leave)) await effects[effect]();
-  } catch { /* the input itself reports a tab that is gone */ }
+  let answer;
+  try { answer = await effects.ready(); } catch { return; } // the input itself reports a tab that is gone
+  // Each one is tried even if another failed: the focus must not stay, and the field must be left.
+  for (const effect of preparationPlan(answer?.result?.value === true, leave)) await effects[effect]().catch(() => {});
 }

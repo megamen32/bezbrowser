@@ -600,7 +600,7 @@ test('getting a page ready for input stays out of the stored steps of a request'
     return {}; });
   const type={tabId:1,selector:'#p',text:'synthetic',expectedHosts:['site.test'],clear:true,submit:true,requestId:'R'};
   await f.service.callTool('browser_type',type,{principal:'a'});
-  assert.ok(seen.includes('Page.captureScreenshot'),'the page was not drawn before the click');
+  assert.ok(seen.includes('Emulation.setFocusEmulationEnabled'),'the page was not drawn before the click');
   const stored=[0,1,2,3,4,5].map(index=>f.service.store.commandFind(index?'R:'+index:'R','a')?.operation);
   assert.deepEqual(stored,['cdp','cdp','cdp','evaluate','click',undefined]);
   seen.length=0;
