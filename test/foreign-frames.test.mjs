@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createForeignFrames, debuggerLost, foreignFrameRefusal, isMouseMove, repeatable, staysQuiet, suggestionsSettled } from '../extension/foreign-frames.js';
+import { createForeignFrames, debuggerLost, foreignFrameRefusal, isMouseMove, repeatable, staysQuiet, sendAgain, suggestionsSettled } from '../extension/foreign-frames.js';
 
 const refusal = 'Cannot access a chrome-extension:// URL of different extension';
 
@@ -48,18 +48,31 @@ test('waiting for the suggestions ends with the time of the action', async () =>
 
 test('a command refused because of a foreign frame is sent again without the frame', async () => {
   const event = { addListener() {}, removeListener() {} };
-  const run = async failures => {
+  const run = async (failures, check) => {
     const calls = [];
     const frames = createForeignFrames({ chrome: { runtime: { getURL: () => 'chrome-extension://own/' },
       tabs: { onRemoved: event, get: async () => ({ url: 'https://a.example/' }) },
       scripting: { executeScript: async () => { calls.push('sweep'); } },
       debugger: { sendCommand: async (target, method) => { calls.push(method); const message = failures.shift(); if (message) throw new Error(message); return 'answer'; } } } });
-    const result = await frames.send({ tabId: 7 }, 'Input.dispatchKeyEvent', {}).catch(error => error.message);
+    const result = await frames.send({ tabId: 7 }, 'Input.dispatchKeyEvent', {}, check).catch(error => error.message);
     return [result, calls.join(), frames.quiet(7)];
   };
   assert.deepEqual(await run([refusal]), ['answer', 'Input.dispatchKeyEvent,sweep,Emulation.setFocusEmulationEnabled,Input.dispatchKeyEvent', true]);
   // Chrome may already have carried out a command it was handling when it detached.
   assert.deepEqual(await run(['Detached while handling command.']), ['Detached while handling command.', 'Input.dispatchKeyEvent', false]);
+  // Cancelled during the pause: the tab may belong to another command by now.
+  assert.deepEqual(await run([refusal], () => { throw new Error('cancelled'); }), ['cancelled', 'Input.dispatchKeyEvent,sweep', true]);
+});
+
+test('only a refused command is sent again, and not for ever', () => {
+  for (const [message, attemptsLeft, expected] of [
+    [refusal, 3, true],
+    [refusal, 1, true],
+    [refusal, 0, false],
+    ['Detached while handling command.', 3, false],
+    ['other', 3, false],
+    [undefined, 3, false],
+  ]) assert.equal(sendAgain(message && { message }, attemptsLeft), expected, message + ' ' + attemptsLeft);
 });
 
 test('attach leaves an ordinary tab and an ordinary refusal alone', async () => {

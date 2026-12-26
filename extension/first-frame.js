@@ -31,7 +31,7 @@ export const preparationPlan = (neverPainted, leave) => !neverPainted ? [] : ['f
 
 // A page that cannot be drawn gets its input as before.
 export async function paintFirst(step, leave = false) {
-  const focus = enabled => repeatable(() => step('cdp', { method: 'Emulation.setFocusEmulationEnabled', params: { enabled } }));
+  const focus = enabled => repeatable(() => step('cdp', { method: 'Emulation.setFocusEmulationEnabled', params: { enabled } }, { cleanup: !enabled }));
   const effects = {
     ready: () => repeatable(() => step('evaluate', { expression: readyExpression(leave), awaitPromise: false })),
     focus: () => focus(true),
