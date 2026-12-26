@@ -18,7 +18,13 @@ export const windowedSkip = chromeSkip || (existsSync(displayBinary) ? false : '
 // Xvfb picks a free display number itself and writes it to descriptor 3 when it is ready.
 async function startDisplay() {
   const child = spawn(displayBinary, ['-displayfd', '3', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe'] });
-  const [number] = await once(child.stdio[3], 'data');
+  const failed = async (event, signal) => { const [reason] = await once(child, event, { signal }); throw new Error('Xvfb did not start: ' + reason); };
+  const waiting = new AbortController();
+  const limit = AbortSignal.any([waiting.signal, AbortSignal.timeout(10_000)]);
+  const waits = [once(child.stdio[3], 'data', { signal: limit }), failed('exit', limit)];
+  waits.forEach(wait => wait.catch(() => {}));
+  let number;
+  try { [number] = await Promise.race(waits); } catch (error) { child.kill('SIGKILL'); throw error; } finally { waiting.abort(); }
   return { process: child, name: ':' + number.toString().trim() };
 }
 
