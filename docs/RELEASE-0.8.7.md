@@ -12,7 +12,7 @@
   send the text to the next page.
 - Meant for a hub that fills in a saved password: it knows the sites, the agent never sees the value.
   Calls without `expectedHosts` behave as before.
-- The Rust preview server cannot make this check and refuses `expectedHosts`.
+- The Rust preview server and the page (WebMCP) runtime cannot make this check: they refuse `expectedHosts`.
 
 Known limit: a page that navigates by itself between focusing the field and inserting the text (a few
 milliseconds inside the extension) is not covered by the tag.

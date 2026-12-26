@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { siteExpected, siteGuardPlan, siteGuardExpression } from '../extension/site-guard.js';
+import { typePlan } from '../extension/tab-tools.js';
 
 test('a site matches itself and its subdomains only', () => {
   for (const [host, sites, want] of [
@@ -37,4 +38,13 @@ test('the page expression marks the field and reports the host', () => {
   assert.equal(vm.runInNewContext(siteGuardExpression('#p', 'tag-1'), context), 'router.example');
   assert.deepEqual(marks, { 'data-bezbrowser-guard': 'tag-1' });
   assert.throws(() => vm.runInNewContext(siteGuardExpression('#none', 'tag-1'), context), /did not match/);
+});
+
+test('typing is planned as a plain insert or a submission', () => {
+  for (const [args, want] of [
+    [{ tabId: 1, text: 'a' }, { run: 'type', args: { text: 'a' } }],
+    [{ text: 'a', selector: '#p', clear: false, submit: false }, { run: 'type', args: { text: 'a', selector: '#p', clear: false } }],
+    [{ text: 'a', selector: '#p', submit: true, requestId: 'r' }, { run: 'submit', args: { text: 'a', selector: '#p' } }],
+    [{ text: 'a', submit: true, confirmationSelector: '.m' }, { run: 'submit', args: { text: 'a', confirmationSelector: '.m' } }],
+  ]) assert.deepEqual(typePlan(args), want);
 });

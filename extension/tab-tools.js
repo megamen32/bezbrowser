@@ -54,11 +54,16 @@ export async function typeAndSubmit(step,args) {
   const submitted = expression ? evaluated(await step('evaluate', { expression, awaitPromise: true })) === true : false;
   return { ...typed, submitAttempted: true, submitted, submitMethod };
 }
+export function typePlan({ text, selector, clear, submit: submits, confirmationSelector }) {
+  const field = { text, ...(selector !== undefined ? { selector } : {}), ...(clear !== undefined ? { clear } : {}) };
+  return submits ? { run: 'submit', args: { ...field, ...(confirmationSelector !== undefined ? { confirmationSelector } : {}) } }
+    : { run: 'type', args: field };
+}
 // With expectedHosts the text goes only into the checked field on one of those sites.
+const typeRuns = { submit: typeAndSubmit, type: (step, args) => step('type', args) };
 export async function typeText(step, args, tag) {
-  const checked = await guardSite(step, args, tag);
-  return checked.submit ? typeAndSubmit(step, checked)
-    : step('type', { text: checked.text, ...(checked.selector !== undefined ? { selector: checked.selector } : {}), ...(checked.clear !== undefined ? { clear: checked.clear } : {}) });
+  const plan = typePlan(await guardSite(step, args, tag));
+  return typeRuns[plan.run](step, plan.args);
 }
 
 export function attentionExpression(name,args){
