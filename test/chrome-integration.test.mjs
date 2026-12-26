@@ -90,6 +90,21 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     await call('browser_type',{...argsA,selector:'#synthetic-input',text:'synthetic',clear:true,submit:true,confirmationSelector:'#accepted span',requestId:'synthetic-delayed'});
     const replayCount=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#accepted").childElementCount'})).structuredContent;
     assert.equal(replayCount.result.value,2);
+    const site=createServer((req,res)=>res.writeHead(200,{'content-type':'text/html'}).end('<form onsubmit="return false"><input id="login"><input id="secret" type="password"><button>In</button></form>'));
+    await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
+    t.after(()=>new Promise(resolve=>{site.closeAllConnections();site.close(resolve);}));
+    const guardedTab=(await call('browser_tabs',{action:'create',url:`http://127.0.0.1:${site.address().port}/`})).structuredContent;
+    const guarded={tabId:guardedTab.lease.tabId,leaseId:guardedTab.lease.leaseId};
+    const secretField=async()=>(await call('browser_evaluate',{...guarded,expression:'document.querySelector("#secret").value'})).structuredContent.result.value;
+    for(const [name,input] of [['browser_login',{password:'synthetic-guarded'}],['browser_type',{selector:'#secret',text:'synthetic-guarded'}]]){
+      const refused=await rpc('tools/call',{name,arguments:{browserId,...guarded,...input,expectedHosts:['router.example']}});
+      assert.equal(refused.isError,true);assert.match(JSON.stringify(refused),/SITE_MISMATCH/);
+      assert.equal(await secretField(),'');
+      await call(name,{...guarded,...input,expectedHosts:['router.example','127.0.0.1']});
+      assert.equal(await secretField(),'synthetic-guarded');
+      await call('browser_evaluate',{...guarded,expression:'document.querySelector("#secret").value=""'});
+    }
+    await call('browser_tabs',{action:'close',...guarded});
     if(process.env.BEZBROWSER_ARTIFACT_DIR){
       const target=process.env.BEZBROWSER_ARTIFACT_DIR;
       assert.ok(target.startsWith('/'));

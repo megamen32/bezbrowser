@@ -644,6 +644,53 @@ test('browser_login types a supplied password without echoing it', async t => {
   assert.ok(!JSON.stringify(result).includes('s3cr3t'));
 });
 
+// A small page: one document at a time, fields marked by the real expressions.
+function guardedPage(hosts) {
+  const page={ host:hosts[0], marks:new Set(), typed:[] };
+  const evaluate=expression=>{
+    const mark=/data-bezbrowser-(?:guard|login)',\s*"?'?([\w-]+)/g;
+    if (/autofill = el/.test(expression)) { const field={filled:page.typed.length>0,autofill:false}; return {username:null,password:field}; }
+    for (const [,value] of expression.matchAll(mark)) page.marks.add(value);
+    return page.host;
+  };
+  const handle=async frame=>{
+    if (frame.operation==='evaluate') {
+      const value=evaluate(frame.args.expression);
+      if (/location\.hostname/.test(frame.args.expression) && hosts[1]) { page.host=hosts[1]; page.marks.clear(); }
+      return {result:{value}};
+    }
+    if (frame.operation==='type') {
+      const wanted=/="([^"]+)"\]/.exec(frame.args.selector)?.[1];
+      if (!page.marks.has(wanted)) throw Object.assign(new Error('No element to type into'),{code:'EVALUATION_FAILED'});
+      page.typed.push([page.host,frame.args.text]); return {typed:true,characters:frame.args.text.length};
+    }
+    return {result:{value:true}};
+  };
+  return {page,handle};
+}
+
+for (const [tool,extra] of [['browser_type',{selector:'#p',text:'s3cr3t-value'}],['browser_type',{selector:'#p',text:'s3cr3t-value',submit:true}],['browser_login',{password:'s3cr3t-value'}]]) {
+  const call=(f,requestId)=>f.service.callTool(tool,{tabId:1,expectedHosts:['router.example'],requestId,...extra},{principal:'a'});
+  const name=`${tool}${extra.submit?' with submit':''}`;
+  test(`${name} types a guarded value on its site`, async t => {
+    const {page,handle}=guardedPage(['admin.router.example']); const f=await fixture(t,handle);
+    const result=await call(f,'g1');
+    assert.deepEqual(page.typed,[['admin.router.example','s3cr3t-value']]);
+    assert.ok(!JSON.stringify(result).includes('s3cr3t'));
+  });
+  test(`${name} never types a guarded value on another site`, async t => {
+    const {page,handle}=guardedPage(['other.example']); const f=await fixture(t,handle);
+    await assert.rejects(call(f,'g2'),error=>{
+      assert.equal(error.code,'SITE_MISMATCH'); assert.match(error.message,/other\.example/); assert.ok(!error.message.includes('s3cr3t')); return true; });
+    assert.deepEqual(page.typed,[]);
+  });
+  test(`${name} never types a guarded value after the tab moved to another site`, async t => {
+    const {page,handle}=guardedPage(['router.example','other.example']); const f=await fixture(t,handle);
+    await assert.rejects(call(f,'g3'));
+    assert.deepEqual(page.typed,[]);
+  });
+}
+
 test('the same owner re-claiming its active tab keeps the lease id and fence and extends expiry', async t => {
   const f = await fixture(t, async () => ({ ok: true }));
   const herder = { principal: 'owner/client:herder-chatgpt' };
