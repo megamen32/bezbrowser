@@ -29,6 +29,7 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
+import {repeatable} from '../extension/foreign-frames.js';
 import {assertSite,checkedSites,writeGuarded} from '../extension/site-guard.js';
 import {attentionExpression,focusExpression,submit,typeText} from '../extension/tab-tools.js';
 export {submissionConfirmationPlan} from '../extension/tab-tools.js';
@@ -83,11 +84,12 @@ const fieldFilled = field => field?.filled === true;
 // With expectedHosts nothing is typed or submitted unless the tab shows one of those sites.
 async function login(step, args) {
   const sites = checkedSites(args.expectedHosts);
-  const state = async () => evaluated(await step('evaluate', { expression: LOGIN_STATE, awaitPromise: false })) ?? {};
-  const located = await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
+  // Looking and filling with clear may be done twice; clicks, keys and the submit may not.
+  const state = async () => evaluated(await repeatable(() => step('evaluate', { expression: LOGIN_STATE, awaitPromise: false }))) ?? {};
+  const located = await repeatable(() => step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false }));
   if (sites) assertSite(evaluated(located), sites);
   const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
-    : step('type', { selector, text, clear: true });
+    : repeatable(() => step('type', { selector, text, clear: true }));
   let current = await state();
   if (args.username !== undefined && current.username)
     await type(USER_FIELD, args.username);

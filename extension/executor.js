@@ -11,12 +11,13 @@ import {createContentAdapters,CONTENT_OPERATIONS} from './content-adapters.js';
 import {createSessionControl,CONTROL_TAB_OPERATIONS} from './session-control.js';
 import {createSitePolicy} from './site-policy.js';
 import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
+import { createForeignFrames } from './foreign-frames.js';
 import {createAccountTransfer,ACCOUNT_OPERATIONS} from './account-transfer.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.7';
+export const RUNTIME_CODE_VERSION = '0.8.8';
 
 import {tabTools} from './tab-tools.js';
 import { armingChanged, bindingScriptEvent, eventNames, fallbackBinding, fallbackEntry, planFallback, scriptRunPlan, scriptsForTab } from './page-scripts.js';
@@ -46,7 +47,7 @@ export function createExecutor({ chrome, now = Date.now,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
-  const attached = new Set();
+  const attached = new Set(), foreignFrames = createForeignFrames({ chrome });
   const attachments = new Map();
   const focusInitialized = new Set();
   const pageInitialized = new Set();
@@ -370,13 +371,13 @@ export function createExecutor({ chrome, now = Date.now,
     const work={runner:runners.get(command)};attachments.set(id,work);
     work.promise=(async()=>{
       if (!attached.has(id)) {
-        await debuggerCall(command, connection, () => chrome.debugger.attach({ tabId: id }, '1.3'));
+        await debuggerCall(command, connection, () => foreignFrames.attach(id));
         attached.add(id);
       }
       // Only initialization is shared with out-of-band dialog control; a page
       // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
-      if (emulateFocus && !focusInitialized.has(id)) {
+      if (emulateFocus && !focusInitialized.has(id) && !foreignFrames.quiet(id)) {
         await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
           { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
         focusInitialized.add(id);guard(command,connection,true);
@@ -466,7 +467,7 @@ export function createExecutor({ chrome, now = Date.now,
       }
       guard(command, connection, true);
     }
-    const result = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
+    const result = await debuggerCall(command, connection, () => foreignFrames.send(
       target, method, params), { cleanup });
     guard(command, connection, true, { cleanup });
     return result;
@@ -786,7 +787,7 @@ export function createExecutor({ chrome, now = Date.now,
   function dispose() {
     disconnect(latestConnection);
     disposed = true;
-    dom.dispose?.();features.dispose?.();content.dispose?.();control.dispose?.();ui.dispose?.();void policy.dispose().catch(()=>{});
+    foreignFrames.dispose();dom.dispose?.();features.dispose?.();content.dispose?.();control.dispose?.();ui.dispose?.();void policy.dispose().catch(()=>{});
     chrome.debugger.onEvent.removeListener(onDebuggerEvent);
     chrome.debugger.onDetach.removeListener(onDetach);
     chrome.tabs.onCreated?.removeListener(onCreated);

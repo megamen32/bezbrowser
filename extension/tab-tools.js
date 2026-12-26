@@ -32,7 +32,9 @@ const submitLocateExpression = fieldSelector => `(() => {
   if (!form) return 'key';
   const button = [...form.querySelectorAll('button:not([type]), button[type=submit], input[type=submit], input[type=image]')]
     .find(el => !el.disabled && el.getClientRects().length > 0);
-  if (button) { button.setAttribute('data-bezbrowser-submit', ''); return 'click'; }
+  // Leave the field first, as a click does: a press gives a background page the focus, and a field that still
+  // is the active one would get it and open a password manager's suggestions.
+  if (button) { button.setAttribute('data-bezbrowser-submit', ''); field.blur(); return 'click'; }
   form.requestSubmit();
   return 'form';
 })()`;

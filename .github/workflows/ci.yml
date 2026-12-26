@@ -76,6 +76,11 @@ jobs:
             grep -E 'error:|page-scripts-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" | head -5 || true
             exit 1
           }
+          node --test test/foreign-frame-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-foreign-frame-test.log" 2>&1 || {
+            echo 'Isolated browser sign-in next to a password manager failed:'
+            grep -E 'error:|foreign-frame-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-foreign-frame-test.log" | head -5 || true
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash

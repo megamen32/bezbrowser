@@ -1,0 +1,73 @@
+// Password managers put a chrome-extension:// frame with their suggestions into the page when a login field gets
+// focus. Chrome lets no other extension debug a page that holds such a frame: it detaches bezbrowser in the middle
+// of a call and refuses to attach again. Taking the frame out while it loads is too late, so a tab where this
+// happened is "quiet" from then on: the frame is removed once, and the tab is no longer told that it has focus.
+// Without focus the password manager shows nothing. Nothing is changed in the other extension.
+
+export const foreignFrameRefusal = message => /Cannot access a chrome-extension:\/\/ URL of different extension/i.test(message ?? '');
+export const debuggerLost = error => [error?.code, error?.details?.reason].includes('DEBUGGER_DETACHED') || /Detached while handling command/i.test(error?.message ?? '')
+  || foreignFrameRefusal(error?.message);
+
+const siteOf = url => { try { return new URL(url).host; } catch { return ''; } };
+// A quiet tab stays quiet while it shows the same site: a sign-in often takes several pages.
+export const staysQuiet = (quietSite, url) => quietSite !== '' && siteOf(url) === quietSite;
+
+export const isMouseMove = (method, params) => method === 'Input.dispatchMouseEvent' && params?.type === 'mouseMoved';
+
+// Runs in the page, in bezbrowser's isolated world, and must not use anything from this module.
+// Closed shadow roots are open to an extension through chrome.dom.
+function removeForeignFrames(ownOrigin) {
+  const shadowOf = node => { try { return chrome.dom.openOrClosedShadowRoot(node); } catch { return null; } };
+  const sweep = root => {
+    for (const node of root.querySelectorAll('*')) {
+      if (node.localName === 'iframe' && node.src.startsWith('chrome-extension://') && !node.src.startsWith(ownOrigin))
+        (root instanceof ShadowRoot ? root.host : node).remove();
+      else { const shadow = shadowOf(node); if (shadow) sweep(shadow); }
+    }
+  };
+  sweep(document);
+}
+
+export function createForeignFrames({ chrome }) {
+  const quietTabs = new Map();
+  const onCommitted = ({ tabId, frameId, url }) => {
+    if (frameId === 0 && quietTabs.has(tabId) && !staysQuiet(quietTabs.get(tabId), url)) quietTabs.delete(tabId);
+  };
+  const onRemoved = tabId => { quietTabs.delete(tabId); };
+  chrome.webNavigation?.onCommitted?.addListener(onCommitted);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  async function attach(tabId) {
+    return repeatable(async () => {
+      try { await chrome.debugger.attach({ tabId }, '1.3'); }
+      catch (error) {
+        if (foreignFrameRefusal(error?.message)) {
+          quietTabs.set(tabId, siteOf((await chrome.tabs.get(tabId)).url));
+          await chrome.scripting.executeScript({ target: { tabId }, func: removeForeignFrames, args: [chrome.runtime.getURL('')], injectImmediately: true });
+        }
+        throw error;
+      }
+    });
+  }
+  // Chrome confirms a mouse move with the next drawn frame. A background tab without focus draws none, so the answer
+  // takes 5 seconds; the press that follows delivers the move at once, and reports a lost debugger too.
+  function send(target, method, params) {
+    const sent = chrome.debugger.sendCommand(target, method, params);
+    if (!quietTabs.has(target.tabId) || !isMouseMove(method, params)) return sent;
+    sent.catch(() => {});
+    return Promise.resolve({});
+  }
+  function dispose() {
+    chrome.webNavigation?.onCommitted?.removeListener(onCommitted);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+  }
+  return { attach, send, quiet: tabId => quietTabs.has(tabId), dispose };
+}
+
+// Repeats work that may be done twice, when the debugger was lost on the way.
+// The pause lets a frame that is just loading or going away settle.
+export async function repeatable(work, attempts = 4, pauseMs = 60) {
+  for (let left = attempts - 1; ; left -= 1) {
+    try { return await work(); } catch (error) { if (left <= 0 || !debuggerLost(error)) throw error; }
+    await new Promise(done => setTimeout(done, pauseMs));
+  }
+}
