@@ -21,13 +21,19 @@ export const leavesField = (operation, args) => operation === 'click'
   || (operation === 'dom.action' && PRESSES.has(args?.action)) || (operation === 'cdp' && args?.params?.type === 'mousePressed');
 export const readyExpression = leave => `(() => { ${leave ? 'if (!document.hasFocus()) document.activeElement?.blur?.(); ' : ''}return ${NEVER_PAINTED}; })()`;
 
+// What is left to do once the page has said whether it was never painted.
+// The first frame also carries out autofocus, so the field is left again after it.
+export const preparationPlan = (neverPainted, leave) => !neverPainted ? [] : ['draw', 'settle', ...(leave ? ['ready'] : [])];
+
 // A page that cannot be drawn gets its input as before.
 export async function paintFirst(step, leave = false) {
-  const ready = () => repeatable(() => step('evaluate', { expression: readyExpression(leave), awaitPromise: false }));
+  const effects = {
+    ready: () => repeatable(() => step('evaluate', { expression: readyExpression(leave), awaitPromise: false })),
+    draw: () => repeatable(() => step('cdp', { method: 'Page.captureScreenshot', params: ONE_FRAME })),
+    settle: () => suggestionsSettled(step),
+  };
   try {
-    if ((await ready())?.result?.value !== true) return;
-    await repeatable(() => step('cdp', { method: 'Page.captureScreenshot', params: ONE_FRAME }));
-    await suggestionsSettled(step);
-    if (leave) await ready(); // the first frame also carries out autofocus
+    const answer = await effects.ready();
+    for (const effect of preparationPlan(answer?.result?.value === true, leave)) await effects[effect]();
   } catch { /* the input itself reports a tab that is gone */ }
 }
