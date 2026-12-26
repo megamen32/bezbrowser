@@ -1,6 +1,6 @@
 // Shared fixture for the real-Chromium page-script boundary tests: one isolated server, Chromium with
 // the extension, a fixture web server and a bezbrowser MCP client, all under a unique tempdir.
-import { mkdtempSync, cpSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, cpSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -13,14 +13,38 @@ import { startServer } from '../src/server.mjs';
 export const chromeSkip = !process.env.BEZBROWSER_CHROME && 'Set BEZBROWSER_CHROME to a full Chrome/Chromium build with extension support.';
 export const plainPage = '<!doctype html><meta charset="utf-8"><title>plain</title>';
 
-export async function startFixture(t, { label = 'page-scripts-chrome', pages = { '/': plainPage }, otherExtensions = [] } = {}) {
+// Chrome's helper processes write into the profile for a moment after the browser is gone. rmSync retries only the
+// folder it stumbled over, not the files that appeared above it, so the whole removal is repeated.
+export async function removeProfile(directory) {
+  for (let left = 30; ; left -= 1) {
+    try { return rmSync(directory, { recursive: true, force: true }); } catch (error) { if (left <= 0) throw error; }
+    await new Promise(done => setTimeout(done, 100));
+  }
+}
+
+const displayBinary = '/usr/bin/Xvfb';
+export const windowedSkip = chromeSkip || (existsSync(displayBinary) ? false : 'Needs ' + displayBinary);
+// Xvfb picks a free display number itself and writes it to descriptor 3 when it is ready.
+async function startDisplay() {
+  const child = spawn(displayBinary, ['-displayfd', '3', '-screen', '0', '1280x900x24', '-nolisten', 'tcp'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe'] });
+  const failed = async (event, signal) => { const [reason] = await once(child, event, { signal }); throw new Error('Xvfb did not start: ' + reason); };
+  const waiting = new AbortController();
+  const limit = AbortSignal.any([waiting.signal, AbortSignal.timeout(10_000)]);
+  const waits = [once(child.stdio[3], 'data', { signal: limit }), failed('exit', limit)];
+  waits.forEach(wait => wait.catch(() => {}));
+  let number;
+  try { [number] = await Promise.race(waits); } catch (error) { child.kill('SIGKILL'); throw error; } finally { waiting.abort(); }
+  return { process: child, name: ':' + number.toString().trim() };
+}
+
+export async function startFixture(t, { label = 'page-scripts-chrome', pages = { '/': plainPage }, otherExtensions = [], windowed = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'bezbrowser-' + label + '-'));
   const web = createServer((request, response) => {
     const url = new URL(request.url, 'http://fixture.test');
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(pages[url.pathname] ?? plainPage);
   });
-  let runtime, chrome, chromeLog = '', spawnError;
+  let runtime, chrome, display, chromeLog = '', spawnError;
   async function stopChrome() {
     if (!chrome || chrome.exitCode !== null || chrome.signalCode !== null) return;
     const exited = once(chrome, 'exit').catch(() => {});
@@ -34,9 +58,10 @@ export async function startFixture(t, { label = 'page-scripts-chrome', pages = {
   }
   t.after(async () => {
     await stopChrome();
+    display?.process.kill('SIGKILL');
     if (runtime) await runtime.close();
     if (web.listening) await new Promise(done => { web.close(done); web.closeAllConnections(); });
-    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(directory);
   });
   await new Promise((done, reject) => { web.once('error', reject); web.listen(0, '127.0.0.1', done); });
   const origin = 'http://127.0.0.1:' + web.address().port;
@@ -50,11 +75,13 @@ export async function startFixture(t, { label = 'page-scripts-chrome', pages = {
     serverUrl: 'ws://127.0.0.1:' + port + '/bridge', deviceKey: config.deviceKey, browserLabel: label,
   }), { mode: 0o600 });
   const extensions = [extension, ...otherExtensions].join(',');
+  // Headless Chrome calls every tab visible; only a windowed one has real background tabs.
+  if (windowed) display = await startDisplay();
   chrome = spawn(process.env.BEZBROWSER_CHROME, [
-    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',
+    ...(windowed ? [] : ['--headless=new']), '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',
     '--disable-component-update', '--disable-sync', '--no-first-run', '--no-default-browser-check',
     '--user-data-dir=' + join(directory, 'profile'), '--disable-extensions-except=' + extensions, '--load-extension=' + extensions, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true, ...(windowed ? { env: { ...process.env, DISPLAY: display.name } } : {}) });
   chrome.stderr.on('data', chunk => { chromeLog = (chromeLog + chunk.toString()).slice(-16000); });
   chrome.on('error', error => { spawnError = error; });
   async function waitFor(fn, timeoutMs = 15000) {

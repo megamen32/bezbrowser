@@ -81,6 +81,12 @@ jobs:
             grep -E 'error:|foreign-frame-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-foreign-frame-test.log" | head -5 || true
             exit 1
           }
+          test -x /usr/bin/Xvfb
+          node --test test/background-input-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-background-input-test.log" 2>&1 || {
+            echo 'Isolated browser input into a background tab failed:'
+            grep -E 'error:|background-input-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-background-input-test.log" | head -5 || true
+            exit 1
+          }
 
       - name: Package and verify public source
         shell: bash

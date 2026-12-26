@@ -548,7 +548,9 @@ test('one timed-out tab does not hide another tab event', async t => {
 test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
   const seen=[];
   let submitMode='key';
-  const f=await fixture(t, async frame=>{ seen.push(frame);
+  const f=await fixture(t, async frame=>{
+    if (/getEntriesByType\('paint'\)/.test(frame.args.expression)) return {result:{value:false}}; // a page that was painted
+    seen.push(frame);
     if (frame.operation==='type') return {typed:true,characters:2};
     if (frame.operation==='evaluate' && /data-bezbrowser-submit/.test(frame.args.expression)) return {result:{value:submitMode}};
     return {result:{value:true}}; });
@@ -585,6 +587,25 @@ test('a disconnected submission is never sent twice with the same operation key'
   await f.connect('worker-2');
   await assert.rejects(f.service.callTool('browser_type',args,{principal:'a'}));
   assert.equal(clicks,1);
+});
+
+test('getting a page ready for input stays out of the stored steps of a request', async t => {
+  const seen=[];
+  const f=await fixture(t, async frame=>{ seen.push(frame.args.method??frame.operation);
+    if(/getEntriesByType/.test(frame.args.expression)) return {result:{value:true}}; // a page that was never painted
+    if(/fieldHost/.test(frame.args.params?.functionDeclaration)) return {result:{value:'site.test'}};
+    if(/writeField/.test(frame.args.params?.functionDeclaration)) return {result:{value:''}};
+    if(frame.args.method==='Runtime.evaluate') return {result:{objectId:'field',value:1}};
+    if(frame.operation==='evaluate') return {result:{value:'click'}};
+    return {}; });
+  const type={tabId:1,selector:'#p',text:'synthetic',expectedHosts:['site.test'],clear:true,submit:true,requestId:'R'};
+  await f.service.callTool('browser_type',type,{principal:'a'});
+  assert.ok(seen.includes('Page.captureScreenshot'),'the page was not drawn before the click');
+  const stored=[0,1,2,3,4,5].map(index=>f.service.store.commandFind(index?'R:'+index:'R','a')?.operation);
+  assert.deepEqual(stored,['cdp','cdp','cdp','evaluate','click',undefined]);
+  seen.length=0;
+  await f.service.callTool('browser_type',type,{principal:'a'});
+  assert.deepEqual(seen,[],'a repeated request touched the page again');
 });
 
 test('submission refuses to send when confirmation baseline cannot be read', async t => {
