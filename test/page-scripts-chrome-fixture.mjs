@@ -13,7 +13,7 @@ import { startServer } from '../src/server.mjs';
 export const chromeSkip = !process.env.BEZBROWSER_CHROME && 'Set BEZBROWSER_CHROME to a full Chrome/Chromium build with extension support.';
 export const plainPage = '<!doctype html><meta charset="utf-8"><title>plain</title>';
 
-export async function startFixture(t, { label = 'page-scripts-chrome', pages = { '/': plainPage } } = {}) {
+export async function startFixture(t, { label = 'page-scripts-chrome', pages = { '/': plainPage }, otherExtensions = [] } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'bezbrowser-' + label + '-'));
   const web = createServer((request, response) => {
     const url = new URL(request.url, 'http://fixture.test');
@@ -29,12 +29,14 @@ export async function startFixture(t, { label = 'page-scripts-chrome', pages = {
     await Promise.race([exited, new Promise(done => { timer = setTimeout(done, 2000); })]);
     clearTimeout(timer);
     if (chrome.exitCode === null && chrome.signalCode === null) { chrome.kill('SIGKILL'); await exited; }
+    // Helper processes may outlive the browser and still write into its profile.
+    try { process.kill(-chrome.pid, 'SIGKILL'); } catch {}
   }
   t.after(async () => {
     await stopChrome();
     if (runtime) await runtime.close();
     if (web.listening) await new Promise(done => { web.close(done); web.closeAllConnections(); });
-    rmSync(directory, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   await new Promise((done, reject) => { web.once('error', reject); web.listen(0, '127.0.0.1', done); });
   const origin = 'http://127.0.0.1:' + web.address().port;
@@ -47,11 +49,12 @@ export async function startFixture(t, { label = 'page-scripts-chrome', pages = {
   writeFileSync(join(extension, 'bootstrap.json'), JSON.stringify({
     serverUrl: 'ws://127.0.0.1:' + port + '/bridge', deviceKey: config.deviceKey, browserLabel: label,
   }), { mode: 0o600 });
+  const extensions = [extension, ...otherExtensions].join(',');
   chrome = spawn(process.env.BEZBROWSER_CHROME, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',
     '--disable-component-update', '--disable-sync', '--no-first-run', '--no-default-browser-check',
-    '--user-data-dir=' + join(directory, 'profile'), '--disable-extensions-except=' + extension, '--load-extension=' + extension, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    '--user-data-dir=' + join(directory, 'profile'), '--disable-extensions-except=' + extensions, '--load-extension=' + extensions, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
   chrome.stderr.on('data', chunk => { chromeLog = (chromeLog + chunk.toString()).slice(-16000); });
   chrome.on('error', error => { spawnError = error; });
   async function waitFor(fn, timeoutMs = 15000) {

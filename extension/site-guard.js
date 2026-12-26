@@ -1,4 +1,5 @@
 import {ExecutorError} from './common.js';
+import {repeatable} from './foreign-frames.js';
 
 // A guarded value may be typed only on the sites it belongs to. The field is held
 // as an object of its document: the host is read from that document and the value
@@ -77,7 +78,11 @@ export function pageAnswer(response) {
 
 // Types text into the field that the expression find returns, on one of sites only.
 // The answer does not tell the length: the text may be a password the caller must not know.
-export async function writeGuarded(step, { find, sites, text, clear = true }) {
+// With clear the same text may be written twice, so a password manager that cuts the debugger off does no harm.
+export function writeGuarded(step, options) {
+  return options.clear === false ? writeOnce(step, options) : repeatable(() => writeOnce(step, options));
+}
+async function writeOnce(step, { find, sites, text, clear = true }) {
   const runtime = async (method, params) => pageAnswer(await step('cdp', { method: `Runtime.${method}`, params }));
   const { objectId } = await runtime('evaluate', { expression: find });
   if (!objectId) throw new ExecutorError('EVALUATION_FAILED', 'Selector did not match an element', { dispatched: false });
