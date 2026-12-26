@@ -12,6 +12,8 @@ const leaseProperties = { ...browserProperty,
   requestId: { type: 'string', description: 'Optional stable idempotency key. Reusing it does not replay an uncertain command.' },
   timeoutMs: { type: 'integer', minimum: 1, description: 'Execution deadline in milliseconds.' },
 };
+const expectedHosts = { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 },
+  description: 'Type only while the tab shows one of these hosts or a subdomain; otherwise SITE_MISMATCH and nothing is typed. The gptadmin hub sets it for a saved password.' };
 const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const tabSchema = (properties = {}, required = []) => schema({ ...leaseProperties, ...properties }, ['tabId', ...required]);
 const tool = (name, description, inputSchema, readOnly = false) => ({ name, description, inputSchema,
@@ -93,6 +95,7 @@ export const definitions = [
     text: { type: 'string' }, selector: { type: 'string' }, clear: { type: 'boolean', default: false },
     submit: { type: 'boolean', default: false, description: 'Submit after typing: the form\'s submit button, else Enter.' },
     confirmationSelector: { type: 'string', minLength: 1, description: 'Page elements representing accepted messages. A new matching element containing the submitted text confirms acceptance.' },
+    expectedHosts,
   }, ['text'])),
   tool('browser_key', 'Dispatch a keyboard key (Enter, Tab, Escape, ctrl+a, ...) to the owned tab, optionally focusing a CSS selector first.', tabSchema({
     key: { type: 'string' }, selector: { type: 'string', description: 'Focus this element before the key.' },
@@ -104,6 +107,7 @@ export const definitions = [
     usernameSelector: { type: 'string', description: 'CSS selector of the username field. Default: the text/email field before the password field in its form.' },
     passwordSelector: { type: 'string', description: 'CSS selector of the password field. Default: the first visible input[type=password].' },
     submit: { type: 'boolean', default: false, description: 'Submit the form once filled.' },
+    expectedHosts,
   })),
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },

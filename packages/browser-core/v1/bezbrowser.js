@@ -149,6 +149,9 @@ globalThis.BezBrowserWebMCP=(function pageRuntime(specs, actions = actionCore(),
         fail('Unsupported action');
     }
     async function dispatch(driver, name, args) {
+        // The site is not checked here, so a value bound to a site must not be typed.
+        if ('expectedHosts' in args)
+            fail('expectedHosts is not supported here; nothing was typed');
         const tabs = await driver.tabs();
         if (name === 'browser_tabs')
             return driver.tabAction(args, tabs);

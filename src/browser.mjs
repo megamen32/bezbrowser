@@ -29,7 +29,8 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-import {attentionExpression,focusExpression,submit,typeAndSubmit} from '../extension/tab-tools.js';
+import {assertSite,checkedSites,writeGuarded} from '../extension/site-guard.js';
+import {attentionExpression,focusExpression,submit,typeText} from '../extension/tab-tools.js';
 export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
 // Login fields are tagged so later steps address them by a stable selector.
@@ -52,7 +53,7 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() =
   if (!pass && !user) throw new Error('No login field found on this page');
   user?.setAttribute('data-bezbrowser-login', 'user');
   pass?.setAttribute('data-bezbrowser-login', 'pass');
-  return true;
+  return location.hostname;
 })()`;
 const evaluated = response => response?.result?.value;
 export function multiEventWaitPlan(args) {
@@ -79,16 +80,21 @@ const fieldFilled = field => field?.filled === true;
 // is typed and never echoed; otherwise Chrome's saved-password suggestion is used.
 // Enter is pressed on a suggestion only when Chrome previews it in the field, so a
 // missing suggestion cannot submit an empty form.
+// With expectedHosts nothing is typed or submitted unless the tab shows one of those sites.
 async function login(step, args) {
+  const sites = checkedSites(args.expectedHosts);
   const state = async () => evaluated(await step('evaluate', { expression: LOGIN_STATE, awaitPromise: false })) ?? {};
-  await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
+  const located = await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
+  if (sites) assertSite(evaluated(located), sites);
+  const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
+    : step('type', { selector, text, clear: true });
   let current = await state();
   if (args.username !== undefined && current.username)
-    await step('type', { selector: USER_FIELD, text: args.username, clear: true });
+    await type(USER_FIELD, args.username);
   let source = 'page';
   if (args.password !== undefined) {
     if (!current.password) fail('LOGIN_FIELD_MISSING', 'No password field on this page. Fill the username first and submit, then call again on the password page.');
-    await step('type', { selector: PASS_FIELD, text: args.password, clear: true });
+    await type(PASS_FIELD, args.password);
     source = 'supplied';
   } else {
     const target = current.username && args.username === undefined ? USER_FIELD : current.password ? PASS_FIELD : USER_FIELD;
@@ -691,7 +697,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
       fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
-    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, step => typeAndSubmit(step,args));
+    if (name === 'browser_type' && (args.submit || args.expectedHosts !== undefined)) return withLeaseSteps(connection, args, context, step => typeText(step, args));
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };

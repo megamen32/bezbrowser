@@ -169,6 +169,7 @@ async fn dispatch(
             .unwrap_or_default()
             .as_millis() as u64
     };
+    refuse_guarded(args)?;
     if name == "browser_status" {
         let leases: Vec<_> = app
             .leases
@@ -376,6 +377,16 @@ fn tab_command(args: &Value, epoch: &str) -> Result<Value, Value> {
     )
 }
 
+/// This server cannot check the site before typing, so it must not type a guarded value at all.
+fn refuse_guarded(args: &Value) -> Result<(), Value> {
+    if args.get("expectedHosts").is_none() {
+        return Ok(());
+    }
+    Err(
+        json!({"code":"UNSUPPORTED_OPERATION","message":"This server cannot check expectedHosts; nothing was typed","details":{"dispatched":false}}),
+    )
+}
+
 fn action(name: &str, args: &Value, lease: &Lease, epoch: &str) -> Result<Value, Value> {
     let op = match (name, args["action"].as_str()) {
         ("browser_click", None) => "click",
@@ -451,6 +462,12 @@ fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_guarded_value_is_refused_because_the_site_cannot_be_checked_here() {
+        assert!(refuse_guarded(&json!({"tabId":1,"text":"hi"})).is_ok());
+        let refused = refuse_guarded(&json!({"tabId":1,"expectedHosts":["router.example"]}));
+        assert_eq!(refused.unwrap_err()["code"], "UNSUPPORTED_OPERATION");
+    }
     #[test]
     fn tab_targets() {
         for (args, want) in [
