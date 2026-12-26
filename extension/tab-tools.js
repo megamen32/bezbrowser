@@ -3,7 +3,7 @@ import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
 import {FEATURE_TOOL_OPERATIONS} from './feature-tools.mjs';
 import {contentOperation} from './content-tools.mjs';
 import {ExecutorError} from './common.js';
-import {guardSite} from './site-guard.js';
+import {findFieldExpression,siteGuardPlan,taggedField,writeGuarded} from './site-guard.js';
 
 export const tabTools = new Map();
 export function registerTabTool(schema, execute, operation) {
@@ -45,11 +45,11 @@ export async function submit(step, fieldSelector = null) {
   }
   return how;
 }
-export async function typeAndSubmit(step,args) {
+export async function typeAndSubmit(step,args,type=fields=>step('type',fields)) {
   const count = args.confirmationSelector ? `document.querySelectorAll(${JSON.stringify(args.confirmationSelector)}).length` : null;
   const before = count ? evaluated(await step('evaluate', { expression: count, awaitPromise: false })) : null;
   const expression = submissionConfirmationPlan(args.confirmationSelector, args.text, before);
-  const typed = await step('type', { text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
+  const typed = await type({ text: args.text, ...(args.selector !== undefined ? { selector: args.selector } : {}), ...(args.clear ? { clear: true } : {}) });
   const submitMethod = await submit(step, args.selector ?? null);
   const submitted = expression ? evaluated(await step('evaluate', { expression, awaitPromise: true })) === true : false;
   return { ...typed, submitAttempted: true, submitted, submitMethod };
@@ -60,10 +60,13 @@ export function typePlan({ text, selector, clear, submit: submits, confirmationS
     : { run: 'type', args: field };
 }
 // With expectedHosts the text goes only into the checked field on one of those sites.
-const typeRuns = { submit: typeAndSubmit, type: (step, args) => step('type', args) };
+const typeRuns = { submit: typeAndSubmit, type: (_step, args, type) => type(args) };
 export async function typeText(step, args, tag) {
-  const plan = typePlan(await guardSite(step, args, tag));
-  return typeRuns[plan.run](step, plan.args);
+  const guard = siteGuardPlan(args);
+  const plan = typePlan(guard ? { ...args, selector: taggedField(tag) } : args);
+  const type = guard ? ({ text, clear }) => writeGuarded(step, { find: findFieldExpression(guard.selector, tag), sites: guard.sites, text, clear })
+    : fields => step('type', fields);
+  return typeRuns[plan.run](step, plan.args, type);
 }
 
 export function attentionExpression(name,args){

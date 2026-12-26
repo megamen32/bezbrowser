@@ -644,26 +644,24 @@ test('browser_login types a supplied password without echoing it', async t => {
   assert.ok(!JSON.stringify(result).includes('s3cr3t'));
 });
 
-// A small page: one document at a time, fields marked by the real expressions.
+// A small page: a field object belongs to the document it was found in.
 function guardedPage(hosts) {
-  const page={ host:hosts[0], marks:new Set(), typed:[] };
-  const evaluate=expression=>{
-    const mark=/data-bezbrowser-(?:guard|login)',\s*"?'?([\w-]+)/g;
-    if (/autofill = el/.test(expression)) { const field={filled:page.typed.length>0,autofill:false}; return {username:null,password:field}; }
-    for (const [,value] of expression.matchAll(mark)) page.marks.add(value);
-    return page.host;
-  };
+  const page={ host:hosts[0], document:0, typed:[] };
+  const move=()=>{ if (hosts[1] && page.host!==hosts[1]) { page.host=hosts[1]; page.document++; } };
   const handle=async frame=>{
-    if (frame.operation==='evaluate') {
-      const value=evaluate(frame.args.expression);
-      if (/location\.hostname/.test(frame.args.expression) && hosts[1]) { page.host=hosts[1]; page.marks.clear(); }
-      return {result:{value}};
+    const {operation,args}=frame;
+    if (operation==='evaluate') {
+      if (/autofill = el/.test(args.expression)) return {result:{value:{username:null,password:{filled:page.typed.length>0,autofill:false}}}};
+      return {result:{value:page.host}};
     }
-    if (frame.operation==='type') {
-      const wanted=/="([^"]+)"\]/.exec(frame.args.selector)?.[1];
-      if (!page.marks.has(wanted)) throw Object.assign(new Error('No element to type into'),{code:'EVALUATION_FAILED'});
-      page.typed.push([page.host,frame.args.text]); return {typed:true,characters:frame.args.text.length};
+    if (operation==='cdp' && args.method==='Runtime.evaluate') return {result:{objectId:`field-${page.document}`}};
+    if (operation==='cdp' && args.method==='Runtime.callFunctionOn') {
+      if (args.params.objectId!==`field-${page.document}`) throw Object.assign(new Error('Cannot find context with specified id'),{code:'EXECUTOR_ERROR'});
+      const values=(args.params.arguments ?? []).map(item=>item.value);
+      if (!values.length) { const value=page.host; move(); return {result:{value}}; }
+      page.typed.push([page.host,values[0]]); return {result:{value:''}};
     }
+    assert.notEqual(operation,'type','a guarded value must not go to whatever has the focus');
     return {result:{value:true}};
   };
   return {page,handle};
@@ -676,7 +674,7 @@ for (const [tool,extra] of [['browser_type',{selector:'#p',text:'s3cr3t-value'}]
     const {page,handle}=guardedPage(['admin.router.example']); const f=await fixture(t,handle);
     const result=await call(f,'g1');
     assert.deepEqual(page.typed,[['admin.router.example','s3cr3t-value']]);
-    assert.ok(!JSON.stringify(result).includes('s3cr3t'));
+    assert.ok(!JSON.stringify(result).includes('s3cr3t')); assert.equal(result.characters,undefined,'the length stays unknown');
   });
   test(`${name} never types a guarded value on another site`, async t => {
     const {page,handle}=guardedPage(['other.example']); const f=await fixture(t,handle);

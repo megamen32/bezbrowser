@@ -29,7 +29,7 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-import {assertSite,checkedSites} from '../extension/site-guard.js';
+import {assertSite,checkedSites,writeGuarded} from '../extension/site-guard.js';
 import {attentionExpression,focusExpression,submit,typeText} from '../extension/tab-tools.js';
 export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
@@ -89,13 +89,15 @@ async function login(step, args) {
   const state = async () => evaluated(await step('evaluate', { expression: loginStateExpression(fields), awaitPromise: false })) ?? {};
   const located = await step('evaluate', { expression: loginLocateExpression(args, fields), awaitPromise: false });
   if (sites) assertSite(evaluated(located), sites);
+  const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
+    : step('type', { selector, text, clear: true });
   let current = await state();
   if (args.username !== undefined && current.username)
-    await step('type', { selector: USER_FIELD, text: args.username, clear: true });
+    await type(USER_FIELD, args.username);
   let source = 'page';
   if (args.password !== undefined) {
     if (!current.password) fail('LOGIN_FIELD_MISSING', 'No password field on this page. Fill the username first and submit, then call again on the password page.');
-    await step('type', { selector: PASS_FIELD, text: args.password, clear: true });
+    await type(PASS_FIELD, args.password);
     source = 'supplied';
   } else {
     const target = current.username && args.username === undefined ? USER_FIELD : current.password ? PASS_FIELD : USER_FIELD;

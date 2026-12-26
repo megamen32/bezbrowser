@@ -1,10 +1,10 @@
 import {ExecutorError} from './common.js';
 
-// A guarded value may be typed only on the sites it belongs to. The page marks
-// the field with an unguessable tag and reports its host from the same document.
-// The value is then typed by that tag, so a tab that navigated in between has no
-// such field. The host is compared here, not in the page, whose own functions a
-// hostile site can replace.
+// A guarded value may be typed only on the sites it belongs to. The field is held
+// as an object of its document: the host is read from that document and the value
+// is handed to that same field in one call. A tab that navigates at any moment
+// destroys the object, so the value cannot reach the next page. The host is
+// compared here, not in the page, whose own functions a hostile site can replace.
 export function siteExpected(host, sites) {
   const plain = value => typeof value === 'string' ? value.toLowerCase().replace(/\.$/, '') : '';
   const current = plain(host);
@@ -28,11 +28,11 @@ export function siteGuardPlan(args) {
   return { sites, selector: args.selector };
 }
 
-export const siteGuardExpression = (selector, tag) => `(() => {
+export const taggedField = tag => `[data-bezbrowser-guard="${tag}"]`;
+export const findFieldExpression = (selector, tag) => `(() => {
   const field = document.querySelector(${JSON.stringify(selector)});
-  if (!field) throw new Error('Selector did not match an element');
-  field.setAttribute('data-bezbrowser-guard', ${JSON.stringify(tag)});
-  return location.hostname;
+  field?.setAttribute('data-bezbrowser-guard', ${JSON.stringify(tag)});
+  return field;
 })()`;
 
 export function assertSite(host, sites) {
@@ -40,12 +40,49 @@ export function assertSite(host, sites) {
   throw new ExecutorError('SITE_MISMATCH', `This tab shows ${typeof host === 'string' && host ? host : 'no site'}, but the value belongs to ${sites.join(', ')}. Nothing was typed. Open the right site first.`, { dispatched: false });
 }
 
-// Returns the arguments to type with: unchanged without expectedHosts.
-export async function guardSite(step, args, tag) {
-  const plan = siteGuardPlan(args);
-  if (!plan) return args;
-  const response = await step('evaluate', { expression: siteGuardExpression(plan.selector, tag), awaitPromise: false });
-  assertSite(response?.result?.value, plan.sites);
-  const { expectedHosts: _sites, ...rest } = args;
-  return { ...rest, selector: `[data-bezbrowser-guard="${tag}"]` };
+// Both run in the page with the field as this.
+export function fieldHost() { return this.ownerDocument?.defaultView?.location.hostname ?? ''; }
+export function writeField(text, clear) {
+  const doc = this.ownerDocument;
+  const page = doc.defaultView;
+  if (!page || !this.isConnected) return 'The field is no longer on the page';
+  if (this.matches(':disabled')) return 'Element is disabled';
+  if (this.readOnly) return 'Element is not editable';
+  this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  this.focus();
+  const input = this instanceof page.HTMLInputElement || this instanceof page.HTMLTextAreaElement;
+  if (!input && !this.isContentEditable) return 'Element is not editable';
+  const before = input ? this.value : '';
+  if (clear && input) this.select();
+  else if (clear) page.getSelection().selectAllChildren(this);
+  doc.execCommand('insertText', false, text);
+  if (!input) return this.textContent.includes(text) ? '' : 'The page did not accept the text';
+  if (this.value.includes(text)) return '';
+  // Without focus the editing command does nothing: set the value as frameworks expect it.
+  const proto = this instanceof page.HTMLTextAreaElement ? page.HTMLTextAreaElement.prototype : page.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, (clear ? '' : before) + text);
+  this.dispatchEvent(new page.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  this.dispatchEvent(new page.Event('change', { bubbles: true }));
+  return this.value.includes(text) ? '' : 'The page did not accept the text';
+}
+
+/** The value of a CDP Runtime answer, or an error that never repeats what the page said. */
+export function pageAnswer(response) {
+  if (!response?.result || response.exceptionDetails)
+    throw new ExecutorError('EVALUATION_FAILED', 'The page failed while the field was checked or filled.');
+  return response.result;
+}
+
+// Types text into the field that the expression find returns, on one of sites only.
+// The answer does not tell the length: the text may be a password the caller must not know.
+export async function writeGuarded(step, { find, sites, text, clear = true }) {
+  const runtime = async (method, params) => pageAnswer(await step('cdp', { method: `Runtime.${method}`, params }));
+  const { objectId } = await runtime('evaluate', { expression: find });
+  if (!objectId) throw new ExecutorError('EVALUATION_FAILED', 'Selector did not match an element', { dispatched: false });
+  const onField = (fn, values = []) => runtime('callFunctionOn', { objectId, functionDeclaration: fn.toString(),
+    arguments: values.map(value => ({ value })), returnByValue: true, userGesture: true });
+  assertSite((await onField(fieldHost)).value, sites);
+  const refusal = (await onField(writeField, [text, clear])).value;
+  if (refusal !== '') throw new ExecutorError('FIELD_NOT_WRITABLE', typeof refusal === 'string' ? refusal : 'The page did not accept the text');
+  return { typed: true };
 }

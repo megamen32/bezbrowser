@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { siteExpected, siteGuardPlan, siteGuardExpression } from '../extension/site-guard.js';
+import { siteExpected, siteGuardPlan, findFieldExpression, pageAnswer } from '../extension/site-guard.js';
 import { typePlan } from '../extension/tab-tools.js';
 
 test('a site matches itself and its subdomains only', () => {
@@ -31,13 +31,19 @@ test('a guarded call needs sites, a field, and no confirmation that repeats the 
   assert.throws(() => siteGuardPlan({ expectedHosts: sites, selector: '#p', confirmationSelector: '.m' }), { code: 'INVALID_ARGUMENT' });
 });
 
-test('the page expression marks the field and reports the host', () => {
+test('the field is marked and returned, or nothing is', () => {
   const marks = {};
-  const context = { location: { hostname: 'router.example' },
-    document: { querySelector: selector => selector === '#p' ? { setAttribute: (name, value) => { marks[name] = value; } } : null } };
-  assert.equal(vm.runInNewContext(siteGuardExpression('#p', 'tag-1'), context), 'router.example');
+  const field = { setAttribute: (name, value) => { marks[name] = value; } };
+  const context = { document: { querySelector: selector => selector === '#p' ? field : null } };
+  assert.equal(vm.runInNewContext(findFieldExpression('#p', 'tag-1'), context), field);
   assert.deepEqual(marks, { 'data-bezbrowser-guard': 'tag-1' });
-  assert.throws(() => vm.runInNewContext(siteGuardExpression('#none', 'tag-1'), context), /did not match/);
+  assert.equal(vm.runInNewContext(findFieldExpression('#none', 'tag-1'), context), null);
+});
+
+test('an error of the page is reported without its words', () => {
+  assert.deepEqual(pageAnswer({ result: { value: 1 } }), { value: 1 });
+  for (const answer of [undefined, {}, { result: {}, exceptionDetails: { text: 'synthetic-guarded' } }])
+    assert.throws(() => pageAnswer(answer), error => error.code === 'EVALUATION_FAILED' && !error.message.includes('synthetic'));
 });
 
 test('typing is planned as a plain insert or a submission', () => {

@@ -8,6 +8,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { startServer } from '../src/server.mjs';
+import { writeGuarded } from '../extension/site-guard.js';
 
 test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and autonomous reconnect',
   { skip: !process.env.BEZBROWSER_CHROME, timeout: 45000 }, async t => {
@@ -90,7 +91,7 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     await call('browser_type',{...argsA,selector:'#synthetic-input',text:'synthetic',clear:true,submit:true,confirmationSelector:'#accepted span',requestId:'synthetic-delayed'});
     const replayCount=(await call('browser_evaluate',{...argsA,expression:'document.querySelector("#accepted").childElementCount'})).structuredContent;
     assert.equal(replayCount.result.value,2);
-    const site=createServer((req,res)=>res.writeHead(200,{'content-type':'text/html'}).end('<form onsubmit="return false"><input id="login"><input id="secret" type="password"><button>In</button></form>'));
+    const site=createServer((req,res)=>res.writeHead(200,{'content-type':'text/html'}).end('<form onsubmit="return false"><input id="login"><input id="secret" type="password" autofocus><button>In</button></form><script>window.received="";document.querySelector("#secret").addEventListener("input",e=>{window.received+=e.target.value});document.querySelector("#secret").focus()</script>'));
     await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
     t.after(()=>new Promise(resolve=>{site.closeAllConnections();site.close(resolve);}));
     const guardedTab=(await call('browser_tabs',{action:'create',url:`http://127.0.0.1:${site.address().port}/`})).structuredContent;
@@ -104,6 +105,24 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
       assert.equal(await secretField(),'synthetic-guarded');
       await call('browser_evaluate',{...guarded,expression:'document.querySelector("#secret").value=""'});
     }
+    // The page moves to another site at each moment between finding the field and filling it.
+    // The next page has the focus in a password field and records whatever arrives.
+    const step=async(operation,args)=>(await call(`browser_${operation}`,{...guarded,...args})).structuredContent;
+    const pageAt=host=>`http://${host}:${site.address().port}/`;
+    for(const moveBefore of [2,3]){
+      await call('browser_navigate',{...guarded,url:pageAt('127.0.0.1')});
+      let calls=0;
+      const racing=async(operation,args)=>{
+        if(++calls===moveBefore)await call('browser_navigate',{...guarded,url:pageAt('localhost')});
+        return step(operation,args);
+      };
+      await assert.rejects(writeGuarded(racing,{find:'document.querySelector("#secret")',sites:['127.0.0.1'],text:'synthetic-guarded'}));
+      const after=(await call('browser_evaluate',{...guarded,expression:'[location.hostname,document.activeElement.id,document.querySelector("#secret").value,window.received].join("|")'})).structuredContent.result.value;
+      assert.equal(after,'localhost|secret||');
+    }
+    await call('browser_navigate',{...guarded,url:pageAt('127.0.0.1')});
+    await writeGuarded(step,{find:'document.querySelector("#secret")',sites:['127.0.0.1'],text:'synthetic-guarded'});
+    assert.equal((await step('evaluate',{expression:'window.received'})).result.value,'synthetic-guarded');
     await call('browser_tabs',{action:'close',...guarded});
     if(process.env.BEZBROWSER_ARTIFACT_DIR){
       const target=process.env.BEZBROWSER_ARTIFACT_DIR;
