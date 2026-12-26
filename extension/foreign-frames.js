@@ -36,22 +36,32 @@ export function createForeignFrames({ chrome }) {
   const onRemoved = tabId => { quietTabs.delete(tabId); };
   chrome.webNavigation?.onCommitted?.addListener(onCommitted);
   chrome.tabs.onRemoved.addListener(onRemoved);
+  async function silence(tabId) {
+    quietTabs.set(tabId, siteOf((await chrome.tabs.get(tabId)).url));
+    await chrome.scripting.executeScript({ target: { tabId }, func: removeForeignFrames, args: [chrome.runtime.getURL('')], injectImmediately: true });
+  }
   async function attach(tabId) {
     return repeatable(async () => {
       try { await chrome.debugger.attach({ tabId }, '1.3'); }
-      catch (error) {
-        if (foreignFrameRefusal(error?.message)) {
-          quietTabs.set(tabId, siteOf((await chrome.tabs.get(tabId)).url));
-          await chrome.scripting.executeScript({ target: { tabId }, func: removeForeignFrames, args: [chrome.runtime.getURL('')], injectImmediately: true });
-        }
-        throw error;
-      }
+      catch (error) { if (foreignFrameRefusal(error?.message)) await silence(tabId); throw error; }
     });
+  }
+  // Chrome does not always detach when such a frame appears: then it refuses each command, before carrying it out,
+  // for as long as the frame is there. So the command may be sent again, whatever it does.
+  async function deliver(target, method, params, attempts = 4) {
+    try { return await chrome.debugger.sendCommand(target, method, params); }
+    catch (error) {
+      if (attempts <= 1 || !foreignFrameRefusal(error?.message)) throw error;
+      await silence(target.tabId);
+      await new Promise(done => setTimeout(done, 60));
+      await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+      return deliver(target, method, params, attempts - 1);
+    }
   }
   // Chrome confirms a mouse move with the next drawn frame. A background tab without focus draws none, so the answer
   // takes 5 seconds; the press that follows delivers the move at once, and reports a lost debugger too.
   function send(target, method, params) {
-    const sent = chrome.debugger.sendCommand(target, method, params);
+    const sent = deliver(target, method, params);
     if (!quietTabs.has(target.tabId) || !isMouseMove(method, params)) return sent;
     sent.catch(() => {});
     return Promise.resolve({});

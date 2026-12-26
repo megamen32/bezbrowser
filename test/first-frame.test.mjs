@@ -22,13 +22,23 @@ test('a frame is drawn only for a page that was never painted, and a press leave
   for (const [neverPainted, leave, expected] of [
     [false, false, []],
     [false, true, []],
-    [true, false, ['draw', 'settle']],
-    [true, true, ['draw', 'settle', 'ready']],
+    [true, false, ['focus', 'draw', 'unfocus', 'settle']],
+    [true, true, ['focus', 'draw', 'unfocus', 'settle', 'ready']],
   ]) assert.deepEqual(preparationPlan(neverPainted, leave), expected, neverPainted + ' ' + leave);
 });
 
 test('a page that cannot answer still gets its input', async () => {
   await paintFirst(async () => { throw new Error('gone'); }, true);
+});
+
+test('a page whose drawing fails loses the emulated focus and leaves the field all the same', async () => {
+  const done = [];
+  await paintFirst(async (operation, args) => {
+    done.push(args.params?.enabled ?? (args.awaitPromise ? 'draw' : operation));
+    if (args.awaitPromise) throw new Error('no frame');
+    return { result: { value: true } };
+  }, true);
+  assert.deepEqual(done, ['evaluate', true, 'draw', false, 'cdp', 'evaluate']);
 });
 
 test('a press leaves the active field, keys keep it', () => {

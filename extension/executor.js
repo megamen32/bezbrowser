@@ -17,7 +17,7 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.9';
+export const RUNTIME_CODE_VERSION = '0.8.10';
 
 import {tabTools} from './tab-tools.js';
 import { armingChanged, bindingScriptEvent, eventNames, fallbackBinding, fallbackEntry, planFallback, scriptRunPlan, scriptsForTab } from './page-scripts.js';
@@ -378,17 +378,17 @@ export function createExecutor({ chrome, now = Date.now,
       // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
       if (emulateFocus && !focusInitialized.has(id) && !foreignFrames.quiet(id)) {
-        await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
+        await debuggerCall(command, connection, () => foreignFrames.send(
           { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
         focusInitialized.add(id);guard(command,connection,true);
       }
       if(!pageInitialized.has(id)){
-        await debuggerCall(command,connection,()=>chrome.debugger.sendCommand({tabId:id},'Page.enable',{}));
+        await debuggerCall(command,connection,()=>foreignFrames.send({tabId:id},'Page.enable',{}));
         pageInitialized.add(id);guard(command,connection,true);
       }
       if (fallbackScripts.length && !fallbackRegistrations.has(id)) {
         await applyFallback(id, (method, params) => debuggerCall(command, connection,
-          () => chrome.debugger.sendCommand({ tabId: id }, method, params)));
+          () => foreignFrames.send({ tabId: id }, method, params)));
       }
     })();
     try{await work.promise;guard(command,connection,true);}

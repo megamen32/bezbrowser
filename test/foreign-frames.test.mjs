@@ -46,6 +46,22 @@ test('waiting for the suggestions ends with the time of the action', async () =>
   assert.ok(performance.now() - started < 50);
 });
 
+test('a command refused because of a foreign frame is sent again without the frame', async () => {
+  const event = { addListener() {}, removeListener() {} };
+  const run = async failures => {
+    const calls = [];
+    const frames = createForeignFrames({ chrome: { runtime: { getURL: () => 'chrome-extension://own/' },
+      tabs: { onRemoved: event, get: async () => ({ url: 'https://a.example/' }) },
+      scripting: { executeScript: async () => { calls.push('sweep'); } },
+      debugger: { sendCommand: async (target, method) => { calls.push(method); const message = failures.shift(); if (message) throw new Error(message); return 'answer'; } } } });
+    const result = await frames.send({ tabId: 7 }, 'Input.dispatchKeyEvent', {}).catch(error => error.message);
+    return [result, calls.join(), frames.quiet(7)];
+  };
+  assert.deepEqual(await run([refusal]), ['answer', 'Input.dispatchKeyEvent,sweep,Emulation.setFocusEmulationEnabled,Input.dispatchKeyEvent', true]);
+  // Chrome may already have carried out a command it was handling when it detached.
+  assert.deepEqual(await run(['Detached while handling command.']), ['Detached while handling command.', 'Input.dispatchKeyEvent', false]);
+});
+
 test('attach leaves an ordinary tab and an ordinary refusal alone', async () => {
   const event = { addListener() {}, removeListener() {} };
   const chrome = failure => ({ debugger: { attach: async () => { if (failure) throw new Error(failure); } }, tabs: { onRemoved: event },
