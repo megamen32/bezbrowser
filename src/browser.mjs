@@ -411,9 +411,10 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
           context, lease, { requestId, timeoutMs: left() });
       };
       // Looks at the page between the caller's steps. It takes none of their numbers and leaves no receipt.
-      step.check = async (operation, operationArgs) => replaying ? undefined : bridge.command({ browserId: connection.browserId,
+      // What puts the page back may still run when the time of the action is over.
+      step.check = async (operation, operationArgs, { cleanup = false } = {}) => replaying ? undefined : bridge.command({ browserId: connection.browserId,
         operation, args: { ...operationArgs, tabId: args.tabId }, lease, sessionGroup: tabSessions.get(connection.browserId)?.get(lease.tabId)?.session.sessionGroup,
-        signal: context.signal, principal: caller(context), taskId: context.taskId, timeoutMs: Math.min(left(), 3000), recordReceipt: false });
+        signal: context.signal, principal: caller(context), taskId: context.taskId, timeoutMs: cleanup ? 1000 : Math.min(left(), 3000), recordReceipt: false });
       step.remaining = remaining;
       const result = await steps(step);
       return lease.implicit && result && typeof result === 'object' && !Array.isArray(result)

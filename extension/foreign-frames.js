@@ -8,6 +8,10 @@ export const foreignFrameRefusal = message => /Cannot access a chrome-extension:
 export const debuggerLost = error => [error?.code, error?.details?.reason].includes('DEBUGGER_DETACHED') || /Detached while handling command/i.test(error?.message ?? '')
   || foreignFrameRefusal(error?.message);
 
+// Chrome refuses a command before it carries it out, so whatever the command does, it may be sent again.
+// A command that was cut off by a detach may have been carried out.
+export const sendAgain = (error, attemptsLeft) => attemptsLeft > 0 && foreignFrameRefusal(error?.message);
+
 const siteOf = url => { try { return new URL(url).host; } catch { return ''; } };
 // A quiet tab stays quiet while it shows the same site: a sign-in often takes several pages.
 export const staysQuiet = (quietSite, url) => quietSite !== '' && siteOf(url) === quietSite;
@@ -46,22 +50,24 @@ export function createForeignFrames({ chrome }) {
       catch (error) { if (foreignFrameRefusal(error?.message)) await silence(tabId); throw error; }
     });
   }
-  // Chrome does not always detach when such a frame appears: then it refuses each command, before carrying it out,
-  // for as long as the frame is there. So the command may be sent again, whatever it does.
-  async function deliver(target, method, params, attempts = 4) {
+  // Chrome does not always detach when such a frame appears: then it refuses each command for as long as the frame
+  // is there. The check throws when the command was cancelled or lost its tab during the pause.
+  async function deliver(target, method, params, check, attemptsLeft = 3) {
     try { return await chrome.debugger.sendCommand(target, method, params); }
     catch (error) {
-      if (attempts <= 1 || !foreignFrameRefusal(error?.message)) throw error;
+      if (!sendAgain(error, attemptsLeft)) throw error;
       await silence(target.tabId);
       await new Promise(done => setTimeout(done, 60));
+      check();
       await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
-      return deliver(target, method, params, attempts - 1);
+      check();
+      return deliver(target, method, params, check, attemptsLeft - 1);
     }
   }
   // Chrome confirms a mouse move with the next drawn frame. A background tab without focus draws none, so the answer
   // takes 5 seconds; the press that follows delivers the move at once, and reports a lost debugger too.
-  function send(target, method, params) {
-    const sent = deliver(target, method, params);
+  function send(target, method, params, check = () => {}) {
+    const sent = deliver(target, method, params, check);
     if (!quietTabs.has(target.tabId) || !isMouseMove(method, params)) return sent;
     sent.catch(() => {});
     return Promise.resolve({});

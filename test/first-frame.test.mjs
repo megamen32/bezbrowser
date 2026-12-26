@@ -33,7 +33,8 @@ test('a page that cannot answer still gets its input', async () => {
 
 test('a page whose drawing fails loses the emulated focus and leaves the field all the same', async () => {
   const done = [];
-  await paintFirst(async (operation, args) => {
+  await paintFirst(async (operation, args, options) => {
+    if (args.params?.enabled === false) assert.equal(options.cleanup, true, 'it may run after the time of the action');
     done.push(args.params?.enabled ?? (args.awaitPromise ? 'draw' : operation));
     if (args.awaitPromise) throw new Error('no frame');
     return { result: { value: true } };

@@ -17,7 +17,7 @@ import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionT
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.8.10';
+export const RUNTIME_CODE_VERSION = '0.8.11';
 
 import {tabTools} from './tab-tools.js';
 import { armingChanged, bindingScriptEvent, eventNames, fallbackBinding, fallbackEntry, planFallback, scriptRunPlan, scriptsForTab } from './page-scripts.js';
@@ -301,6 +301,8 @@ export function createExecutor({ chrome, now = Date.now,
     }
   }
 
+  // For work that goes on after a pause: a finished command has no runner any more, so its own one is asked.
+  function stillMine(command, connection, runner, options) { if (runner?.error && !options?.cleanup) throw runner.error; guard(command, connection, true, options); }
   async function debuggerCall(command, connection, invoke, { cleanup = false } = {}) {
     guard(command, connection, true, { cleanup });
     const runner = runners.get(command);
@@ -323,7 +325,7 @@ export function createExecutor({ chrome, now = Date.now,
         ? 'DEADLINE_EXCEEDED' : 'INPUT_CLEANUP_TIMEOUT';
       let timer;
       try {
-        const native = Promise.resolve(invoke());
+        const native = Promise.resolve(invoke(() => stillMine(command, connection, runner, { cleanup })));
         const timeout = new Promise((_, reject) => {
           timer = setTimeout(() => {
             if (!runner.error) interrupt(runner, timeoutReason, 'Chrome did not release held input before the operation deadline.');
@@ -350,7 +352,7 @@ export function createExecutor({ chrome, now = Date.now,
     runner.dispatched = true;
     try {
       // Both outcomes have handlers even when interruption wins the race.
-      const native = Promise.resolve(invoke());
+      const native = Promise.resolve(invoke(() => stillMine(command, connection, runner)));
       const result = await Promise.race([native, runner.aborted.then(error => { throw error; })]);
       // Check before pendingNative is cleared. If interrupt detached the target,
       // attach/focus callers must not resurrect their cached session state.
@@ -362,7 +364,6 @@ export function createExecutor({ chrome, now = Date.now,
       if (runner.pendingNative === pending) runner.pendingNative = undefined;
     }
   }
-
   async function attach(command, connection) {
     guard(command, connection, true);
     const id = command.args.tabId;
@@ -378,17 +379,17 @@ export function createExecutor({ chrome, now = Date.now,
       // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
       if (emulateFocus && !focusInitialized.has(id) && !foreignFrames.quiet(id)) {
-        await debuggerCall(command, connection, () => foreignFrames.send(
-          { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
+        await debuggerCall(command, connection, check => foreignFrames.send(
+          { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, check));
         focusInitialized.add(id);guard(command,connection,true);
       }
       if(!pageInitialized.has(id)){
-        await debuggerCall(command,connection,()=>foreignFrames.send({tabId:id},'Page.enable',{}));
+        await debuggerCall(command,connection,check=>foreignFrames.send({tabId:id},'Page.enable',{},check));
         pageInitialized.add(id);guard(command,connection,true);
       }
       if (fallbackScripts.length && !fallbackRegistrations.has(id)) {
         await applyFallback(id, (method, params) => debuggerCall(command, connection,
-          () => foreignFrames.send({ tabId: id }, method, params)));
+          check => foreignFrames.send({ tabId: id }, method, params, check)));
       }
     })();
     try{await work.promise;guard(command,connection,true);}
@@ -467,8 +468,8 @@ export function createExecutor({ chrome, now = Date.now,
       }
       guard(command, connection, true);
     }
-    const result = await debuggerCall(command, connection, () => foreignFrames.send(
-      target, method, params), { cleanup });
+    const result = await debuggerCall(command, connection, check => foreignFrames.send(
+      target, method, params, check), { cleanup });
     guard(command, connection, true, { cleanup });
     return result;
   }
