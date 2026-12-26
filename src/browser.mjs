@@ -35,10 +35,9 @@ export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
 // Login fields are tagged so later steps address them by a stable selector.
 // The page reports only whether a field holds a value, never the value.
-// A guarded login adds an unguessable suffix, so no other page can own such a field.
-const loginFields = tag => { const [user, pass] = ['user', 'pass'].map(kind => tag ? `${kind}-${tag}` : kind);
-  return { user, pass, userField: `[data-bezbrowser-login="${user}"]`, passField: `[data-bezbrowser-login="${pass}"]` }; };
-const loginLocateExpression = ({ usernameSelector, passwordSelector }, { user: userMark, pass: passMark }) => `(() => {
+const USER_FIELD = '[data-bezbrowser-login="user"]';
+const PASS_FIELD = '[data-bezbrowser-login="pass"]';
+const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() => {
   for (const el of document.querySelectorAll('[data-bezbrowser-login]')) el.removeAttribute('data-bezbrowser-login');
   const visible = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   const pick = (selector, fallback) => selector === null ? fallback() : document.querySelector(selector);
@@ -52,8 +51,8 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }, { user: u
     return before.at(-1) ?? null;
   });
   if (!pass && !user) throw new Error('No login field found on this page');
-  user?.setAttribute('data-bezbrowser-login', ${JSON.stringify(userMark)});
-  pass?.setAttribute('data-bezbrowser-login', ${JSON.stringify(passMark)});
+  user?.setAttribute('data-bezbrowser-login', 'user');
+  pass?.setAttribute('data-bezbrowser-login', 'pass');
   return location.hostname;
 })()`;
 const evaluated = response => response?.result?.value;
@@ -68,10 +67,10 @@ export function multiEventWaitPlan(args) {
     fail('INVALID_ARGUMENT', 'Supply distinct tabs, cursors, event methods and a bounded wait.');
   return args.tabs.map(tab=>({...tab,browserId:args.browserId,methods:args.methods,domains:args.domains,waitMs,timeoutMs:waitMs+1000}));
 }
-const loginStateExpression = ({ userField, passField }) => `(() => {
+const LOGIN_STATE = `(() => {
   const autofill = el => { try { return el.matches(':autofill') || el.matches(':-webkit-autofill'); } catch { return false; } };
   const state = el => el ? { filled: el.value.length > 0 || autofill(el), autofill: autofill(el) } : null;
-  return { username: state(document.querySelector(${JSON.stringify(userField)})), password: state(document.querySelector(${JSON.stringify(passField)})) };
+  return { username: state(document.querySelector('${USER_FIELD}')), password: state(document.querySelector('${PASS_FIELD}')) };
 })()`;
 
 const PAUSE = ms => ({ expression: `new Promise(resolve => setTimeout(() => resolve(true), ${ms}))`, awaitPromise: true });
@@ -84,10 +83,8 @@ const fieldFilled = field => field?.filled === true;
 // With expectedHosts nothing is typed or submitted unless the tab shows one of those sites.
 async function login(step, args) {
   const sites = checkedSites(args.expectedHosts);
-  const fields = loginFields(sites ? randomUUID() : '');
-  const { userField: USER_FIELD, passField: PASS_FIELD } = fields;
-  const state = async () => evaluated(await step('evaluate', { expression: loginStateExpression(fields), awaitPromise: false })) ?? {};
-  const located = await step('evaluate', { expression: loginLocateExpression(args, fields), awaitPromise: false });
+  const state = async () => evaluated(await step('evaluate', { expression: LOGIN_STATE, awaitPromise: false })) ?? {};
+  const located = await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
   if (sites) assertSite(evaluated(located), sites);
   const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
     : step('type', { selector, text, clear: true });
@@ -700,7 +697,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
       fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
-    if (name === 'browser_type' && (args.submit || args.expectedHosts !== undefined)) return withLeaseSteps(connection, args, context, step => typeText(step, args, randomUUID()));
+    if (name === 'browser_type' && (args.submit || args.expectedHosts !== undefined)) return withLeaseSteps(connection, args, context, step => typeText(step, args));
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };

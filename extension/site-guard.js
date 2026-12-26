@@ -28,10 +28,12 @@ export function siteGuardPlan(args) {
   return { sites, selector: args.selector };
 }
 
-export const taggedField = tag => `[data-bezbrowser-guard="${tag}"]`;
-export const findFieldExpression = (selector, tag) => `(() => {
+// The mark only lets a later submit find the field again; the value never goes by it.
+export const GUARDED_FIELD = '[data-bezbrowser-guard]';
+export const findFieldExpression = selector => `(() => {
   const field = document.querySelector(${JSON.stringify(selector)});
-  field?.setAttribute('data-bezbrowser-guard', ${JSON.stringify(tag)});
+  for (const el of document.querySelectorAll('${GUARDED_FIELD}')) el.removeAttribute('data-bezbrowser-guard');
+  field?.setAttribute('data-bezbrowser-guard', '');
   return field;
 })()`;
 

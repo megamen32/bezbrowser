@@ -108,19 +108,25 @@ test('real Chromium extension: two agents, CDP actions, screenshots, Tasks and a
     // The page moves to another site at each moment between finding the field and filling it.
     // The next page has the focus in a password field and records whatever arrives.
     const step=async(operation,args)=>(await call(`browser_${operation}`,{...guarded,...args})).structuredContent;
-    const pageAt=host=>`http://${host}:${site.address().port}/`;
+    // Navigation is answered before the new page is there; each visit has its own address.
+    let visit=0;
+    const go=async host=>{
+      const url=`http://${host}:${site.address().port}/?${++visit}`;
+      await call('browser_navigate',{...guarded,url});
+      await waitFor(async()=>(await rpc('tools/call',{name:'browser_evaluate',arguments:{browserId,...guarded,expression:'document.readyState+location.href'}})).structuredContent?.result?.value===`complete${url}`);
+    };
     for(const moveBefore of [2,3]){
-      await call('browser_navigate',{...guarded,url:pageAt('127.0.0.1')});
+      await go('127.0.0.1');
       let calls=0;
       const racing=async(operation,args)=>{
-        if(++calls===moveBefore)await call('browser_navigate',{...guarded,url:pageAt('localhost')});
+        if(++calls===moveBefore)await go('localhost');
         return step(operation,args);
       };
       await assert.rejects(writeGuarded(racing,{find:'document.querySelector("#secret")',sites:['127.0.0.1'],text:'synthetic-guarded'}));
       const after=(await call('browser_evaluate',{...guarded,expression:'[location.hostname,document.activeElement.id,document.querySelector("#secret").value,window.received].join("|")'})).structuredContent.result.value;
       assert.equal(after,'localhost|secret||');
     }
-    await call('browser_navigate',{...guarded,url:pageAt('127.0.0.1')});
+    await go('127.0.0.1');
     await writeGuarded(step,{find:'document.querySelector("#secret")',sites:['127.0.0.1'],text:'synthetic-guarded'});
     assert.equal((await step('evaluate',{expression:'window.received'})).result.value,'synthetic-guarded');
     await call('browser_tabs',{action:'close',...guarded});

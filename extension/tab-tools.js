@@ -3,7 +3,7 @@ import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
 import {FEATURE_TOOL_OPERATIONS} from './feature-tools.mjs';
 import {contentOperation} from './content-tools.mjs';
 import {ExecutorError} from './common.js';
-import {findFieldExpression,siteGuardPlan,taggedField,writeGuarded} from './site-guard.js';
+import {GUARDED_FIELD,findFieldExpression,siteGuardPlan,writeGuarded} from './site-guard.js';
 
 export const tabTools = new Map();
 export function registerTabTool(schema, execute, operation) {
@@ -61,10 +61,10 @@ export function typePlan({ text, selector, clear, submit: submits, confirmationS
 }
 // With expectedHosts the text goes only into the checked field on one of those sites.
 const typeRuns = { submit: typeAndSubmit, type: (_step, args, type) => type(args) };
-export async function typeText(step, args, tag) {
+export async function typeText(step, args) {
   const guard = siteGuardPlan(args);
-  const plan = typePlan(guard ? { ...args, selector: taggedField(tag) } : args);
-  const type = guard ? ({ text, clear }) => writeGuarded(step, { find: findFieldExpression(guard.selector, tag), sites: guard.sites, text, clear })
+  const plan = typePlan(guard ? { ...args, selector: GUARDED_FIELD } : args);
+  const type = guard ? ({ text, clear }) => writeGuarded(step, { find: findFieldExpression(guard.selector), sites: guard.sites, text, clear })
     : fields => step('type', fields);
   return typeRuns[plan.run](step, plan.args, type);
 }
@@ -109,9 +109,9 @@ for(const {taskSupport,...schema} of definitions){
   registerTabTool(schema,async(step,args)=>{
     if(name==='browser_type' && args.submit){
       if(typeof args.requestId!=='string'||!args.requestId.trim())throw new ExecutorError('REQUEST_ID_REQUIRED','Supply a stable requestId for submit.',{dispatched:false});
-      return typeText(step,args,crypto.randomUUID());
+      return typeText(step,args);
     }
-    if(name==='browser_type' && args.expectedHosts!==undefined)return typeText(step,args,crypto.randomUUID());
+    if(name==='browser_type' && args.expectedHosts!==undefined)return typeText(step,args);
     if(name==='browser_key' && args.selector!==undefined)await step('evaluate',{expression:focusExpression(args.selector),awaitPromise:false});
     const result=await step(operations[name]??contentOperation(name,args),args);
     if(name!=='browser_screenshot'||result.image)return result;

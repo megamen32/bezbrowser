@@ -31,13 +31,13 @@ test('a guarded call needs sites, a field, and no confirmation that repeats the 
   assert.throws(() => siteGuardPlan({ expectedHosts: sites, selector: '#p', confirmationSelector: '.m' }), { code: 'INVALID_ARGUMENT' });
 });
 
-test('the field is marked and returned, or nothing is', () => {
-  const marks = {};
-  const field = { setAttribute: (name, value) => { marks[name] = value; } };
-  const context = { document: { querySelector: selector => selector === '#p' ? field : null } };
-  assert.equal(vm.runInNewContext(findFieldExpression('#p', 'tag-1'), context), field);
-  assert.deepEqual(marks, { 'data-bezbrowser-guard': 'tag-1' });
-  assert.equal(vm.runInNewContext(findFieldExpression('#none', 'tag-1'), context), null);
+test('the found field alone is marked and returned, or nothing is', () => {
+  const element = (...marks) => { const own = new Set(marks); return { own, setAttribute: name => own.add(name), removeAttribute: name => own.delete(name) }; };
+  const field = element(); const old = element('data-bezbrowser-guard');
+  const context = { document: { querySelector: selector => selector === '#p' ? field : null, querySelectorAll: () => [old] } };
+  assert.equal(vm.runInNewContext(findFieldExpression('#p'), context), field);
+  assert.deepEqual([[...field.own], [...old.own]], [['data-bezbrowser-guard'], []]);
+  assert.equal(vm.runInNewContext(findFieldExpression('#none'), context), null);
 });
 
 test('an error of the page is reported without its words', () => {

@@ -674,6 +674,8 @@ for (const [tool,extra] of [['browser_type',{selector:'#p',text:'s3cr3t-value'}]
     const {page,handle}=guardedPage(['admin.router.example']); const f=await fixture(t,handle);
     const result=await call(f,'g1');
     assert.deepEqual(page.typed,[['admin.router.example','s3cr3t-value']]);
+    assert.equal((await call(f,'g1')).typed,result.typed,'a retry of the same request returns the recorded answer');
+    assert.equal(page.typed.length,1);
     assert.ok(!JSON.stringify(result).includes('s3cr3t')); assert.equal(result.characters,undefined,'the length stays unknown');
   });
   test(`${name} never types a guarded value on another site`, async t => {
