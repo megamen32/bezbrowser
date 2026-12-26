@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, cpSync, writeFileSync } from 'node:fs';
+import { removeProfile } from './page-scripts-chrome-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -42,7 +43,7 @@ test('extension with serverUrls fails over from an address nobody serves to the 
       await stopChrome();
       if (runtime) await runtime.close();
       if (web.listening) await new Promise(done => { web.close(done); web.closeAllConnections(); });
-      rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      await removeProfile(directory);
     });
     await new Promise((done, reject) => { web.once('error', reject); web.listen(0, '127.0.0.1', done); });
     const origin = 'http://127.0.0.1:' + web.address().port;

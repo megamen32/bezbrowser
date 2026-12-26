@@ -13,6 +13,15 @@ import { startServer } from '../src/server.mjs';
 export const chromeSkip = !process.env.BEZBROWSER_CHROME && 'Set BEZBROWSER_CHROME to a full Chrome/Chromium build with extension support.';
 export const plainPage = '<!doctype html><meta charset="utf-8"><title>plain</title>';
 
+// Chrome's helper processes write into the profile for a moment after the browser is gone. rmSync retries only the
+// folder it stumbled over, not the files that appeared above it, so the whole removal is repeated.
+export async function removeProfile(directory) {
+  for (let left = 30; ; left -= 1) {
+    try { return rmSync(directory, { recursive: true, force: true }); } catch (error) { if (left <= 0) throw error; }
+    await new Promise(done => setTimeout(done, 100));
+  }
+}
+
 const displayBinary = '/usr/bin/Xvfb';
 export const windowedSkip = chromeSkip || (existsSync(displayBinary) ? false : 'Needs ' + displayBinary);
 // Xvfb picks a free display number itself and writes it to descriptor 3 when it is ready.
@@ -52,7 +61,7 @@ export async function startFixture(t, { label = 'page-scripts-chrome', pages = {
     display?.process.kill('SIGKILL');
     if (runtime) await runtime.close();
     if (web.listening) await new Promise(done => { web.close(done); web.closeAllConnections(); });
-    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await removeProfile(directory);
   });
   await new Promise((done, reject) => { web.once('error', reject); web.listen(0, '127.0.0.1', done); });
   const origin = 'http://127.0.0.1:' + web.address().port;
