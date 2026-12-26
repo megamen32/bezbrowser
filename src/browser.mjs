@@ -29,7 +29,8 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-import {repeatable} from '../extension/foreign-frames.js';
+import {leavesField,paintFirst,sendsInput} from '../extension/first-frame.js';
+import {repeatable,suggestionsSettled} from '../extension/foreign-frames.js';
 import {assertSite,checkedSites,writeGuarded} from '../extension/site-guard.js';
 import {attentionExpression,focusExpression,submit,typeText} from '../extension/tab-tools.js';
 export {submissionConfirmationPlan} from '../extension/tab-tools.js';
@@ -89,7 +90,7 @@ async function login(step, args) {
   const located = await repeatable(() => step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false }));
   if (sites) assertSite(evaluated(located), sites);
   const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
-    : repeatable(() => step('type', { selector, text, clear: true }));
+    : repeatable(() => step('type', { selector, text, clear: true })).then(() => suggestionsSettled(step));
   let current = await state();
   if (args.username !== undefined && current.username)
     await type(USER_FIELD, args.username);
@@ -396,9 +397,12 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const lease = await leaseFor(connection, args, context);
       const baseId = args.requestId ?? context.requestId;
       let index = 0;
-      const step = (operation, operationArgs) => {
-        const remaining = deadline - Date.now();
-        if (remaining < 1) throw busy();
+      const left = () => { const remaining = deadline - Date.now(); if (remaining < 1) throw busy(); return remaining; };
+      const checkStep = (operation, operationArgs) => dispatch(connection, operation, { ...operationArgs, tabId: args.tabId },
+        context, lease, { requestId: randomUUID(), timeoutMs: Math.min(left(), 3000) });
+      const step = async (operation, operationArgs) => {
+        if (sendsInput(operation, operationArgs)) await paintFirst(checkStep, leavesField(operation, operationArgs));
+        const remaining = left();
         const requestId = baseId === undefined ? undefined : index ? `${baseId}:${index}` : baseId;
         index++;
         return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId },

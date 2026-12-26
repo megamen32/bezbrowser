@@ -1,0 +1,33 @@
+// Chrome drops presses and keys, but not mouse moves, until a page has painted for the first time. A background tab
+// is never painted, so after a navigation a click there answered "clicked" and did nothing. A screenshot makes Chrome
+// draw one frame; the picture itself is thrown away. This runs as its own step before the input: the frame also gives
+// a password manager its chance to cut the debugger off, and here that costs nothing and may be repeated.
+import { repeatable, suggestionsSettled } from './foreign-frames.js';
+
+export const NEVER_PAINTED = `document.visibilityState === 'hidden' && performance.getEntriesByType('paint').length === 0`;
+const ONE_FRAME = { format: 'jpeg', quality: 1, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } };
+
+const PRESSING = new Set(['click', 'key']);
+const WITHOUT_INPUT = new Set(['read', 'count']);
+const RAW_INPUT = /^Input\.dispatch(Mouse|Key|Touch)Event$/;
+export const sendsInput = (operation, args) => PRESSING.has(operation)
+  || (operation === 'dom.action' && !WITHOUT_INPUT.has(args?.action)) || (operation === 'cdp' && RAW_INPUT.test(args?.method ?? ''));
+
+// A press gives a background page the focus, and a field that still is the active one gets it before the press does:
+// a password manager then opens its suggestions and the press is lost. So the page leaves the field first, as it does
+// at any press elsewhere. A page without focus fires no event for that. Keys go to the active field, so it stays.
+const PRESSES = new Set(['click', 'dblclick', 'check', 'uncheck', 'setChecked', 'drag']);
+export const leavesField = (operation, args) => operation === 'click'
+  || (operation === 'dom.action' && PRESSES.has(args?.action)) || (operation === 'cdp' && args?.params?.type === 'mousePressed');
+export const readyExpression = leave => `(() => { ${leave ? 'if (!document.hasFocus()) document.activeElement?.blur?.(); ' : ''}return ${NEVER_PAINTED}; })()`;
+
+// A page that cannot be drawn gets its input as before.
+export async function paintFirst(step, leave = false) {
+  const ready = () => repeatable(() => step('evaluate', { expression: readyExpression(leave), awaitPromise: false }));
+  try {
+    if ((await ready())?.result?.value !== true) return;
+    await repeatable(() => step('cdp', { method: 'Page.captureScreenshot', params: ONE_FRAME }));
+    await suggestionsSettled(step);
+    if (leave) await ready(); // the first frame also carries out autofocus
+  } catch { /* the input itself reports a tab that is gone */ }
+}

@@ -71,3 +71,10 @@ export async function repeatable(work, attempts = 4, pauseMs = 60) {
     await new Promise(done => setTimeout(done, pauseMs));
   }
 }
+
+// A field that has just got the focus brings the suggestions a moment later, and they cut off whatever runs then.
+// Waiting here lets that hit an empty check, which attaches again, instead of the caller's next click.
+export const suggestionsSettled = (step, pauseMs = 120) => repeatable(async () => {
+  await new Promise(done => setTimeout(done, pauseMs));
+  await step('cdp', { method: 'Runtime.evaluate', params: { expression: '1' } });
+}).catch(() => {}); // the text is written; a tab that is really gone fails the next call by itself

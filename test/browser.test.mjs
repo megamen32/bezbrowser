@@ -548,7 +548,9 @@ test('one timed-out tab does not hide another tab event', async t => {
 test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
   const seen=[];
   let submitMode='key';
-  const f=await fixture(t, async frame=>{ seen.push(frame);
+  const f=await fixture(t, async frame=>{
+    if (/getEntriesByType\('paint'\)/.test(frame.args.expression)) return {result:{value:false}}; // a page that was painted
+    seen.push(frame);
     if (frame.operation==='type') return {typed:true,characters:2};
     if (frame.operation==='evaluate' && /data-bezbrowser-submit/.test(frame.args.expression)) return {result:{value:submitMode}};
     return {result:{value:true}}; });

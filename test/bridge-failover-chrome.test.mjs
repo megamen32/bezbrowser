@@ -35,12 +35,14 @@ test('extension with serverUrls fails over from an address nobody serves to the 
       await Promise.race([exited, new Promise(done => { timer = setTimeout(done, 2000); })]);
       clearTimeout(timer);
       if (chrome.exitCode === null && chrome.signalCode === null) { chrome.kill('SIGKILL'); await exited; }
+      // Helper processes may outlive the browser and still write into its profile.
+      try { process.kill(-chrome.pid, 'SIGKILL'); } catch {}
     }
     t.after(async () => {
       await stopChrome();
       if (runtime) await runtime.close();
       if (web.listening) await new Promise(done => { web.close(done); web.closeAllConnections(); });
-      rmSync(directory, { recursive: true, force: true });
+      rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     });
     await new Promise((done, reject) => { web.once('error', reject); web.listen(0, '127.0.0.1', done); });
     const origin = 'http://127.0.0.1:' + web.address().port;
@@ -59,7 +61,7 @@ test('extension with serverUrls fails over from an address nobody serves to the 
       '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking',
       '--disable-component-update', '--disable-sync', '--no-first-run', '--no-default-browser-check',
       '--user-data-dir=' + join(directory, 'profile'), '--disable-extensions-except=' + extension, '--load-extension=' + extension, 'about:blank',
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
     chrome.stderr.on('data', chunk => { chromeLog = (chromeLog + chunk.toString()).slice(-16000); });
     chrome.on('error', error => { spawnError = error; });
     async function waitFor(fn, timeoutMs = 20000) {
