@@ -30,6 +30,16 @@ jobs:
       - run: RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract" node --test test/bridge-contract.test.mjs
       - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
 
+  macos-native-step:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test test/macos-swift.test.mjs
+
   test-and-package:
     name: Node 24 tests and package
     runs-on: ubuntu-24.04

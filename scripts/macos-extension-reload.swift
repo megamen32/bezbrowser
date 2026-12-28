@@ -86,10 +86,11 @@ func collect() -> Evidence {
         let role = attr(el, "AXRole") as? String ?? ""
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
+        var target = insideTarget
         if web || mode == "uninstall-confirm" || mode == "store" {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let target = insideTarget || text.contains(where: isTarget)
+            target = target || text.contains(where: isTarget)
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
@@ -125,7 +126,7 @@ func typeDirectoryIntoOpenPanel() -> Bool {
       tell process \"Google Chrome\"
         keystroke \"g\" using {command down, shift down}
         delay 0.2
-        keystroke \"(escaped)\"
+        keystroke \"\(escaped)\"
         key code 36
         delay 0.3
         key code 36
