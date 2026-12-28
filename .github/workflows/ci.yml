@@ -38,7 +38,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test test/macos-swift.test.mjs
+      - run: node --test test/macos-swift.test.mjs test/agent-desktop-macos.test.mjs
       - name: Let the test control Chrome on this disposable machine
         run: |
           swift_real=$(xcrun --find swift)
@@ -58,7 +58,7 @@ jobs:
         run: |
           node --test test/macos-developer-mode-chrome.test.mjs || {
             echo 'Permission requests seen by macOS:'
-            log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'ATTRIBUTION|RESULT|PROMPT' | cut -c1-400 | tail -25
+            log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -12
             exit 1
           }
 
