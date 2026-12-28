@@ -39,6 +39,10 @@ jobs:
         with:
           node-version: 24
       - run: node --test test/macos-swift.test.mjs
+      - name: Press the Developer mode switch in a real Chrome
+        env:
+          BEZBROWSER_MACOS_UI: '1'
+        run: node --test test/macos-developer-mode-chrome.test.mjs
 
   test-and-package:
     name: Node 24 tests and package
