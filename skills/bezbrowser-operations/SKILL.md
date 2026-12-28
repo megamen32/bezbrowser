@@ -35,8 +35,10 @@ Default Node/profile этого harness указан в отдельном manag
 
 Каждый агент использует собственные вкладки и leaseId. Создание вкладки через
 `browser_tabs` возвращает lease; для существующей вкладки нужен
-`browser_tab_claim`. Сохранять tabId/leaseId, передавать их во все операции,
-освобождать свои leases и закрывать только свои созданные вкладки. Чужие
+`browser_tab_claim`. Сохранять tabId/leaseId и передавать их только в операции,
+чьи схемы их принимают. Для `browser_events_wait_many` указывать их внутри
+каждого элемента `tabs`; `browser_status` их не принимает. Освобождать свои
+leases и закрывать только свои созданные вкладки. Чужие
 вкладки и leases не захватывать без соответствующего указания владельца.
 Node выполняет generic MCP routing; browser connections, leases и Tasks
 принадлежат отдельному bezbrowser-server-mcp.
