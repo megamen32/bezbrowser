@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, fileConfirmationPlan,
+import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
@@ -69,6 +69,20 @@ test('file reload selects only a connected own bridge or native Mac Chrome', () 
   for (const altered of [{ browserConnected: false }, { extensionId: 'b'.repeat(32) }, { profile: {} }])
     assert.throws(() => fileReloadPlan({ request: { ...request, bridgeReload: true, browserConnected: true, ...altered }, bridgeExtensionId: id }), { code: 'SELF_RELOAD_REQUIRED' });
   assert.throws(() => fileReloadPlan({ request, bridgeExtensionId: id, platform: 'linux', family: 'chrome' }), { code: 'EXTENSION_RELOAD_UNAVAILABLE' });
+});
+
+test('an update goes on unless Developer mode is known to be off, and only Mac Chrome may turn it on, once', () => {
+  const mac = { platform: 'darwin', family: 'chrome' };
+  for (const [input, action] of [[{ ...mac, setting: true }, 'continue'], [{ ...mac, setting: undefined }, 'continue'],
+    [{ ...mac, setting: false }, 'enable'], [{ ...mac, setting: false, attempted: true }, 'stop'], [{ ...mac, setting: true, attempted: true }, 'continue'],
+    [{ platform: 'linux', family: 'chrome', setting: false }, 'stop'], [{ platform: 'darwin', family: 'edge', setting: false }, 'stop']])
+    assert.equal(developerModePlan(input).action, action, JSON.stringify(input));
+  const stop = developerModePlan({ ...mac, setting: false, attempted: true, reason: 'The Mac is locked.' });
+  assert.equal(stop.details.actionMayHaveOccurred, false);
+  assert.deepEqual(developerModePlan({ ...mac, setting: false, attempted: true, pressed: true }).details,
+    { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true });
+  assert.equal(stop.code, 'DEVELOPER_MODE_OFF');
+  assert.match(stop.message, /chrome:\/\/extensions.*The Mac is locked\./);
 });
 
 test('file confirmation validates all stages without consuming or modifying observations', () => {

@@ -716,3 +716,24 @@ test('native portable update keeps physical lock until exact runtime proof final
   assert.equal(replay.ok, true);
   assert.equal((await runExtensionWorker({ ...input, action: 'status' })).result.status, 'completed');
 });
+
+test('an update with Developer mode off stops before any file is written, on the account value as well', {
+  skip: process.platform === 'darwin',
+}, async t => {
+  const { key } = JSON.parse(await fs.readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  const f = await fileUpdateFixture(t, key);
+  const input = { ...f.request, profile: { ...f.profile, browserId: 'bound-browser' }, action: 'update_files',
+    extensionId: f.extensionId, source: f.prepared.directory, requestId: 'mode-off', bridgeReload: true, browserConnected: true };
+  const binding = await verifyProfileBinding(input.profile);
+  const profileRoot = path.join(f.request.stateDir, 'profiles', binding.key), target = path.join(profileRoot, 'installed');
+  await fs.mkdir(profileRoot, { recursive: true });
+  await fs.rename(f.target, target);
+  await fs.writeFile(path.join(profileRoot, 'extensions.json'), JSON.stringify({ extensions: { [f.extensionId]: { path: target, managed: true } } }), { mode: 0o600 });
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), JSON.stringify({
+    account_values: { extensions: { ui: { developer_mode: false } } },
+    extensions: { ui: { developer_mode: true }, settings: { [f.extensionId]: { location: 4, creation_flags: 38, path: target } } } }));
+  const result = await runExtensionWorker(input);
+  assert.equal(result.error?.code, 'DEVELOPER_MODE_OFF', JSON.stringify(result));
+  assert.equal(result.error.details.actionMayHaveOccurred, false);
+  assert.equal(await fs.readFile(path.join(target, 'worker.js'), 'utf8'), 'const generation = 1;');
+});

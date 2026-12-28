@@ -144,6 +144,10 @@ async function callAgentDesktopAqua(executable, args, command, timeoutMs) {
 
 async function callAgentDesktop(command, args = [], windowId) {
   const executable = await findExecutable();
+  // launchd starts absolute paths only: a program that is not there would leave the caller waiting
+  // for an answer and hide why the fallback was needed.
+  if (process.platform === 'darwin' && !path.isAbsolute(executable))
+    throw Object.assign(unavailable('agent-desktop is not installed.'), { [nativeMissing]: true });
   const argv = agentDesktopArguments(command, windowId, args);
   const result = process.platform === 'darwin'
     ? await callAgentDesktopAqua(executable, argv, command)

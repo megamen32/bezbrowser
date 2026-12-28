@@ -46,10 +46,13 @@ export function registrationVerdict({ entry, directory }) {
   return { action: 'ready' };
 }
 
-export function developerModeValue(documents) {
+// A signed-in profile keeps the setting among the account values. undefined: the profile files do not say.
+export function developerModeSetting(documents) {
   for (const document of documents) {
     const value = document?.account_values?.extensions?.ui?.developer_mode ?? document?.extensions?.ui?.developer_mode;
     if (value !== undefined) return value === true;
   }
-  return false;
+  return undefined;
 }
+
+export const developerModeValue = documents => developerModeSetting(documents) === true;

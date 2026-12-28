@@ -11,7 +11,7 @@ func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -
 }
 
 let args = CommandLine.arguments
-guard args.count == 12, ["profile", "probe", "press", "install", "store", "uninstall-confirm"].contains(args[1]),
+guard args.count == 12, ["profile", "probe", "press", "developer", "install", "store", "uninstall-confirm"].contains(args[1]),
       let pid = Int32(args[2]), let wid = Int(args[3]), let tid = Int(args[4]),
       args[7].range(of: "^[a-p]{32}$", options: .regularExpression) != nil,
       args[8].range(of: "^chrome://version/#bezbrowser-[a-f0-9-]+$", options: .regularExpression) != nil,
@@ -86,10 +86,11 @@ func collect() -> Evidence {
         let role = attr(el, "AXRole") as? String ?? ""
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
+        var target = insideTarget
         if web || mode == "uninstall-confirm" || mode == "store" {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let target = insideTarget || text.contains(where: isTarget)
+            target = target || text.contains(where: isTarget)
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
@@ -125,7 +126,7 @@ func typeDirectoryIntoOpenPanel() -> Bool {
       tell process \"Google Chrome\"
         keystroke \"g\" using {command down, shift down}
         delay 0.2
-        keystroke \"(escaped)\"
+        keystroke \"\(escaped)\"
         key code 36
         delay 0.3
         key code 36
@@ -162,6 +163,21 @@ while Date() < deadline {
     }
     guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
     let view = collect()
+    if mode == "developer" {
+        if view.developerOn { finish("ready") }
+        if let toggle = view.developer.first {
+            press(toggle, "Chrome rejected enabling Developer mode.")
+            let completion = Date().addingTimeInterval(3)
+            while Date() < completion {
+                guard activePage() else { finish("unknown", "The tab lost focus after Chrome accepted the Developer mode switch.", dispatched: true) }
+                if collect().developerOn { finish("ready", dispatched: true) }
+                Thread.sleep(forTimeInterval: 0.08)
+            }
+            finish("unknown", "Chrome did not show Developer mode as on.", dispatched: true)
+        }
+        Thread.sleep(forTimeInterval: 0.10)
+        continue
+    }
     if mode == "install" {
         if !view.developerOn && !view.developer.isEmpty { press(view.developer[0], "Chrome rejected enabling Developer mode.") }
         if let button = view.load.first {
