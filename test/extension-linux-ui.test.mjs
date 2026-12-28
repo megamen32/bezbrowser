@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
+import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
   pageVerdict, registrationVerdict } from '../scripts/lib/extension-linux-ui-policy.mjs';
 import { withLinuxExtensionInstall } from '../scripts/extension-worker-linux-ui.mjs';
 
@@ -51,6 +51,9 @@ test('the native registration must match the prepared directory and be enabled a
 
 test('Developer mode prefers the account value over the local one and defaults to off', () => {
   assert.equal(developerModeValue([]), false);
+  assert.equal(developerModeSetting([{}, {}]), undefined);
+  assert.equal(developerModeSetting([{}, { extensions: { ui: { developer_mode: false } } }]), false);
+  assert.equal(developerModeSetting([{}, { account_values: { extensions: { ui: { developer_mode: true } } } }]), true);
   assert.equal(developerModeValue([{}]), false);
   assert.equal(developerModeValue([{ extensions: { ui: { developer_mode: true } } }]), true);
   assert.equal(developerModeValue([{ account_values: { extensions: { ui: { developer_mode: false } } }, extensions: { ui: { developer_mode: true } } }]), false);

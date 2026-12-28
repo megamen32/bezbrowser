@@ -194,6 +194,21 @@ export async function withMacExtensionReload(binding, extensionId, directory, wo
   return cleanupWarning ? { ...result, uiCleanupWarning: cleanupWarning } : result;
 }
 
+// Presses the switch on Chrome's own extensions page: Chrome 159 signs the stored value and
+// drops one written from outside. A switch that is already on is left alone.
+export async function withMacDeveloperMode(binding, extensionId, directory, api = native) {
+  eligible(binding, extensionId, directory);
+  let tab;
+  try {
+    tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
+    await api.nativeStep('profile', tab, binding, extensionId, directory);
+    await api.navigate(tab, 'chrome://extensions/');
+    return await api.nativeStep('developer', tab, binding, extensionId, directory, 'chrome://extensions/');
+  } finally {
+    if (tab) await api.jxa('close', [JSON.stringify(tab), extensionId]).catch(() => {});
+  }
+}
+
 export async function withMacExtensionInstall(binding, { extensionId, extensionName, directory, url, mode, beforeInstall }, api = native) {
   eligible(binding, extensionId, directory ?? binding.profilePath);
   let tab;

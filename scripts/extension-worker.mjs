@@ -16,7 +16,7 @@ import { createNativeProfileTemplate, parseBrowserVersion } from './create-nativ
 import { extensionIdFromKey } from '../src/extension-sources.mjs';
 import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
-import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, fileConfirmationPlan,
+import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan } from './lib/extension-worker-policy.mjs';
 
@@ -353,10 +353,25 @@ async function profileDisplayName(binding) {
   return name || binding.identity.directory;
 }
 
-async function readDeveloperMode(binding) {
-  const { developerModeValue } = await import('./lib/extension-linux-ui-policy.mjs');
+async function readDeveloperModeSetting(binding) {
+  const { developerModeSetting } = await import('./lib/extension-linux-ui-policy.mjs');
   const documents = await Promise.all(['Preferences', 'Secure Preferences'].map(name => readJson(path.join(binding.profilePath, name), {})));
-  return developerModeValue(documents);
+  return developerModeSetting(documents);
+}
+
+const readDeveloperMode = async binding => await readDeveloperModeSetting(binding) === true;
+
+async function requireDeveloperMode(binding, extensionId, directory) {
+  const observed = { platform: process.platform, family: binding.browser.family };
+  let plan = developerModePlan({ ...observed, setting: await readDeveloperModeSetting(binding) });
+  if (plan.action === 'enable') {
+    const { withMacDeveloperMode } = await import('./extension-worker-macos-reload.mjs');
+    // The page itself confirms the switch; Chrome writes the profile file up to ten seconds later.
+    const outcome = await withMacDeveloperMode(binding, extensionId, directory)
+      .then(() => ({ setting: true }), error => ({ setting: false, reason: error.message }));
+    plan = developerModePlan({ ...observed, ...outcome, attempted: true });
+  }
+  if (plan.action === 'stop') throw fail(plan.code, plan.message, { dispatched: false, outcomeUnknown: false, actionMayHaveOccurred: false });
 }
 
 async function installOnLinuxDesktop(binding, prepared, beforeInstall) {
@@ -616,6 +631,7 @@ async function updateFiles(request, binding, locations, journal, save, previous,
   }
   assert(previous.installType === 'development' && previous.persistent && previous.enabled && previous.path,
     'EXTENSION_RELOAD_UNAVAILABLE', 'A fast update requires an enabled, persistently registered unpacked extension.');
+  await requireDeveloperMode(binding, request.extensionId, previous.path);
   const target = await fs.realpath(previous.path);
   const registry = await readJson(locations.registryPath, { extensions: {} });
   const remembered = registry.extensions[request.extensionId];

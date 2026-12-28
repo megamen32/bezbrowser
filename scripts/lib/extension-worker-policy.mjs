@@ -64,6 +64,17 @@ export function fileReloadPlan({ request, bridgeExtensionId, platform, family })
   return 'native';
 }
 
+// Chrome disables an unpacked extension that reloads while Developer mode is off. Only a setting that is
+// known to be off stops the update; when the profile files do not say, the update goes on.
+export function developerModePlan({ setting, platform, family, attempted = false, reason }) {
+  if (setting !== false) return { action: 'continue' };
+  if (!attempted && platform === 'darwin' && family === 'chrome') return { action: 'enable' };
+  return { action: 'stop', code: 'DEVELOPER_MODE_OFF',
+    message: 'Developer mode is off in this Chrome profile, and Chrome would disable the extension on reload. '
+      + 'Nothing was changed. Turn it on in chrome://extensions and repeat the update.'
+      + (reason ? ' Turning it on automatically failed: ' + reason : '') };
+}
+
 export function fileConfirmationPlan({ stage, request, journal, profileId, bridgeExtensionId, lock, journalPath, entry, canonicalPath }) {
   if (stage === 'identity') {
     require(journal.action === 'update_files' && journal.requestId === request.requestId &&

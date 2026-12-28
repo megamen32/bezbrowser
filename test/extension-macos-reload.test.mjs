@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload, withMacExtensionInstall, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -276,4 +276,14 @@ test('a failed install journal write prevents the native install', async () => {
     extensionId: id, directory, mode: 'unpacked', beforeInstall() { throw failed; },
   }, api), error => error === failed);
   assert.deepEqual(steps, ['open', 'profile', 'detail', 'close']);
+});
+
+test('Developer mode is switched on the extensions page of the verified profile, and the tab is always closed', async () => {
+  const { api, steps, closed } = fixture();
+  assert.equal((await withMacDeveloperMode(binding, id, directory, api)).status, 'ready');
+  assert.deepEqual(steps, ['open', 'profile', 'detail', 'developer', 'close']);
+  assert.deepEqual(closed, [7]);
+  const failing = fixture({ onNative(mode) { if (mode === 'developer') throw new Error('Chrome did not show Developer mode as on.'); } });
+  await assert.rejects(withMacDeveloperMode(binding, id, directory, failing.api), /did not show/);
+  assert.deepEqual(failing.closed, [7]);
 });
