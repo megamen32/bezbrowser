@@ -31,7 +31,7 @@ class Bridge extends EventEmitter {
     if (operation === 'extensions.get') return { extension: { id: args.extensionId, version: '1.0', enabled: true } };
     if (operation === 'extensions.list') return { extensions: [{ id: extensionId }] };
     if (operation === 'tabs.list') return [{ tabId: 1 }];
-    if (operation === 'status') return { extensionId: 'gobhoocjlpfamhhjpnckaclmedbidoha',
+    if (operation === 'status') return { extensionId: 'mhomnhlegnokooemahgpeambkjdcjcni',
       runtimeCodeVersion: '1.0', protocol: 1, epoch: this.connections.get('b1')?.epoch };
     if (operation === 'chat.inbox') return trustedInbox(args);
     return { ok: true };
@@ -611,7 +611,7 @@ test('local sources select extension-only updates, with a trusted per-host fleet
 });
 
 test('a matching manifest alone cannot verify a live bezbrowser file update', async t => {
-  const id = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+  const id = 'mhomnhlegnokooemahgpeambkjdcjcni';
   const bridge = new Bridge(['b1']);
   bridge.connections.get('b1').bootId = 'old';
   let reboot = false;
@@ -668,7 +668,7 @@ test('a locked macOS session stops native file dispatch for its remaining profil
   assert.equal(result.profiles[1].attempts, 0);
 });
 
-const selfId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const selfId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const selfVersion = '0.4.3';
 const selfNative = (action = 'update_files') => ({ ...fileReceipt(selfId), action, version: selfVersion });
 const inboxProof = { schemaVersion: 1, queueId: 'queue-fixture', revision: 3, pending: 0, total: 0, requests: [] };
@@ -940,7 +940,7 @@ test('a restarted service lifts the host gate of a sent self reload by observati
     let input = ''; process.stdin.on('data', c => input += c);
     process.stdin.on('end', () => {
       const request = JSON.parse(input), [mutations] = process.argv.slice(1);
-      const id = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+      const id = 'mhomnhlegnokooemahgpeambkjdcjcni';
       const receipt = staged => ({ action: 'update_files', extensionId: id, version: '0.4.3', enabled: true, persistent: true,
         reloadScope: 'extension', afterFingerprint: 'b'.repeat(64),
         ...(staged ? { requiresBridgeReload: true } : { reloadEvidence: { method: 'fixture' } }) });

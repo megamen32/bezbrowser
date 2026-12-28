@@ -6,6 +6,21 @@ import {buildPageBundle} from '../src/webmcp-page.mjs';
 import {actionCore} from '../extension/action-core.js';
 import {cursorPoint} from '../extension/cursor.js';
 
+test('Embedded catalog binds schemas to real host operations',async()=>{
+ const sandbox={};runInNewContext(buildPageBundle(),sandbox);
+ const {catalog}=sandbox.BezBrowserWebMCP;
+ const host={read:q=>q,act:s=>JSON.stringify(s)};
+ const tools=catalog(host,4);
+ assert.deepEqual(Array.from(tools,t=>t.name),['act','browser_type','browser_click','browser_snapshot','browser_find']);
+ assert.equal(await tools[1].run({id:3,text:'Hi'}),'[{"id":3,"value":"Hi"}]');
+ assert.equal(await tools[4].run({query:'city'}),'city');
+ assert.deepEqual(Array.from(catalog({read:host.read,attach:()=>''},4),t=>t.name),['browser_snapshot','browser_find','browser_image']);
+ let painted=false;
+ const next=catalog({...host,target:()=>({el:{animate:()=>painted=true}})},4);
+ await next.find(t=>t.name==='browser_highlight').run({id:42});
+ assert.equal(painted,true);
+});
+
 test('CSS viewport projection rejects unusable surfaces',()=>{
  for(const [x,width,expected] of [[25,100,{x:60,y:30}],[25,0,null],[-1,100,null],[101,100,null]])
   assert.deepEqual(cursorPoint({x,y:20,width,height:100},{left:10,top:20,width:200,height:50}),expected);

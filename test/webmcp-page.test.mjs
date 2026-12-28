@@ -19,6 +19,11 @@ test('WebMCP shares BezBrowser schemas without privileged profile or lease comma
  assert.deepEqual(await registry.get('browser_navigate').execute({url:'https://example.org/'}),{ok:true});
  assert.deepEqual(calls,[{id:1,url:'https://example.org/'}]);
  assert.equal((await registry.get('browser_navigate').execute({url:'file:///tmp/test'})).ok,false);
+ // The page runtime does not check the site, so it neither offers the guard nor ignores it.
+ assert.ok(pageDefinitions.every(spec=>!('expectedHosts' in spec.inputSchema.properties)));
+ for(const guarded of [driver,{...driver,remote:()=>assert.fail('sent on')}]){
+  await assert.rejects(api.dispatch(guarded,'browser_type',{selector:'#p',text:'synthetic-guarded',expectedHosts:['router.example']}),/nothing was typed/);
+ }
  reg.dispose();assert.equal(registry.size,0);
  assert.equal((await api.register(null,driver)).supported,false);
  const sandbox={};vm.runInNewContext(buildPageBundle(),sandbox);assert.equal(typeof sandbox.BezBrowserWebMCP.register,'function');

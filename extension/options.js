@@ -1,4 +1,4 @@
-import { normalizeConfig } from './common.js';
+import { buildBridgeSave, bridgeUrlsText, activeBridgeLine } from './bridge-settings.js';
 
 const $ = id => document.getElementById(id);
 const form = $('settings');
@@ -6,6 +6,9 @@ let hasDeviceKey = false;
 function notice(message, error = false) {
   $('notice').textContent = message;
   $('notice').classList.toggle('error', error);
+}
+function showWarnings(warnings) {
+  $('urlWarnings').textContent = warnings.join(' ');
 }
 async function refreshStatus() {
   try {
@@ -17,8 +20,9 @@ async function refreshStatus() {
     $('indicator').classList.toggle('connected', status?.state === 'connected');
     $('detail').textContent = status?.error?.message ?? (status?.state === 'connected'
       ? 'MCP-сервер может работать с этим профилем.' : 'Расширение подключается автоматически.');
-    $('identity').textContent = status?.browserId ? `Профиль ${status.browserId}` : '';
-    $('version').textContent = `v${chrome.runtime.getManifest().version}`;
+    $('activeUrl').textContent = activeBridgeLine(status);
+    $('identity').textContent = status?.browserId ? 'Профиль ' + status.browserId : '';
+    $('version').textContent = 'v' + chrome.runtime.getManifest().version;
   } catch { $('state').textContent = 'Расширение перезапускается'; }
 }
 
@@ -28,16 +32,18 @@ form.addEventListener('submit', async event => {
   submit.disabled = true;
   try {
     const existing = await chrome.storage.local.get('deviceKey');
-    const config = normalizeConfig({ serverUrl: $('serverUrl').value,
+    const saved = buildBridgeSave({ text: $('serverUrls').value,
       deviceKey: $('deviceKey').value || existing.deviceKey,
       browserLabel: $('browserLabel').value });
-    if (!config.serverUrl || !config.deviceKey) throw new Error('Введите адрес сервера и ключ подключения.');
-    await chrome.storage.local.set({ ...config, explicitOptions: true });
+    showWarnings(saved.warnings);
+    if (!saved.serverUrl || !saved.deviceKey) throw new Error('Введите адрес сервера и ключ подключения.');
+    await chrome.storage.local.set({ serverUrl: saved.serverUrl, serverUrls: saved.serverUrls,
+      deviceKey: saved.deviceKey, browserLabel: saved.browserLabel, explicitOptions: true });
     hasDeviceKey = true;
     $('deviceKey').value = '';
     $('deviceKey').placeholder = 'Ключ сохранён; введите новый для замены';
     $('keyHint').textContent = 'Пустое поле сохраняет действующий ключ.';
-    notice('Настройки сохранены.');
+    notice(saved.warnings.length ? 'Настройки сохранены без некорректных адресов.' : 'Настройки сохранены.');
     await chrome.runtime.sendMessage({ type: 'bezbrowser.reconnect' });
     await refreshStatus();
   } catch (error) { notice(error.message, true); }
@@ -47,9 +53,10 @@ $('reconnect').addEventListener('click', async () => {
   try { await chrome.runtime.sendMessage({ type: 'bezbrowser.reconnect' }); await refreshStatus(); }
   catch { notice('Не удалось переподключиться. Перезагрузите страницу настроек.', true); }
 });
+$('serverUrls').addEventListener('input', () => showWarnings(buildBridgeSave({ text: $('serverUrls').value }).warnings));
 
-const saved = await chrome.storage.local.get(['serverUrl', 'browserLabel', 'deviceKey']);
-$('serverUrl').value = saved.serverUrl ?? '';
+const saved = await chrome.storage.local.get(['serverUrl', 'serverUrls', 'browserLabel', 'deviceKey']);
+$('serverUrls').value = bridgeUrlsText(saved);
 $('browserLabel').value = saved.browserLabel ?? '';
 hasDeviceKey = Boolean(saved.deviceKey);
 if (hasDeviceKey) {

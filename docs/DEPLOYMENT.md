@@ -16,7 +16,7 @@
 | Local listener | `127.0.0.1:17865` |
 | GPTAdmin child ref | `bezbrowser` |
 | Generic child endpoint | `https://node-intel.t.gptadmin.bezrabotnyi.com/server/bezbrowser/mcp` |
-| Extension ID | `gobhoocjlpfamhhjpnckaclmedbidoha` |
+| Extension ID | `mhomnhlegnokooemahgpeambkjdcjcni` |
 | Chrome profile | `Default` / «Никита» |
 | Browser ID | `7f335643-a76b-4a60-b397-01ee7d86852f` |
 | Путь, выбранный при первоначальной загрузке | `/Users/nikitarozanov/.local/share/bezbrowser/current/extension` |
@@ -74,7 +74,7 @@ Existing remote desktop: `https://macintel.bezrabotnyi.com/vnc.html`. Он ис�
 
 ## Путь расширения при обновлении
 
-Read-only проверка единственной записи `extensions.settings.gobhoocjlpfamhhjpnckaclmedbidoha` в `Default/Secure Preferences` показала физический release path из таблицы выше, `location=4`, `from_webstore=false`. Preferences не изменялись.
+Read-only проверка единственной записи `extensions.settings.mhomnhlegnokooemahgpeambkjdcjcni` в `Default/Secure Preferences` показала физический release path из таблицы выше, `location=4`, `from_webstore=false`. Preferences не изменялись.
 
 Chrome разрешил `current` в конкретный каталог. После следующего переключения `current` обычный Reload продолжит читать сохранённый старый каталог. До штатного выбора нового release через Load unpacked текущий каталог расширения нужно сохранять. Проверяйте фактический путь, extension ID, browserId и живой browser call после обновления. При откате требуется также выбрать каталог расширения предыдущего release.
 

@@ -12,7 +12,10 @@ pub struct Lease {
     client: String,
     epoch: String,
     wire: Value,
+    // Taken by a tab action without a claim: short, and an explicit claim with an owner takes it over.
+    implicit: bool,
 }
+const IMPLICIT_TTL_MS: u64 = 300_000;
 
 fn transition(
     old: Option<&Lease>,
@@ -27,6 +30,17 @@ fn transition(
         old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
+    let takeover = |l: &&Lease| l.implicit && args["owner"].is_string();
+    if let Some(l) =
+        active.filter(|l| claim && same.is_none() && args["force"] != json!(true) && !takeover(l))
+    {
+        let mut details = l.wire.clone();
+        details.as_object_mut().unwrap().remove("leaseId");
+        details["holder"] = json!(format!("owner/client:{}", l.client));
+        return Err(
+            json!({"code":"TAB_LEASED","message":"This tab has an active lease held by another owner. Use its leaseId, wait for expiry, or explicitly request force:true.","details":details}),
+        );
+    }
     if !claim && same.is_none() {
         return Err(
             json!({"code":"LEASE_REQUIRED","message":"The current leaseId is required to release a tab."}),
@@ -42,6 +56,7 @@ fn transition(
     let token = same.map_or(Value::String(fresh), |l| l.wire["leaseId"].clone());
     let expiry = if claim { now + ttl } else { 0 };
     Ok(Lease {
+        implicit: false,
         client: client.into(),
         epoch: epoch.into(),
         wire: json!({"browserId":args["browserId"],"tabId":args["tabId"],"leaseId":token,"fence":fence,"expiresAt":expiry,"ttlMs":ttl,"owner":args["owner"].as_str().unwrap_or(client)}),
@@ -154,6 +169,7 @@ async fn dispatch(
             .unwrap_or_default()
             .as_millis() as u64
     };
+    refuse_guarded(args)?;
     if name == "browser_status" {
         let leases: Vec<_> = app
             .leases
@@ -314,11 +330,15 @@ fn for_action(
         old,
         client,
         epoch,
-        &json!({"browserId":args["browserId"],"tabId":args["tabId"]}),
+        &json!({"browserId":args["browserId"],"tabId":args["tabId"],"ttlMs":IMPLICIT_TTL_MS}),
         true,
         now,
         fresh,
     )
+    .map(|lease| Lease {
+        implicit: true,
+        ..lease
+    })
 }
 
 fn tab_command(args: &Value, epoch: &str) -> Result<Value, Value> {
@@ -354,6 +374,16 @@ fn tab_command(args: &Value, epoch: &str) -> Result<Value, Value> {
     };
     Ok(
         json!({"browserId":args["browserId"],"expectedEpoch":epoch,"operation":operation,"args":payload}),
+    )
+}
+
+/// This server cannot check the site before typing, so it must not type a guarded value at all.
+fn refuse_guarded(args: &Value) -> Result<(), Value> {
+    if args.get("expectedHosts").is_none() {
+        return Ok(());
+    }
+    Err(
+        json!({"code":"UNSUPPORTED_OPERATION","message":"This server cannot check expectedHosts; nothing was typed","details":{"dispatched":false}}),
     )
 }
 
@@ -432,6 +462,12 @@ fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_guarded_value_is_refused_because_the_site_cannot_be_checked_here() {
+        assert!(refuse_guarded(&json!({"tabId":1,"text":"hi"})).is_ok());
+        let refused = refuse_guarded(&json!({"tabId":1,"expectedHosts":["router.example"]}));
+        assert_eq!(refused.unwrap_err()["code"], "UNSUPPORTED_OPERATION");
+    }
     #[test]
     fn tab_targets() {
         for (args, want) in [
@@ -520,7 +556,7 @@ mod tests {
         .unwrap();
         for (client, epoch, time, claim, result) in [
             ("a", "first", 10, true, 1),
-            ("b", "first", 10, true, 2),
+            ("b", "first", 10, true, 0),
             ("b", "first", 10, false, 0),
             ("a", "first", 1000, true, 2),
             ("a", "next", 10, true, 2),
@@ -537,5 +573,71 @@ mod tests {
             );
             assert_eq!(r.map_or(0, |l| l.wire["fence"].as_u64().unwrap()), result);
         }
+        let Err(refused) = transition(Some(&old), "b", "first", &json!({}), true, 10, "new".into())
+        else {
+            panic!("claim of a live foreign lease must be refused")
+        };
+        assert_eq!(refused["code"], "TAB_LEASED");
+        assert_eq!(refused["details"]["holder"], "owner/client:a");
+        assert!(refused["details"].get("leaseId").is_none());
+        let Ok(forced) = transition(
+            Some(&old),
+            "b",
+            "first",
+            &json!({"force":true}),
+            true,
+            10,
+            "new".into(),
+        ) else {
+            panic!("force must transfer")
+        };
+        assert_eq!(forced.wire["fence"], 2);
+        assert_eq!(forced.wire["leaseId"], "new");
+    }
+    #[test]
+    fn implicit_lease_is_short_and_taken_over_by_an_explicit_claim() {
+        let Ok(implicit) = for_action(None, "diag", "e", &json!({"tabId":1}), 0, "imp".into())
+        else {
+            panic!("implicit lease")
+        };
+        assert!(implicit.implicit);
+        assert_eq!(implicit.wire["ttlMs"], IMPLICIT_TTL_MS);
+        let Ok(claimed) = transition(
+            Some(&implicit),
+            "runner",
+            "e",
+            &json!({"owner":"runner"}),
+            true,
+            10,
+            "new".into(),
+        ) else {
+            panic!("explicit claim must take an implicit lease over")
+        };
+        assert_eq!(claimed.wire["fence"], 2);
+        assert!(!claimed.implicit);
+        assert!(
+            transition(
+                Some(&implicit),
+                "runner",
+                "e",
+                &json!({}),
+                true,
+                10,
+                "x".into()
+            )
+            .is_err()
+        );
+        assert!(
+            transition(
+                Some(&claimed),
+                "diag",
+                "e",
+                &json!({"owner":"diag"}),
+                true,
+                20,
+                "y".into()
+            )
+            .is_err()
+        );
     }
 }

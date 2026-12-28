@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RUNTIME_CODE_VERSION } from '../extension/executor.js';
 import { BrowserBridge } from './bridge.mjs';
 import { LeaseStore, BrowserError, fail } from './leases.mjs';
+import { IMPLICIT_LEASE_TTL_MS, implicitLeaseNote } from './lease-claim.mjs';
 import { parseRouteKey, bindingState, projectTab, createdTabOrigin } from './tab-routes.mjs';
 import { createExtensionManager } from './extension-manager.mjs';
 import { searchExtensionSources } from './extension-sources.mjs';
-import { PageScriptStore, scriptsFrameSupported } from './page-scripts.mjs';
+import { PageScriptStore, leaseScope, scriptsFrameSupported, understandsScriptScope } from './page-scripts.mjs';
 
 import { definitions } from './browser-tools.mjs';
 import {DOM_TOOL_OPERATIONS} from './dom-tools.mjs';
@@ -13,6 +14,7 @@ import {FEATURE_TOOL_OPERATIONS,featureOperationMutates} from './feature-tools.m
 import {contentOperation} from './content-tools.mjs';
 import {CONTROL_TOOL_OPERATIONS} from './control-tools.mjs';
 import {createChatResources} from './chat-resources.mjs';
+import {createAccountTools} from './account-service.mjs';
 
 
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
@@ -27,7 +29,10 @@ function tabSession(args, context, requestId) {
     ...(args.owner ? { label: args.owner.slice(0, 80) } : {}) } };
 }
 
-import {attentionExpression,focusExpression,submit,typeAndSubmit} from '../extension/tab-tools.js';
+import {leavesField,paintFirst,sendsInput} from '../extension/first-frame.js';
+import {repeatable,suggestionsSettled} from '../extension/foreign-frames.js';
+import {assertSite,checkedSites,writeGuarded} from '../extension/site-guard.js';
+import {attentionExpression,focusExpression,submit,typeText} from '../extension/tab-tools.js';
 export {submissionConfirmationPlan} from '../extension/tab-tools.js';
 
 // Login fields are tagged so later steps address them by a stable selector.
@@ -50,7 +55,7 @@ const loginLocateExpression = ({ usernameSelector, passwordSelector }) => `(() =
   if (!pass && !user) throw new Error('No login field found on this page');
   user?.setAttribute('data-bezbrowser-login', 'user');
   pass?.setAttribute('data-bezbrowser-login', 'pass');
-  return true;
+  return location.hostname;
 })()`;
 const evaluated = response => response?.result?.value;
 export function multiEventWaitPlan(args) {
@@ -77,16 +82,22 @@ const fieldFilled = field => field?.filled === true;
 // is typed and never echoed; otherwise Chrome's saved-password suggestion is used.
 // Enter is pressed on a suggestion only when Chrome previews it in the field, so a
 // missing suggestion cannot submit an empty form.
+// With expectedHosts nothing is typed or submitted unless the tab shows one of those sites.
 async function login(step, args) {
-  const state = async () => evaluated(await step('evaluate', { expression: LOGIN_STATE, awaitPromise: false })) ?? {};
-  await step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false });
+  const sites = checkedSites(args.expectedHosts);
+  // Looking and filling with clear may be done twice; clicks, keys and the submit may not.
+  const state = async () => evaluated(await repeatable(() => step('evaluate', { expression: LOGIN_STATE, awaitPromise: false }))) ?? {};
+  const located = await repeatable(() => step('evaluate', { expression: loginLocateExpression(args), awaitPromise: false }));
+  if (sites) assertSite(evaluated(located), sites);
+  const type = (selector, text) => sites ? writeGuarded(step, { find: `document.querySelector(${JSON.stringify(selector)})`, sites, text })
+    : repeatable(() => step('type', { selector, text, clear: true })).then(() => suggestionsSettled(step));
   let current = await state();
   if (args.username !== undefined && current.username)
-    await step('type', { selector: USER_FIELD, text: args.username, clear: true });
+    await type(USER_FIELD, args.username);
   let source = 'page';
   if (args.password !== undefined) {
     if (!current.password) fail('LOGIN_FIELD_MISSING', 'No password field on this page. Fill the username first and submit, then call again on the password page.');
-    await step('type', { selector: PASS_FIELD, text: args.password, clear: true });
+    await type(PASS_FIELD, args.password);
     source = 'supplied';
   } else {
     const target = current.username && args.username === undefined ? USER_FIELD : current.password ? PASS_FIELD : USER_FIELD;
@@ -130,12 +141,43 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // It is never restored against potentially reused Chrome tab IDs after restart.
   const sessionTabs = new Map();
   const scripts = new PageScriptStore(stateDir);
-  const delivered = new Map();
+  const accounts = createAccountTools({ bridge, stateDir, requestTimeoutMs });
+  const delivered = new Map(); const ackWaiters = new Set();
+  const leaseLive = scope => store.byLeaseId(scope.leaseId)?.tab_id === scope.tabId;
   function syncScripts(connection) {
     if (!scriptsFrameSupported(connection)) return;
     const revision = scripts.revision();
     bridge.send(bridge.resolve(connection.browserId), { type: 'scripts', epoch: connection.epoch, revision,
-      scripts: scripts.forBrowser(connection) });
+      scripts: scripts.forBrowser(connection, leaseLive) });
+  }
+  function resolveScope(requested, args, context) {
+    if (!requested.leaseId) return { browserId: bridge.resolve(args.browserId).browserId, tabId: requested.tabId };
+    return leaseScope(requested, store.byLeaseId(requested.leaseId), caller(context));
+  }
+  const scriptAck = (browserId, revision, timeoutMs) => new Promise((resolve, reject) => {
+    const done = () => delivered.get(browserId)?.revision >= revision;
+    if (done()) return resolve();
+    const waiter = () => { if (!done()) return; clearTimeout(timer); ackWaiters.delete(waiter); resolve(); };
+    const timer = setTimeout(() => { ackWaiters.delete(waiter);
+      reject(new BrowserError('SCRIPT_SYNC_TIMEOUT', 'The extension did not confirm the script yet; it applies on the next action in the tab.')); }, timeoutMs);
+    ackWaiters.add(waiter);
+  });
+  // A lease-scoped script is installed in its tab right away: wait until the extension holds the
+  // new revision, then run a no-op in the tab, which attaches it and applies the CDP-path scripts.
+  // Failure here is reported, never thrown: the script stays saved and applies on the next action.
+  async function armScript({ script, revision }, context, requestedLeaseId) {
+    const leaseId = script.scope?.leaseId ?? requestedLeaseId;
+    if (!script.scope || !leaseId || !script.enabled) return {};
+    try {
+      if (!understandsScriptScope(bridge.resolve(script.scope.browserId))) return { armed: false, armError: { code: 'EXTENSION_TOO_OLD',
+        message: 'This browser runs a bezbrowser extension older than 0.7.0; it receives the script once it updates.' } };
+      await scriptAck(script.scope.browserId, revision, 5000);
+      await withLease(bridge.resolve(script.scope.browserId), { tabId: script.scope.tabId, leaseId },
+        context, 'script.run', { code: 'true', script: 'arm' });
+      if (scripts.revision() !== revision) return { armed: false, armError: { code: 'SCRIPT_CHANGED',
+        message: 'Scripts changed while arming; the latest save reports its own armed state.' } };
+      return { armed: true };
+    } catch (error) { return { armed: false, armError: { code: error.code ?? 'ARM_FAILED', message: error.message } }; }
   }
   bridge.on('connected', connection => syncScripts(connection));
   function publishLease(connection, lease, session) {
@@ -208,8 +250,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       }
     }
     if (event.event === 'script') scripts.appendEvent(event);
-    if (event.event === 'scripts.synced') delivered.set(event.browserId, { browserId: event.browserId,
+    if (event.event === 'scripts.synced') { delivered.set(event.browserId, { browserId: event.browserId,
       revision: event.data?.revision, scripts: event.data?.scripts ?? [], userScripts: event.data?.userScripts });
+      for (const waiter of [...ackWaiters]) waiter(); }
     if (event.event === 'tabClosed' || event.event === 'tab.closed' || event.event === 'tabRemoved') {
       const id = event.data?.tabId; if (Number.isSafeInteger(id)) forgetTab(event.browserId, id);
     }
@@ -327,9 +370,9 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     const tabs = Array.isArray(result) ? result : result?.tabs;
     if (!Array.isArray(tabs)) fail('TAB_NOT_FOUND', 'Unable to verify tabs in this browser.');
     const tab = tabs.find(tab => (tab.tabId ?? tab.id) === args.tabId);
-    const lease = store.acquire({ browserId: connection.browserId, tabId: args.tabId, principal, origin: tabOrigin(tab?.url) });
+    const lease = store.acquire({ browserId: connection.browserId, tabId: args.tabId, principal, ttlMs: IMPLICIT_LEASE_TTL_MS, origin: tabOrigin(tab?.url) });
     publishLease(connection, lease, tabSession(args, context, context.requestId ?? randomUUID()));
-    return lease;
+    return { ...lease, implicit: true };
   }
 
   // Runs one or more leased operations as a single queued tab action. Every step
@@ -354,15 +397,28 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const lease = await leaseFor(connection, args, context);
       const baseId = args.requestId ?? context.requestId;
       let index = 0;
-      const step = (operation, operationArgs) => {
-        const remaining = deadline - Date.now();
-        if (remaining < 1) throw busy();
-        const requestId = baseId === undefined ? undefined : index ? `${baseId}:${index}` : baseId;
+      const remaining = () => deadline - Date.now();
+      const left = () => { if (remaining() < 1) throw busy(); return remaining(); };
+      let replaying = false;
+      const step = async (operation, operationArgs) => {
+        left();
+        const requestId = baseId === undefined ? randomUUID() : index ? `${baseId}:${index}` : baseId;
         index++;
+        // A repeated request gets its recorded answer, whatever state the page is in now.
+        replaying = store.commandFind(requestId, caller(context)) !== undefined;
+        if (!replaying && sendsInput(operation, operationArgs)) await paintFirst(step.check, leavesField(operation, operationArgs));
         return dispatch(connection, operation, { ...operationArgs, tabId: args.tabId },
-          context, lease, { requestId: requestId ?? randomUUID(), timeoutMs: remaining });
+          context, lease, { requestId, timeoutMs: left() });
       };
-      return steps(step);
+      // Looks at the page between the caller's steps. It takes none of their numbers and leaves no receipt.
+      // What puts the page back may still run when the time of the action is over.
+      step.check = async (operation, operationArgs, { cleanup = false } = {}) => replaying ? undefined : bridge.command({ browserId: connection.browserId,
+        operation, args: { ...operationArgs, tabId: args.tabId }, lease, sessionGroup: tabSessions.get(connection.browserId)?.get(lease.tabId)?.session.sessionGroup,
+        signal: context.signal, principal: caller(context), taskId: context.taskId, timeoutMs: cleanup ? 1000 : Math.min(left(), 3000), recordReceipt: false });
+      step.remaining = remaining;
+      const result = await steps(step);
+      return lease.implicit && result && typeof result === 'object' && !Array.isArray(result)
+        ? { ...result, implicitLease: implicitLeaseNote(lease) } : result;
     });
     let timer;
     const wait = new Promise((resolve, reject) => {
@@ -390,7 +446,10 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     name = aliases[name] || name;
     if (!definitions.some(def => def.name === name)) fail('UNKNOWN_TOOL', `Unknown browser tool: ${name}`);
     if (name === 'browser_script_save') {
-      const result = scripts.save(args); for (const connection of bridge.list()) syncScripts(connection); return result;
+      const { browserId: _browser, ...input } = args;
+      const result = scripts.save(input, { resolveScope: requested => resolveScope(requested, args, context) });
+      for (const connection of bridge.list()) syncScripts(connection);
+      return { ...result, ...await armScript(result, context, input.scope?.leaseId) };
     }
     if (name === 'browser_script_list') return scripts.list().map(script => ({ ...script,
       deliveredTo: [...delivered.values()].filter(item => item.scripts.some(acked => acked.name === script.name && acked.revision === script.revision)) }));
@@ -399,6 +458,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = scripts.delete(args.name); for (const connection of bridge.list()) syncScripts(connection); return result;
     }
     if (name === 'browser_script_events') return scripts.events(args);
+    if (accounts.handles(name)) return accounts.handle(name, args, context);
     if (name === 'browser_status') return { service: 'bezbrowser-server-mcp', protocol: 1, runtimeCodeVersion: RUNTIME_CODE_VERSION, runtimeVerification: 1,
       browsers: bridge.list(), leases: store.list(), pendingCommands: bridge.pending?.size ?? 0,
       profileGates: [...new Set(profileGates.values())].map(({ browserIds, gate }) => ({ browserIds, ...(gate ?? {}) })) };
@@ -536,9 +596,8 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         if (Date.now() >= deadline) fail('PROFILE_BUSY', 'The claim deadline expired before acquiring the tab lease.', {
           dispatched: false, browserId: connection.browserId, tabId: args.tabId,
         });
-        const current = store.row(connection.browserId,args.tabId);
-        const reuse = !args.expectedRoute && current && sameCredential(current.principal,caller(context));
-        const lease = store.acquire({ ...args, force: args.force || Boolean(reuse), browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
+        // Same full principal and owner label renews the live lease; anything else needs force:true.
+        const lease = store.acquire({ ...args, browserId: connection.browserId, principal: caller(context), origin: tabOrigin(tab.url),
           ...(args.expectedRoute ? { snapshot: routeSnapshot(connection.browserId, tab) } : {}) });
         const session = tabSession(args, context, context.requestId ?? randomUUID());
         const sessionId=publishLease(connection,lease,session);
@@ -558,6 +617,12 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       return store.bindRoute({ snapshot, principal: caller(context), routeKey: args.routeKey, leaseId: args.leaseId });
     }, { signal: context.signal });
 
+    if (name === 'browser_tab_history') {
+      const browserId = args.browserId ?? (bridge.list().length === 1 ? bridge.list()[0].browserId : undefined);
+      if (args.tabId === undefined) return { tabs: store.history.list(browserId) };
+      if (!browserId) fail('BROWSER_REQUIRED', 'browserId is required when several browsers or none are connected.');
+      return store.history.tab(browserId, args.tabId);
+    }
     if (name === 'browser_tab_release') {
       const lease = store.release({ ...args, browserId: connection.browserId, principal: caller(context) });
       tabSessions.get(connection.browserId)?.delete(lease.tabId);
@@ -646,7 +711,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     });
     if (name === 'browser_type' && args.submit && (typeof args.requestId !== 'string' || !args.requestId.trim()))
       fail('REQUEST_ID_REQUIRED', 'A stable requestId is required for submit; reuse it after disconnect.', { dispatched: false });
-    if (name === 'browser_type' && args.submit) return withLeaseSteps(connection, args, context, step => typeAndSubmit(step,args));
+    if (name === 'browser_type' && (args.submit || args.expectedHosts !== undefined)) return withLeaseSteps(connection, args, context, step => typeText(step, args));
     if (name === 'browser_login') return withLeaseSteps(connection, args, context, step => login(step, args));
     const operations = { browser_snapshot: 'snapshot', browser_screenshot: 'screenshot', browser_navigate: 'navigate',
       browser_evaluate: 'evaluate', browser_click: 'click', browser_type: 'type', browser_key: 'key', browser_cdp: 'cdp' };
@@ -662,5 +727,6 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   }
 
   return { bridge, store, scripts, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
+    accounts: { purge: () => accounts.purge() },
     async close() { await extensions.close(); await bridge.close(); scripts.close(); store.close(); } };
 }

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createNativeExtensionPolicy } from '../src/native-extension-policy.mjs';
 
-const ownExtensionId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const ownExtensionId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const policy = createNativeExtensionPolicy({ ownExtensionId });
 const identity = { hostname: 'physical-host', uid: 501, home: '/home/browser' };
 const file = { isFile: true, isDirectory: false, uid: 501, mode: 0o600, size: 12 };

@@ -226,9 +226,9 @@ test('default lease survives idle time, can heartbeat and be reclaimed by its ow
     assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'p',owner:'other'}),{code:'TAB_LEASED'});
     assert.throws(()=>store.acquire({browserId:'b',tabId:1,principal:'other',owner:'herder'}),{code:'TAB_LEASED'});
     const reclaimed=store.acquire({browserId:'b',tabId:1,principal:'p',owner:'herder'});
-    assert.notEqual(reclaimed.leaseId,a.leaseId);
-    assert.equal(reclaimed.fence,a.fence+1);
-    assert.throws(()=>store.check({...a,principal:'p'}),{code:'LEASE_REQUIRED'});
+    assert.equal(reclaimed.leaseId,a.leaseId,'the same owner keeps its live lease');
+    assert.equal(reclaimed.fence,a.fence);
+    assert.equal(store.check({...a,principal:'p',renew:false}).leaseId,a.leaseId,'the token stays valid across a same-owner reclaim');
     assert.equal(store.acquire({browserId:'b',tabId:2,ttlMs:1000}).ttlMs,1000);
     assert.throws(()=>store.acquire({browserId:'b',tabId:3,ttlMs:999}),{code:'INVALID_TTL'});
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
@@ -548,7 +548,9 @@ test('one timed-out tab does not hide another tab event', async t => {
 test('browser_key focuses a selector and browser_type submit presses Enter in one call', async t => {
   const seen=[];
   let submitMode='key';
-  const f=await fixture(t, async frame=>{ seen.push(frame);
+  const f=await fixture(t, async frame=>{
+    if (/getEntriesByType\('paint'\)/.test(frame.args.expression)) return {result:{value:false}}; // a page that was painted
+    seen.push(frame);
     if (frame.operation==='type') return {typed:true,characters:2};
     if (frame.operation==='evaluate' && /data-bezbrowser-submit/.test(frame.args.expression)) return {result:{value:submitMode}};
     return {result:{value:true}}; });
@@ -585,6 +587,25 @@ test('a disconnected submission is never sent twice with the same operation key'
   await f.connect('worker-2');
   await assert.rejects(f.service.callTool('browser_type',args,{principal:'a'}));
   assert.equal(clicks,1);
+});
+
+test('getting a page ready for input stays out of the stored steps of a request', async t => {
+  const seen=[];
+  const f=await fixture(t, async frame=>{ seen.push(frame.args.method??frame.operation);
+    if(/getEntriesByType/.test(frame.args.expression)) return {result:{value:true}}; // a page that was never painted
+    if(/fieldHost/.test(frame.args.params?.functionDeclaration)) return {result:{value:'site.test'}};
+    if(/writeField/.test(frame.args.params?.functionDeclaration)) return {result:{value:''}};
+    if(frame.args.method==='Runtime.evaluate') return {result:{objectId:'field',value:1}};
+    if(frame.operation==='evaluate') return {result:{value:'click'}};
+    return {}; });
+  const type={tabId:1,selector:'#p',text:'synthetic',expectedHosts:['site.test'],clear:true,submit:true,requestId:'R'};
+  await f.service.callTool('browser_type',type,{principal:'a'});
+  assert.ok(seen.includes('Emulation.setFocusEmulationEnabled'),'the page was not drawn before the click');
+  const stored=[0,1,2,3,4,5].map(index=>f.service.store.commandFind(index?'R:'+index:'R','a')?.operation);
+  assert.deepEqual(stored,['cdp','cdp','cdp','evaluate','click',undefined]);
+  seen.length=0;
+  await f.service.callTool('browser_type',type,{principal:'a'});
+  assert.deepEqual(seen,[],'a repeated request touched the page again');
 });
 
 test('submission refuses to send when confirmation baseline cannot be read', async t => {
@@ -642,4 +663,103 @@ test('browser_login types a supplied password without echoing it', async t => {
   assert.equal(result.source,'supplied'); assert.equal(result.passwordFilled,true);
   assert.equal(typed.length,2); assert.equal(typed[1].text,'s3cr3t-value');
   assert.ok(!JSON.stringify(result).includes('s3cr3t'));
+});
+
+// A small page: a field object belongs to the document it was found in.
+function guardedPage(hosts) {
+  const page={ host:hosts[0], document:0, typed:[] };
+  const move=()=>{ if (hosts[1] && page.host!==hosts[1]) { page.host=hosts[1]; page.document++; } };
+  const handle=async frame=>{
+    const {operation,args}=frame;
+    if (operation==='evaluate') {
+      if (/autofill = el/.test(args.expression)) return {result:{value:{username:null,password:{filled:page.typed.length>0,autofill:false}}}};
+      return {result:{value:page.host}};
+    }
+    if (operation==='cdp' && args.method==='Runtime.evaluate') return {result:{objectId:`field-${page.document}`}};
+    if (operation==='cdp' && args.method==='Runtime.callFunctionOn') {
+      if (args.params.objectId!==`field-${page.document}`) throw Object.assign(new Error('Cannot find context with specified id'),{code:'EXECUTOR_ERROR'});
+      const values=(args.params.arguments ?? []).map(item=>item.value);
+      if (!values.length) { const value=page.host; move(); return {result:{value}}; }
+      page.typed.push([page.host,values[0]]); return {result:{value:''}};
+    }
+    assert.notEqual(operation,'type','a guarded value must not go to whatever has the focus');
+    return {result:{value:true}};
+  };
+  return {page,handle};
+}
+
+for (const [tool,extra] of [['browser_type',{selector:'#p',text:'s3cr3t-value'}],['browser_type',{selector:'#p',text:'s3cr3t-value',submit:true}],['browser_login',{password:'s3cr3t-value'}]]) {
+  const call=(f,requestId)=>f.service.callTool(tool,{tabId:1,expectedHosts:['router.example'],requestId,...extra},{principal:'a'});
+  const name=`${tool}${extra.submit?' with submit':''}`;
+  test(`${name} types a guarded value on its site`, async t => {
+    const {page,handle}=guardedPage(['admin.router.example']); const f=await fixture(t,handle);
+    const result=await call(f,'g1');
+    assert.deepEqual(page.typed,[['admin.router.example','s3cr3t-value']]);
+    assert.equal((await call(f,'g1')).typed,result.typed,'a retry of the same request returns the recorded answer');
+    assert.equal(page.typed.length,1);
+    assert.ok(!JSON.stringify(result).includes('s3cr3t')); assert.equal(result.characters,undefined,'the length stays unknown');
+  });
+  test(`${name} never types a guarded value on another site`, async t => {
+    const {page,handle}=guardedPage(['other.example']); const f=await fixture(t,handle);
+    await assert.rejects(call(f,'g2'),error=>{
+      assert.equal(error.code,'SITE_MISMATCH'); assert.match(error.message,/other\.example/); assert.ok(!error.message.includes('s3cr3t')); return true; });
+    assert.deepEqual(page.typed,[]);
+  });
+  test(`${name} never types a guarded value after the tab moved to another site`, async t => {
+    const {page,handle}=guardedPage(['router.example','other.example']); const f=await fixture(t,handle);
+    await assert.rejects(call(f,'g3'));
+    assert.deepEqual(page.typed,[]);
+  });
+}
+
+test('the same owner re-claiming its active tab keeps the lease id and fence and extends expiry', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const herder = { principal: 'owner/client:herder-chatgpt' };
+  const first = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' }, herder);
+  const again = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' }, herder);
+  assert.equal(again.leaseId, first.leaseId, 'same owner keeps its lease token');
+  assert.equal(again.fence, first.fence, 'same owner does not advance the fence');
+  assert.ok(again.expiresAt >= first.expiresAt, 'the lease is renewed');
+});
+
+test('a live lease of another owner is not taken without force, and the refusal names its holder', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const held = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'herder-chatgpt' },
+    { principal: 'owner/client:herder-chatgpt-maha-srv' });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect' },
+    { principal: 'owner/client:rc2-lead-0323' }), error => {
+    assert.equal(error.code, 'TAB_LEASED');
+    assert.equal(error.details.owner, 'herder-chatgpt');
+    assert.equal(error.details.holder, 'owner/client:herder-chatgpt-maha-srv');
+    assert.equal(error.details.fence, held.fence);
+    assert.equal(Object.hasOwn(error.details, 'leaseId'), false, 'the refusal never reveals the lease token');
+    return true;
+  });
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect' },
+    { principal: 'owner/client:herder-chatgpt-maha-srv' }), { code: 'TAB_LEASED' }, 'same full principal, other owner label');
+  const taken = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'rc2-inspect', force: true },
+    { principal: 'owner/client:rc2-lead-0323' });
+  assert.equal(taken.fence, held.fence + 1, 'an explicit force takes the tab and advances the fence');
+});
+
+test('a tab action without a lease takes a short implicit lease that an explicit claim of the same credential takes over', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  const before = Date.now();
+  const result = await f.service.callTool('browser_evaluate', { tabId: 1, expression: '1' }, { principal: 'owner/client:diagnostic' });
+  assert.ok(result.implicitLease, 'the reply reports the implicit lease');
+  assert.ok(result.implicitLease.expiresAt <= before + 5 * 60 * 1000 + 1000, 'an implicit lease is short, not six hours');
+  assert.equal(Object.hasOwn(result.implicitLease, 'leaseId'), false);
+  const row = f.service.store.row('test-browser', 1);
+  assert.ok(row.ttl_ms <= 5 * 60 * 1000);
+  const runner = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'autopilot-runner' }, { principal: 'owner/client:herder-runner' });
+  assert.ok(runner.fence > row.fence, 'the explicit claim takes the implicit lease without force');
+  await assert.rejects(f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'other' }, { principal: 'owner/client:diagnostic' }),
+    { code: 'TAB_LEASED' }, 'explicit leases stay protected');
+});
+
+test('an implicit lease of one client does not block the same client claiming with an owner label', async t => {
+  const f = await fixture(t, async () => ({ ok: true }));
+  await f.service.callTool('browser_cdp', { tabId: 1, method: 'Runtime.evaluate', params: { expression: '1' } }, { principal: 'owner/client:herder-runner' });
+  const claimed = await f.service.callTool('browser_tab_claim', { tabId: 1, owner: 'autopilot-runner' }, { principal: 'owner/client:herder-runner' });
+  assert.equal(claimed.owner, 'autopilot-runner');
 });

@@ -85,7 +85,8 @@ async function leases(base,key,rpc,rust){
     const a=await call('browser_tab_claim','alice');assert.ok(a.leaseId,JSON.stringify(a));
     const renewal=await call('browser_tab_claim','alice',{leaseId:a.leaseId});assert.equal(renewal.fence,a.fence);assert.equal(renewal.leaseId,a.leaseId);
     assert.equal((await call('browser_tab_release','bob',{leaseId:a.leaseId})).error.code,'LEASE_REQUIRED');
-    const b=await call('browser_tab_claim','bob',{leaseId:'stale'});assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
+    const refused=await call('browser_tab_claim','bob',{leaseId:'stale'});assert.equal(refused.error.code,'TAB_LEASED');assert.equal(refused.error.details.holder,'owner/client:alice');assert.equal(refused.error.details.leaseId,undefined);
+    const b=await call('browser_tab_claim','bob',{leaseId:'stale',force:true});assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
     assert.equal((await call('browser_tab_release','bob',{leaseId:b.leaseId})).released,true);
     if(rust){
       assert.ok((await rpc('tools/list')).result.tools.some(t=>t.name==='browser_probe'));

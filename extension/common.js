@@ -38,12 +38,98 @@ export function normalizeServerUrl(value) {
   return url.href;
 }
 
-export function normalizeConfig(value = {}) {
+export function splitServerUrlList(value) {
+  const parts = typeof value === 'string' ? value.split(/[\r\n,]+/)
+    : Array.isArray(value) ? value.filter(item => typeof item === 'string').flatMap(item => item.split(/[\r\n,]+/))
+      : [];
+  return parts.map(item => item.trim()).filter(Boolean);
+}
+
+export function checkServerUrl(raw) {
+  let url;
+  try { url = new URL(raw); } catch {
+    return { ok: false, message: 'Некорректный адрес сервера: ' + raw };
+  }
+  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
+    return { ok: false, message: 'Адрес должен начинаться с ws:// или wss://: ' + raw };
+  }
+  try {
+    return { ok: true, url: normalizeServerUrl(raw) };
+  } catch (error) {
+    return { ok: false, message: error.message + ' ' + raw };
+  }
+}
+
+export function resolveServerUrls({ serverUrls, serverUrl } = {}) {
+  const legacy = typeof serverUrl === 'string' ? serverUrl.trim() : '';
+  const checked = [legacy, ...splitServerUrlList(serverUrls)]
+    .filter(Boolean)
+    .map(checkServerUrl);
   return {
-    serverUrl: normalizeServerUrl(value.serverUrl),
+    serverUrls: [...new Set(checked.filter(item => item.ok).map(item => item.url))],
+    warnings: checked.filter(item => !item.ok).map(item => item.message),
+  };
+}
+
+export function normalizeConfig(value = {}) {
+  const legacyOnly = value.serverUrls === undefined || value.serverUrls === null;
+  const resolved = legacyOnly
+    ? { serverUrls: [normalizeServerUrl(value.serverUrl)].filter(Boolean), warnings: [] }
+    : resolveServerUrls(value);
+  return {
+    serverUrl: resolved.serverUrls[0] ?? '',
+    serverUrls: resolved.serverUrls,
     deviceKey: typeof value.deviceKey === 'string' ? value.deviceKey : '',
     browserLabel: typeof value.browserLabel === 'string' ? value.browserLabel.trim().slice(0, 200) : '',
+    ...(resolved.warnings.length ? { warnings: resolved.warnings } : {}),
   };
+}
+
+export function planBridgeConnections(currentUrls = [], nextUrls = []) {
+  const current = new Set(currentUrls);
+  const next = [...new Set(nextUrls)];
+  const nextSet = new Set(next);
+  return {
+    open: next.filter(url => !current.has(url)),
+    keep: next.filter(url => current.has(url)),
+    close: [...new Set(currentUrls)].filter(url => !nextSet.has(url)),
+  };
+}
+
+export function bridgeBackoffMs(failures, random) {
+  return Math.round(Math.min(30000, 500 * 2 ** Math.min(failures, 6)) * (0.8 + random() * 0.4));
+}
+
+// Ordered failover: the first address in urls whose backoff has expired wins.
+export function chooseBridge(urls = [], retryState = {}, now = 0) {
+  const ready = urls.find(url => {
+    const notBefore = retryState[url]?.notBefore;
+    return notBefore === undefined || notBefore <= now;
+  });
+  if (ready !== undefined) return { url: ready };
+  if (urls.length === 0) return { waitMs: null };
+  const earliest = Math.min(...urls.map(url => retryState[url].notBefore));
+  return { waitMs: earliest - now };
+}
+
+export function recordBridgeFailure(retryState = {}, url, now, random) {
+  const previous = retryState[url] ?? { failures: 0 };
+  return { ...retryState, [url]: { failures: previous.failures + 1,
+    notBefore: now + bridgeBackoffMs(previous.failures, random) } };
+}
+
+export function recordBridgeSuccess(retryState = {}, url) {
+  const { [url]: _cleared, ...rest } = retryState;
+  return rest;
+}
+
+export function pruneRetryState(retryState = {}, urls = []) {
+  return Object.fromEntries(Object.entries(retryState).filter(([url]) => urls.includes(url)));
+}
+
+export function isUsableBootstrap(document) {
+  return Boolean(document) && ((typeof document.serverUrl === 'string' && document.serverUrl !== '') ||
+    splitServerUrlList(document.serverUrls).length > 0);
 }
 
 export async function hmacProof(crypto, deviceKey, message) {

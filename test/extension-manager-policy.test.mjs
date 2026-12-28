@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as policy from '../src/extension-manager-policy.mjs';
 
-const ownId = 'gobhoocjlpfamhhjpnckaclmedbidoha', otherId = 'a'.repeat(32);
+const ownId = 'mhomnhlegnokooemahgpeambkjdcjcni', otherId = 'a'.repeat(32);
 const fingerprint = 'b'.repeat(64), version = '0.4.4';
 const native = { action: 'update_files', extensionId: ownId, version, enabled: true,
   reloadScope: 'extension', afterFingerprint: fingerprint, reloadEvidence: { method: 'fixture' } };

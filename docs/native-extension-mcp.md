@@ -19,7 +19,7 @@ The configuration must be a regular, non-symlink file owned by the browser user 
   "version": 1,
   "expectedHost": "physical-host-name",
   "expectedUid": 501,
-  "extensionId": "gobhoocjlpfamhhjpnckaclmedbidoha",
+  "extensionId": "mhomnhlegnokooemahgpeambkjdcjcni",
   "nodePath": "/Users/user/.local/share/bezbrowser/runtimes/node-v24.22.3-darwin-arm64/bin/node",
   "workerPath": "/Users/user/Library/Caches/bezbrowser-initial-stage/source/scripts/extension-worker.mjs",
   "sourceRoots": [
@@ -78,7 +78,7 @@ Confirmation uses **the same native request ID** as file staging:
   "requestId": "original-stable-native-request-id",
   "runtimeProof": {
     "live": "verified",
-    "extension": {"id": "gobhoocjlpfamhhjpnckaclmedbidoha"},
+    "extension": {"id": "mhomnhlegnokooemahgpeambkjdcjcni"},
     "browserId": "exact-existing-browser-id",
     "runtimeCodeVersion": "0.4.4",
     "previousBootId": "previous-worker-boot",

@@ -1,4 +1,8 @@
 import { ExecutorError } from './common.js';
+import { fail, tabId, text, finite, metadata, keyDescription, snapshotResult, screenshotParams,
+  clickTargetExpression, typeTargetExpression } from './executor-pure.js';
+import { downscaleToCss } from './executor-capture.js';
+export { keyDescription };
 import { actionCore } from './action-core.js';
 import { cursorExpression } from './cursor.js';
 import {createDomAutomation,DOM_OPERATIONS} from './dom-automation.js';
@@ -7,13 +11,16 @@ import {createContentAdapters,CONTENT_OPERATIONS} from './content-adapters.js';
 import {createSessionControl,CONTROL_TAB_OPERATIONS} from './session-control.js';
 import {createSitePolicy} from './site-policy.js';
 import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
+import { createForeignFrames } from './foreign-frames.js';
+import {createAccountTransfer,ACCOUNT_OPERATIONS} from './account-transfer.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
   rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
-export const RUNTIME_CODE_VERSION = '0.4.6';
+export const RUNTIME_CODE_VERSION = '0.8.11';
 
 import {tabTools} from './tab-tools.js';
+import { armingChanged, bindingScriptEvent, eventNames, fallbackBinding, fallbackEntry, planFallback, scriptRunPlan, scriptsForTab } from './page-scripts.js';
 const TAB_OPERATIONS = new Set([
   'tool.call',
   'tabs.update', 'tabs.close', 'cdp', 'snapshot', 'screenshot', 'evaluate',
@@ -28,73 +35,6 @@ function inputPlan(operation, args) {
   catch (error) { fail('INVALID_ARGUMENT', error.message); }
 }
 
-function fail(code, message, details) { throw new ExecutorError(code, message, details); }
-function tabId(value) {
-  if (!Number.isSafeInteger(value) || value < 0) fail('INVALID_ARGUMENT', 'tabId must be a nonnegative integer.');
-  return value;
-}
-function text(value, name) {
-  if (typeof value !== 'string') fail('INVALID_ARGUMENT', `${name} must be a string.`);
-  return value;
-}
-function finite(value, name) {
-  if (!Number.isFinite(value)) fail('INVALID_ARGUMENT', `${name} must be finite.`);
-  return value;
-}
-function metadata(tab) {
-  return {
-    tabId: tab.id, windowId: tab.windowId, title: tab.title, url: tab.url,
-    active: Boolean(tab.active), incognito: Boolean(tab.incognito),
-    ...(Number.isInteger(tab.groupId) ? { groupId: tab.groupId } : {}),
-  };
-}
-function short(value, limit = 2000) {
-  if (value === undefined || value === null) return undefined;
-  return String(value).slice(0, limit);
-}
-
-export function keyDescription(input, suppliedCode, suppliedModifiers) {
-  const rawKey = text(input, 'key');
-  const parts = rawKey === '+' ? ['+'] : rawKey.endsWith('++')
-    ? [...rawKey.slice(0, -2).split('+'), '+'] : rawKey.split('+');
-  let key = parts.pop();
-  let modifiers = suppliedModifiers ?? 0;
-  if (!Number.isInteger(modifiers) || modifiers < 0 || modifiers > 15) {
-    fail('INVALID_ARGUMENT', 'modifiers must be an integer from 0 to 15.');
-  }
-  for (const part of parts) {
-    const flag = { alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 }[part.toLowerCase()];
-    if (!flag) fail('INVALID_ARGUMENT', `Unknown key modifier: ${part}`);
-    modifiers |= flag;
-  }
-  const aliases = { enter: 'Enter', return: 'Enter', tab: 'Tab', esc: 'Escape', escape: 'Escape',
-    backspace: 'Backspace', delete: 'Delete', del: 'Delete', space: ' ', spacebar: ' ',
-    arrowleft: 'ArrowLeft', left: 'ArrowLeft', arrowright: 'ArrowRight', right: 'ArrowRight',
-    arrowup: 'ArrowUp', up: 'ArrowUp', arrowdown: 'ArrowDown', down: 'ArrowDown',
-    home: 'Home', end: 'End', pageup: 'PageUp', pagedown: 'PageDown', insert: 'Insert' };
-  key = aliases[key.toLowerCase()] ?? key;
-  if (!key) fail('INVALID_ARGUMENT', 'key cannot be empty.');
-  const virtual = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ' ': 32, PageUp: 33, PageDown: 34,
-    End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46 };
-  let code = suppliedCode ?? (key === ' ' ? 'Space' : key);
-  let windowsVirtualKeyCode = virtual[key];
-  if (/^[a-z]$/i.test(key)) {
-    code = suppliedCode ?? `Key${key.toUpperCase()}`;
-    windowsVirtualKeyCode = key.toUpperCase().charCodeAt(0);
-  } else if (/^\d$/.test(key)) {
-    code = suppliedCode ?? `Digit${key}`;
-    windowsVirtualKeyCode = key.charCodeAt(0);
-  } else if (/^F(?:[1-9]|1\d|2[0-4])$/i.test(key)) {
-    key = key.toUpperCase(); code = suppliedCode ?? key;
-    windowsVirtualKeyCode = 111 + Number(key.slice(1));
-  }
-  return {
-    key, code, modifiers,
-    ...(windowsVirtualKeyCode !== undefined ? { windowsVirtualKeyCode } : {}),
-    ...(key.length === 1 && !(modifiers & 7) ? { text: key, unmodifiedText: key } : {}),
-  };
-}
-
 /** All Chrome calls originate here. The server remains the durable lease authority. */
 export function createExecutor({ chrome, now = Date.now,
   setTimeout = globalThis.setTimeout.bind(globalThis),
@@ -107,7 +47,7 @@ export function createExecutor({ chrome, now = Date.now,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
-  const attached = new Set();
+  const attached = new Set(), foreignFrames = createForeignFrames({ chrome });
   const attachments = new Map();
   const focusInitialized = new Set();
   const pageInitialized = new Set();
@@ -131,6 +71,7 @@ export function createExecutor({ chrome, now = Date.now,
   const content=createContentAdapters(host);
   const control=createSessionControl(host);
   const ui=createUserInterfaceBridge(host);
+  const accounts=createAccountTransfer();
   const policy=createSitePolicy({chrome,now,emit:(event,data)=>{
     if(event==='ui.control'&&data.action==='pause'&&data.reason!=='handoff')interrupt(runningTabs.get(data.tabId),'USER_PAUSED','The user paused this tab.');
     emit(event,data);
@@ -152,17 +93,15 @@ export function createExecutor({ chrome, now = Date.now,
     if (method === 'Runtime.executionContextDestroyed') executionFrames.delete(contextKey(params.executionContextId));
     if (method === 'Runtime.executionContextsCleared')
       for (const key of executionFrames.keys()) if (key.startsWith(`${source.tabId}:${source.sessionId ?? ''}:`)) executionFrames.delete(key);
-    if (method === 'Runtime.bindingCalled' && params?.name?.startsWith('__bezbrowserEmit:') && typeof params.payload === 'string' && params.payload.length <= 64 * 1024) {
-      try {
-        const data = JSON.parse(params.payload);
-        const identity = params.name.slice('__bezbrowserEmit:'.length);
-        const script = fallbackRegistrations.get(source.tabId)?.some(item => item.name === identity) ? identity
-          : runRegistrations.get(source.tabId)?.get(identity);
-        if (script && typeof data.name === 'string') emit('script', { script, name: data.name, data: data.data,
-          url: data.url, ts: data.ts,
-          ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
-          ...(executionFrames.get(contextKey(params.executionContextId)) ? { frameId: executionFrames.get(contextKey(params.executionContextId)) } : {}) });
-      } catch {}
+    // Runtime.addBinding does not reach documents created later without Runtime.enable; re-add the
+    // CDP-path emit bindings on each navigation (the prelude queues emits until the binding is back).
+    if (method === 'Page.frameNavigated' && !source.sessionId) for (const { name } of fallbackRegistrations.get(source.tabId) ?? [])
+      for (const executionContextName of [undefined, 'bezbrowser-scripts']) void chrome.debugger.sendCommand({ tabId: source.tabId },
+        'Runtime.addBinding', { name: fallbackBinding(name), ...(executionContextName ? { executionContextName } : {}) }).catch(() => {});
+    if (method === 'Runtime.bindingCalled') {
+      const event = bindingScriptEvent(params, { tabId: source.tabId, frameId: executionFrames.get(contextKey(params?.executionContextId)),
+        fallbackNames: eventNames(fallbackScripts, source.tabId), runs: runRegistrations.get(source.tabId) });
+      if (event) emit('script', event);
     }
     emit('cdp', { ...(source.tabId !== undefined ? { tabId: source.tabId } : {}),
       ...(source.sessionId !== undefined ? { sessionId: source.sessionId } : {}), method, params });
@@ -316,13 +255,12 @@ export function createExecutor({ chrome, now = Date.now,
     if (previous && (lease.fence < previous.fence ||
       (lease.fence === previous.fence && (lease.leaseId !== previous.leaseId ||
         (previous.expiresAt === 0 && lease.expiresAt !== 0))))) return false;
-    if(previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now())){
-      dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);
-      void clearFallback(id);
-    }
+    const changed=previous&&(previous.fence!==lease.fence||previous.leaseId!==lease.leaseId||lease.expiresAt<=now());
+    if(changed){dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);}
     clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
     connection.leases.set(id, { tabId: id, leaseId: lease.leaseId, fence: lease.fence, expiresAt: lease.expiresAt,
       ...(sessionGroup?{sessionGroup}:previous?.sessionGroup?{sessionGroup:previous.sessionGroup}:{}) });
+    if(changed&&armingChanged(fallbackScripts,id,previous,lease,now())) void refreshFallback(id);
     void policy.lease(lease).catch(error=>emit('policy.error',{message:error.message}));
     if(lease.expiresAt>now()){
       const expire=()=>{
@@ -330,7 +268,7 @@ export function createExecutor({ chrome, now = Date.now,
         if(current?.fence!==lease.fence||current.leaseId!==lease.leaseId)return;
         const remaining=current.expiresAt-now();
         if(remaining>0){const timer=setTimeout(expire,Math.min(remaining,2147483647));timer?.unref?.();leaseTimers.set(id,timer);return;}
-        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);void clearFallback(id);
+        leaseTimers.delete(id);dom.forgetTab?.(id);features.forgetTab?.(id);content.forgetTab?.(id);control.forgetTab?.(id);void refreshFallback(id);
         void policy.lease({...current,expiresAt:0}).catch(()=>{});
       };
       const timer=setTimeout(expire,Math.min(lease.expiresAt-now(),2147483647));timer?.unref?.();leaseTimers.set(id,timer);
@@ -363,6 +301,8 @@ export function createExecutor({ chrome, now = Date.now,
     }
   }
 
+  // For work that goes on after a pause: a finished command has no runner any more, so its own one is asked.
+  function stillMine(command, connection, runner, options) { if (runner?.error && !options?.cleanup) throw runner.error; guard(command, connection, true, options); }
   async function debuggerCall(command, connection, invoke, { cleanup = false } = {}) {
     guard(command, connection, true, { cleanup });
     const runner = runners.get(command);
@@ -385,7 +325,7 @@ export function createExecutor({ chrome, now = Date.now,
         ? 'DEADLINE_EXCEEDED' : 'INPUT_CLEANUP_TIMEOUT';
       let timer;
       try {
-        const native = Promise.resolve(invoke());
+        const native = Promise.resolve(invoke(() => stillMine(command, connection, runner, { cleanup })));
         const timeout = new Promise((_, reject) => {
           timer = setTimeout(() => {
             if (!runner.error) interrupt(runner, timeoutReason, 'Chrome did not release held input before the operation deadline.');
@@ -412,7 +352,7 @@ export function createExecutor({ chrome, now = Date.now,
     runner.dispatched = true;
     try {
       // Both outcomes have handlers even when interruption wins the race.
-      const native = Promise.resolve(invoke());
+      const native = Promise.resolve(invoke(() => stillMine(command, connection, runner)));
       const result = await Promise.race([native, runner.aborted.then(error => { throw error; })]);
       // Check before pendingNative is cleared. If interrupt detached the target,
       // attach/focus callers must not resurrect their cached session state.
@@ -424,7 +364,6 @@ export function createExecutor({ chrome, now = Date.now,
       if (runner.pendingNative === pending) runner.pendingNative = undefined;
     }
   }
-
   async function attach(command, connection) {
     guard(command, connection, true);
     const id = command.args.tabId;
@@ -433,76 +372,80 @@ export function createExecutor({ chrome, now = Date.now,
     const work={runner:runners.get(command)};attachments.set(id,work);
     work.promise=(async()=>{
       if (!attached.has(id)) {
-        await debuggerCall(command, connection, () => chrome.debugger.attach({ tabId: id }, '1.3'));
+        await debuggerCall(command, connection, () => foreignFrames.attach(id));
         attached.add(id);
       }
       // Only initialization is shared with out-of-band dialog control; a page
       // action waiting in prompt/alert never becomes this initialization barrier.
       guard(command, connection, true);
-      if (emulateFocus && !focusInitialized.has(id)) {
-        await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
-          { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }));
+      if (emulateFocus && !focusInitialized.has(id) && !foreignFrames.quiet(id)) {
+        await debuggerCall(command, connection, check => foreignFrames.send(
+          { tabId: id }, 'Emulation.setFocusEmulationEnabled', { enabled: true }, check));
         focusInitialized.add(id);guard(command,connection,true);
       }
       if(!pageInitialized.has(id)){
-        await debuggerCall(command,connection,()=>chrome.debugger.sendCommand({tabId:id},'Page.enable',{}));
+        await debuggerCall(command,connection,check=>foreignFrames.send({tabId:id},'Page.enable',{},check));
         pageInitialized.add(id);guard(command,connection,true);
       }
       if (fallbackScripts.length && !fallbackRegistrations.has(id)) {
         await applyFallback(id, (method, params) => debuggerCall(command, connection,
-          () => chrome.debugger.sendCommand({ tabId: id }, method, params)));
+          check => foreignFrames.send({ tabId: id }, method, params, check)));
       }
     })();
     try{await work.promise;guard(command,connection,true);}
     finally{if(attachments.get(id)===work)attachments.delete(id);}
   }
 
-  const escapeRegex = value => value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
-  const splitPort = host => { const match = /^(.*?)(?::(\*|\d+))?$/.exec(host); return [match[1], match[2]]; };
-  function matchRegex(pattern) {
-    if (pattern === '<all_urls>') return '^(?:https?|file|ftp|urn):';
-    const [, scheme, host, path] = /^(\*|http|https|file|ftp|urn):\/\/([^/]*)(\/.*)$/.exec(pattern);
-    const schemePart = scheme === '*' ? 'https?' : escapeRegex(scheme);
-    const [hostname, port] = splitPort(host);
-    const hostPart = hostname === '*' ? '[^/:]+' : hostname.startsWith('*.')
-      ? `(?:[^/:]+\\.)?${escapeRegex(hostname.slice(2))}` : escapeRegex(hostname);
-    const portPart = port && port !== '*' ? `:${port}` : '(?::\\d+)?';
-    const pathPart = escapeRegex(path).replaceAll('*', '.*');
-    return `^${schemePart}:\\/\\/${hostPart}${portPart}${pathPart}$`;
-  }
-  function fallbackExpression(script) {
-    const include = script.matches.map(matchRegex); const exclude = (script.excludeMatches ?? []).map(matchRegex);
-    const binding = `__bezbrowserEmit:${script.name}`;
-    const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script.name)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
-    return `(()=>{const u=location.href;if(${script.allFrames ? 'true' : 'window===window.top'}&&${JSON.stringify(include)}.some(p=>new RegExp(p).test(u))&&!${JSON.stringify(exclude)}.some(p=>new RegExp(p).test(u))){${prelude}${script.code}\n}})();`;
-  }
   async function clearFallback(id) {
     const previous = fallbackRegistrations.get(id) ?? [];
     fallbackRegistrations.delete(id);
     await Promise.all(previous.map(({ identifier }) => chrome.debugger.sendCommand({ tabId: id },
       'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})));
   }
+  // Kept registrations are not re-evaluated. A failed registration leaves no entry, so the next action retries it.
   async function applyFallback(id, call) {
-    const previous = fallbackRegistrations.get(id) ?? [];
-    const identifiers = [];
+    const existing = fallbackRegistrations.get(id) ?? [];
+    const wantedScripts = () => scriptsForTab(fallbackScripts, id, latestConnection?.leases.get(id), now());
+    const plan = planFallback(existing, wantedScripts().map(fallbackEntry));
+    const identifiers = [...plan.keep];
     fallbackRegistrations.set(id, identifiers);
-    for (const { identifier } of previous) {
-      try { await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }); } catch {}
+    // Re-checked after every await: a lease change or clearFallback during registration wins.
+    const current = () => fallbackRegistrations.get(id) === identifiers;
+    const wanted = () => current() ? wantedScripts() : [];
+    const remove = identifier => chrome.debugger.sendCommand({ tabId: id }, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+    try {
+      for (const { identifier } of plan.remove) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+      for (const entry of plan.add) {
+        const { script, expression, worldName } = entry;
+        if (!wanted().includes(script)) return;
+        try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), ...(worldName ? { executionContextName: worldName } : {}) }); } catch {}
+        if (!wanted().includes(script)) return;
+        const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression, ...(worldName ? { worldName } : {}) });
+        if (!current()) {
+          if (added?.identifier) await remove(added.identifier);
+          return;
+        }
+        if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name, expression, worldName });
+        if (!wanted().includes(script)) return;
+        if (!worldName) { await call('Runtime.evaluate', { expression, returnByValue: true }); continue; }
+        const { frameTree } = await call('Page.getFrameTree', {});
+        const world = await call('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName });
+        try { await call('Runtime.addBinding', { name: fallbackBinding(script.name), executionContextId: world.executionContextId }); } catch {}
+        if (wanted().includes(script)) await call('Runtime.evaluate', { expression, contextId: world.executionContextId, returnByValue: true });
+      }
+    } catch (error) {
+      if (current()) {
+        fallbackRegistrations.delete(id);
+        await Promise.all(identifiers.map(({ identifier }) => remove(identifier)));
+      }
+      throw error;
     }
-    for (const script of fallbackScripts) {
-      try { await call('Runtime.addBinding', { name: `__bezbrowserEmit:${script.name}` }); } catch {}
-      const expression = fallbackExpression(script);
-      const added = await call('Page.addScriptToEvaluateOnNewDocument', { source: expression });
-      if (added?.identifier) identifiers.push({ identifier: added.identifier, name: script.name });
-      fallbackRegistrations.set(id, identifiers);
-      await call('Runtime.evaluate', { expression, returnByValue: true });
-    }
-    fallbackRegistrations.set(id, identifiers);
   }
+  // Re-arms a tab's CDP scripts for its current lease: lease-scoped ones follow the lease, tab-scoped stay armed.
+  const refreshFallback = id => applyFallback(id, (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)).catch(() => {});
   async function syncScripts(scripts) {
     fallbackScripts = scripts;
-    await Promise.all([...attached].map(id => (latestConnection?.leases.get(id)?.expiresAt > now() ? applyFallback(id,
-      (method, params) => chrome.debugger.sendCommand({ tabId: id }, method, params)) : clearFallback(id)).catch(() => {})));
+    await Promise.all([...attached].map(refreshFallback));
   }
 
   async function cdp(command, connection, method, params = {}, { sessionId, cleanup = false } = {}) {
@@ -525,8 +468,8 @@ export function createExecutor({ chrome, now = Date.now,
       }
       guard(command, connection, true);
     }
-    const result = await debuggerCall(command, connection, () => chrome.debugger.sendCommand(
-      target, method, params), { cleanup });
+    const result = await debuggerCall(command, connection, check => foreignFrames.send(
+      target, method, params, check), { cleanup });
     guard(command, connection, true, { cleanup });
     return result;
   }
@@ -618,6 +561,7 @@ export function createExecutor({ chrome, now = Date.now,
     if (leased&&!DIALOG_CONTROL.has(command.operation)) await resetHeldInputs(command, connection);
     const module=DOM_OPERATIONS.has(command.operation)?dom:
       TAB_FEATURE_OPERATIONS.has(command.operation)||PROFILE_FEATURE_OPERATIONS.has(command.operation)?features:
+      ACCOUNT_OPERATIONS.has(command.operation)?accounts:
       CONTENT_OPERATIONS.has(command.operation)?content:CONTROL_TAB_OPERATIONS.has(command.operation)?control:
       CHAT_OPERATIONS.has(command.operation)?ui:undefined;
     if(module){const value=await module.run(command,connection);guard(command,connection,leased);return value??null;}
@@ -662,16 +606,14 @@ export function createExecutor({ chrome, now = Date.now,
       case 'script.run':
         {
           const script = text(args.script, 'script');
-          const identity = `run:${command.id}`;
-          const binding = `__bezbrowserEmit:${identity}`;
+          const { identity, binding, expression } = scriptRunPlan(script, command.id, text(args.code, 'code'));
           const registrations = runRegistrations.get(args.tabId) ?? new Map();
           registrations.set(identity, script); runRegistrations.set(args.tabId, registrations);
-          const prelude = `const bezbrowser=Object.freeze({script:${JSON.stringify(script)},url:location.href,emit(name,data){globalThis[${JSON.stringify(binding)}](JSON.stringify({name,data,url:location.href,ts:Date.now()}))}});\n`;
           try {
             runners.get(command).recoveryCleanup = () => chrome.debugger.sendCommand(
               { tabId: args.tabId }, 'Runtime.removeBinding', { name: binding });
             await cdp(command, connection, 'Runtime.addBinding', { name: binding });
-            result = await evaluate(command, connection, `(()=>{${prelude}${text(args.code, 'code')}\n})()`, true);
+            result = await evaluate(command, connection, expression, true);
           } finally {
             registrations.delete(identity); if (!registrations.size) runRegistrations.delete(args.tabId);
             await cdp(command, connection, 'Runtime.removeBinding', { name: binding }, { cleanup: true }).catch(() => {});
@@ -685,35 +627,12 @@ export function createExecutor({ chrome, now = Date.now,
         const tree = await cdp(command, connection, 'Accessibility.getFullAXTree');
         const document = await evaluate(command, connection,
           '({url:location.href,title:document.title,readyState:document.readyState})');
-        const all = tree.nodes ?? [];
-        const nodes = [];
-        let size = 0;
-        for (const node of all) {
-          if (node.ignored) continue;
-          const item = { nodeId: node.nodeId, parentId: node.parentId,
-            role: short(node.role?.value), name: short(node.name?.value), value: short(node.value?.value),
-            description: short(node.description?.value), backendDOMNodeId: node.backendDOMNodeId,
-            childIds: node.childIds?.slice(0, 400),
-            properties: node.properties?.slice(0, 24).map(property => ({ name: property.name,
-              value: short(property.value?.value) })) };
-          size += JSON.stringify(item).length;
-          if (nodes.length >= 400 || size > 200000) break;
-          nodes.push(item);
-        }
-        result = { tabId: args.tabId, url: short(document.result?.value?.url, 8192),
-          title: short(document.result?.value?.title, 4096), readyState: short(document.result?.value?.readyState, 32),
-          ...actions.snapshot(nodes, all.length, all.filter(node => !node.ignored).length) };
+        result = snapshotResult(args.tabId, document.result?.value, tree.nodes ?? [], actions.snapshot);
         break;
       }
       case 'screenshot': {
-        const params = { format: args.format ?? 'png', fromSurface: true,
-          captureBeyondViewport: Boolean(args.fullPage||args.clip),
-          ...(args.quality !== undefined ? { quality: args.quality } : {}) };
-        if(args.clip){
-          const c=args.clip;
-          if(!['x','y','width','height'].every(k=>Number.isFinite(c[k]))||c.x<0||c.y<0||c.width<=0||c.height<=0||c.scale!==undefined&&(!Number.isFinite(c.scale)||c.scale<=0||c.scale>4))fail('INVALID_CLIP','Screenshot clip needs nonnegative x/y and positive width/height/scale.');
-          params.clip={x:c.x,y:c.y,width:c.width,height:c.height,scale:c.scale??1};
-        }else if (args.fullPage) {
+        const { params, needsMetrics } = screenshotParams(args);
+        if (needsMetrics) {
           const metrics = await cdp(command, connection, 'Page.getLayoutMetrics');
           const size = metrics.cssContentSize ?? metrics.contentSize;
           if (size) params.clip = { x: size.x ?? 0, y: size.y ?? 0, width: size.width, height: size.height, scale: 1 };
@@ -723,14 +642,7 @@ export function createExecutor({ chrome, now = Date.now,
         if(args.scale==='css'&&typeof OffscreenCanvas!=='undefined'&&typeof createImageBitmap==='function'){
           const ratio=await evaluate(command,connection,'devicePixelRatio');
           const dpr=ratio.result?.value??1;
-          if(dpr!==1&&result.data){
-            const bytes=Uint8Array.from(atob(result.data),c=>c.charCodeAt(0));
-            const bitmap=await createImageBitmap(new Blob([bytes],{type:`image/${params.format}`}));
-            const canvas=new OffscreenCanvas(Math.max(1,Math.round(bitmap.width/dpr)),Math.max(1,Math.round(bitmap.height/dpr)));
-            canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();
-            const output=new Uint8Array(await(await canvas.convertToBlob({type:`image/${params.format}`,quality:(args.quality??90)/100})).arrayBuffer());
-            let binary='';for(let i=0;i<output.length;i+=32768)binary+=String.fromCharCode(...output.subarray(i,i+32768));result.data=btoa(binary);
-          }
+          if(dpr!==1&&result.data)result.data=await downscaleToCss(result.data,params.format,dpr,args.quality);
         }
         break;
       }
@@ -738,15 +650,7 @@ export function createExecutor({ chrome, now = Date.now,
         const { button, buttons } = inputPlan('click', args);
         let x = args.x; let y = args.y;
         if (args.selector !== undefined) {
-          const response = await evaluate(command, connection, `(() => {
-            const el = document.querySelector(${JSON.stringify(text(args.selector, 'selector'))});
-            if (!el) throw new Error('Selector did not match an element');
-            (${actions.checkTarget})('click', {disabled:el.matches(':disabled')});
-            el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-            const r = el.getBoundingClientRect();
-            if (!r.width || !r.height) throw new Error('Element has no visible box');
-            return {x:r.x+r.width/2,y:r.y+r.height/2};
-          })()`);
+          const response = await evaluate(command, connection, clickTargetExpression(text(args.selector, 'selector'), actions.checkTarget));
           ({ x, y } = response.result?.value ?? {});
         }
         finite(x, 'x'); finite(y, 'y');
@@ -768,19 +672,7 @@ export function createExecutor({ chrome, now = Date.now,
         const { text: value, clear } = inputPlan('type', {clear:args.selector!==undefined,...args});
         if (args.selector !== undefined || clear) {
           const selector = args.selector === undefined ? null : text(args.selector, 'selector');
-          await evaluate(command, connection, `(() => {
-            const selector = ${JSON.stringify(selector)};
-            const el = selector === null ? document.activeElement : document.querySelector(selector);
-            if (!el) throw new Error('No element to type into');
-            (${actions.checkTarget})('type', {disabled:el.matches(':disabled'),readOnly:el.readOnly});
-            el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); el.focus();
-            if (${clear}) {
-              if (typeof el.select === 'function') el.select();
-              else { const r=document.createRange();r.selectNodeContents(el);
-                const s=window.getSelection();s.removeAllRanges();s.addRange(r); }
-            }
-            return true;
-          })()`);
+          await evaluate(command, connection, typeTargetExpression(selector, clear, actions.checkTarget));
         }
         if (clear) await dispatchKey(command, connection, keyDescription('Backspace'));
         await cdp(command, connection, 'Input.insertText', { text: value });
@@ -896,7 +788,7 @@ export function createExecutor({ chrome, now = Date.now,
   function dispose() {
     disconnect(latestConnection);
     disposed = true;
-    dom.dispose?.();features.dispose?.();content.dispose?.();control.dispose?.();ui.dispose?.();void policy.dispose().catch(()=>{});
+    foreignFrames.dispose();dom.dispose?.();features.dispose?.();content.dispose?.();control.dispose?.();ui.dispose?.();void policy.dispose().catch(()=>{});
     chrome.debugger.onEvent.removeListener(onDebuggerEvent);
     chrome.debugger.onDetach.removeListener(onDetach);
     chrome.tabs.onCreated?.removeListener(onCreated);

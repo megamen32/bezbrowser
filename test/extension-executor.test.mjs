@@ -338,3 +338,24 @@ test('executor status reports its code version independently of the manifest', a
   assert.equal(result.extensionVersion, '99.0.0');
   assert.equal(s.calls.some(call => call.api === 'debugger.attach'), false);
 });
+
+test('a command cancelled while a foreign frame is taken out is not sent again', async t => {
+  const sweep = deferred(); let refused = 0;
+  const s = setup({ sendCommand: async (_target, method, params) => {
+    if (method === 'Page.navigate' && params.url === 'https://old.test/') { refused += 1; throw new Error('Cannot access a chrome-extension:// URL of different extension'); }
+    return {};
+  } });
+  t.after(() => s.executor.dispose());
+  let sweeping = false;
+  s.chrome.scripting = { executeScript: async () => { sweeping = true; await sweep.promise; } };
+  s.chrome.tabs.get = async () => ({ url: 'https://old.test/' });
+  const old = s.command('navigate', { url: 'https://old.test/' });
+  const pending = assert.rejects(s.executor.execute(old, s.connection));
+  await until(() => sweeping);
+  s.executor.cancel(s.connection, old.id);
+  await pending;
+  await s.executor.execute(s.command('navigate', { url: 'https://new.test/' }), s.connection);
+  sweep.resolve();
+  await new Promise(done => setTimeout(done, 120));
+  assert.equal(refused, 1, 'the cancelled navigation reached the tab of the next command');
+});

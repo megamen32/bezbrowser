@@ -9,7 +9,7 @@ import { MANAGED_MARKER, digest, publicFiles, sourceDigest, copyPublicFiles } fr
 import { DEFAULT_CHANNEL } from '../scripts/lib/update-policy.mjs';
 import ownManifest from '../extension/manifest.json' with { type: 'json' };
 
-const extensionId = 'gobhoocjlpfamhhjpnckaclmedbidoha';
+const extensionId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const origin = 'https://bezbrowser.bezrabotnyi.com';
 const write = async (file, value) => {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });

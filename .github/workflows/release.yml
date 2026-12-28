@@ -80,6 +80,19 @@ jobs:
           await writeFile('dist/release-notes.md', `Bezbrowser ${version}\n\nSource: ${commit}\n\nPublic source SHA256: ${digest}\n\nThe archive includes source, documentation and the ready-to-load extension. Update clients download the public stable.json and archive without credentials. Runtime and MCP access still require authentication.\n`, { flag: 'wx' });
           NODE
 
+      - name: Build signed CRX and Chrome update manifest
+        env:
+          CRX_SIGNING_KEY: ${{ secrets.BEZBROWSER_CRX_SIGNING_KEY }}
+        run: |
+          if [ -z "$CRX_SIGNING_KEY" ]; then
+            echo "::warning::BEZBROWSER_CRX_SIGNING_KEY is not set; publishing without a signed CRX (Chrome self-update will not see this release)."
+            exit 0
+          fi
+          umask 077
+          printf '%s\n' "$CRX_SIGNING_KEY" > "$RUNNER_TEMP/crx-signing-key.pem"
+          node scripts/package-crx.mjs --key-file "$RUNNER_TEMP/crx-signing-key.pem" --repository "$GH_REPO" --output-dir dist
+          rm -f "$RUNNER_TEMP/crx-signing-key.pem"
+
       - name: Publish complete release without replacing existing assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,7 +107,7 @@ jobs:
           assert(Array.isArray(pages) && pages.every(Array.isArray), 'successful paginated release list required');
           assertStableAdvance(JSON.parse(readFileSync('package.json', 'utf8')).version, pages.flat());
           NODE
-          gh release create "$RELEASE_TAG" dist/bezbrowser-*.zip dist/stable.json dist/SHA256SUMS \
+          gh release create "$RELEASE_TAG" dist/bezbrowser-*.zip dist/stable.json dist/SHA256SUMS $(ls dist/*.crx dist/updates.xml 2>/dev/null) \
             --verify-tag --draft --title "Bezbrowser $RELEASE_TAG" --notes-file dist/release-notes.md
           gh release edit "$RELEASE_TAG" --draft=false --latest
           gh release view "$RELEASE_TAG" --json url,isDraft,tagName,assets
