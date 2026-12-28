@@ -302,10 +302,6 @@ export async function runAgentDesktopStep(mode, { pid, directory, profilePath, e
     if (!reloadButton.length) throw unavailable('agent-desktop could not find the exact enabled Reload control for the target extension.');
     return { status: 'ready' };
   }
-  if (mode === 'developer') {
-    await ensureDeveloperMode(windowId);
-    return { status: 'ready' };
-  }
   if (mode === 'install') return install(windowId, directory);
   if (mode === 'store') return store(windowId, extensionId, extensionName, expectedUrl);
   if (mode === 'uninstall-confirm') return uninstallConfirm(windowId, extensionId, extensionName);

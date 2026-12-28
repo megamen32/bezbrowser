@@ -10,7 +10,8 @@
   panel, and CI now compiles and starts it on macOS.
 - A profile whose files do not name the setting is updated as before.
 
-Reliability: the check and the stop are tested with real files. The macOS switch is covered by unit tests with a stand-in
-for Chrome; it has not been pressed in a live Chrome yet.
+Reliability: the check and the stop are tested with real files. CI presses the macOS switch in
+a real Chrome with a throwaway profile.
 
-Roll back by installing 0.8.11; nothing stored changes.
+Roll back by installing 0.8.11. A Developer mode that BezBrowser turned on stays on after a rollback or a refused update;
+it can be turned off on `chrome://extensions`.

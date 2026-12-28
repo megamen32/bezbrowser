@@ -78,6 +78,9 @@ test('an update goes on unless Developer mode is known to be off, and only Mac C
     [{ platform: 'linux', family: 'chrome', setting: false }, 'stop'], [{ platform: 'darwin', family: 'edge', setting: false }, 'stop']])
     assert.equal(developerModePlan(input).action, action, JSON.stringify(input));
   const stop = developerModePlan({ ...mac, setting: false, attempted: true, reason: 'The Mac is locked.' });
+  assert.equal(stop.details.actionMayHaveOccurred, false);
+  assert.deepEqual(developerModePlan({ ...mac, setting: false, attempted: true, pressed: true }).details,
+    { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true });
   assert.equal(stop.code, 'DEVELOPER_MODE_OFF');
   assert.match(stop.message, /chrome:\/\/extensions.*The Mac is locked\./);
 });

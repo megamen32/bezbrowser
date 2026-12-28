@@ -368,10 +368,10 @@ async function requireDeveloperMode(binding, extensionId, directory) {
     const { withMacDeveloperMode } = await import('./extension-worker-macos-reload.mjs');
     // The page itself confirms the switch; Chrome writes the profile file up to ten seconds later.
     const outcome = await withMacDeveloperMode(binding, extensionId, directory)
-      .then(() => ({ setting: true }), error => ({ setting: false, reason: error.message }));
+      .then(() => ({ setting: true }), error => ({ setting: false, reason: error.message, pressed: error.details?.dispatched === true }));
     plan = developerModePlan({ ...observed, ...outcome, attempted: true });
   }
-  if (plan.action === 'stop') throw fail(plan.code, plan.message, { dispatched: false, outcomeUnknown: false, actionMayHaveOccurred: false });
+  if (plan.action === 'stop') throw fail(plan.code, plan.message, plan.details);
 }
 
 async function installOnLinuxDesktop(binding, prepared, beforeInstall) {

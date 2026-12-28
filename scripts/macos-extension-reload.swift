@@ -169,6 +169,7 @@ while Date() < deadline {
             press(toggle, "Chrome rejected enabling Developer mode.")
             let completion = Date().addingTimeInterval(3)
             while Date() < completion {
+                guard activePage() else { finish("unknown", "The tab lost focus after Chrome accepted the Developer mode switch.", dispatched: true) }
                 if collect().developerOn { finish("ready", dispatched: true) }
                 Thread.sleep(forTimeInterval: 0.08)
             }

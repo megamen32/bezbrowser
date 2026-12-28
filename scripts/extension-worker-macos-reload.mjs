@@ -61,12 +61,17 @@ async function jxa(action, args) {
   return JSON.parse(stdout);
 }
 
+const STEP_DONE = { profile: 'ready', probe: 'ready', developer: 'ready', press: 'reloaded',
+  install: 'installed', store: 'installed', 'uninstall-confirm': 'confirmed' };
+
+export const stepSucceeded = (mode, status) => status !== undefined && STEP_DONE[mode] === status;
+
 async function nativeStep(mode, handle, binding, extensionId, directory, expectedUrl, extensionName) {
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
     binding.profilePath, directory, extensionId, handle.check,
     expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
   const accept = result => {
-    if (result.status === 'ready' || result.status === 'reloaded') return result;
+    if (stepSucceeded(mode, result.status)) return result;
     if (result.status === 'failed') {
       const error = failure(result.reason ?? 'Chrome rejected loading the new extension package.');
       error.code = 'EXTENSION_RELOAD_FAILED';
@@ -80,6 +85,9 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
     return accept(await runAquaExecutable('/usr/bin/swift', args, mode));
   } catch (error) {
     if (error.details?.dispatched) throw error;
+    // agent-desktop picks whichever Chrome window has the focus and cannot tell profiles apart.
+    // A profile-wide setting is never switched without knowing whose it is.
+    if (mode === 'developer') throw error;
     aquaError = error;
   }
   try {
