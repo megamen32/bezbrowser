@@ -40,8 +40,10 @@ export function pageVerdict({ title, previous, profileName }) {
 }
 
 export function registrationVerdict({ entry, directory, previousPath }) {
-  if (!entry || (previousPath !== undefined && entry.path === previousPath && previousPath !== directory)) return { action: 'wait' };
-  if (entry.path !== directory || !entry.persistent || !entry.enabled) return { action: 'fail', code: 'NATIVE_REGISTRATION_NOT_OBSERVED',
+  const settled = entry?.path === directory && entry.persistent && entry.enabled;
+  // The profile still shows the earlier registration until Chrome writes the new one.
+  if (!entry || (!settled && previousPath !== undefined && entry.path === previousPath)) return { action: 'wait' };
+  if (!settled) return { action: 'fail', code: 'NATIVE_REGISTRATION_NOT_OBSERVED',
     message: 'The native registration did not match the prepared package.' };
   return { action: 'ready' };
 }

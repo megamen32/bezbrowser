@@ -51,7 +51,7 @@ agents do not block it. On macOS the native receipt is successful only after the
 extension, enabled, from exactly that folder (`ui.nativeRegistration:"observed"`).
 
 On macOS the program that BezBrowser runs on, its Node binary, needs Accessibility and Automation. If
-one is missing, the call fails with `MACOS_PERMISSION_REQUIRED`, changes no extension, and `details` names the
+one is missing, the call fails with `MACOS_PERMISSION_REQUIRED`, changes no extension in that profile, and `details` names the
 program and the switch. Asking a person to drag folders into Chrome is never the next step.
 
 `lifecycle:"restart"` closes and reopens the whole browser. Chrome 159 and later refuses an extension
