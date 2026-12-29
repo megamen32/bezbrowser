@@ -12,11 +12,12 @@ of that user-data directory; "no restart" leaves Chrome, its windows and its tab
 
 | Goal | Linux X11 | macOS | Source |
 | --- | --- | --- | --- |
-| Install into a profile without a restart | `lifecycle:"ui"` | `lifecycle:"ui"` | unpacked directory, CRX or ZIP file |
-| Install a Chrome Web Store extension without a restart | restart only | `lifecycle:"ui"` | store ID or link |
+| Install into one profile, several or all (`profile:"*"`) without a restart | `install` | `install` | unpacked directory, CRX or ZIP file |
+| Install a Chrome Web Store extension without a restart | `lifecycle:"restart"` only | `install` | store ID or link |
 | Update bezbrowser itself in a registered profile without a restart | `update` | `update` | unpacked directory, ZIP or CRX |
 | Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
 | Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
+| Move an unpacked extension to another folder, with its data | `install` from the new folder | `install` from the new folder | unpacked directory |
 | Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
 
 On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
@@ -25,7 +26,7 @@ extracted directory.
 Install an unpacked directory into a running Chrome:
 
 ~~~json
-{"action":"install","profileId":"chrome-carevio","source":"/opt/packages/my-extension","lifecycle":"ui","requestId":"install-my-extension-001"}
+{"action":"install","profileId":"chrome-carevio","source":"/opt/packages/my-extension","requestId":"install-my-extension-001"}
 ~~~
 
 On Linux X11 the profile `env` needs `DISPLAY` (and `XAUTHORITY` where the X server requires it) and the
@@ -44,7 +45,20 @@ A directory that was loaded by hand is not managed yet. Read its pins with the w
 and admit it with `adopt_existing` once, as described under
 [Initial adoption of an existing Bezbrowser directory](#initial-adoption-of-an-existing-bezbrowser-directory).
 
-Without `lifecycle`, `install` uses the restart lifecycle. Read `verification.live` in the receipt: only
+The folder itself is registered, not a copy, so later changes of its files belong to the installed
+extension. The install uses one temporary tab of its own. Other tabs stay open, and tab leases of other
+agents do not block it. On macOS the native receipt is successful only after the profile holds the
+extension, enabled, from exactly that folder (`ui.nativeRegistration:"observed"`).
+
+On macOS the program that BezBrowser runs on, its Node binary, needs Accessibility and Automation. If
+one is missing, the call fails with `MACOS_PERMISSION_REQUIRED`, changes nothing, and `details` names the
+program and the switch. Asking a person to drag folders into Chrome is never the next step.
+
+`lifecycle:"restart"` closes and reopens the whole browser. Chrome 159 and later refuses an extension
+registered that way in its default user-data directory, so there the call fails before the browser is
+closed. Windows has no native install yet.
+
+Read `verification.live` in the receipt: only
 `"verified"` was confirmed by the connected profile; `"pending"` waits for the bridge and is read again
 with `status` and the same `requestId`.
 
@@ -154,11 +168,11 @@ unknown and holds the native gate; inspect its original journal rather than
 deleting the gate or issuing a replacement request. Adoption does not reconnect
 an offline bridge or replace the separate live runtime verification.
 
-Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. With `"lifecycle":"ui"`, local macOS installs open `chrome://extensions`, enable Developer mode when required, activate Load unpacked through Accessibility, select the prepared directory, and verify the resulting registration through `chrome.management`. Opted-in Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. A fast-path failure includes `next_action:"lifecycle:\"restart\""`.
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. Keys go to the Chrome process only and by key code, so neither another active window nor the keyboard layout matters. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
 
 ### Linux X11 install without restart
 
-On Linux with Google Chrome running in an X11 session, `"lifecycle":"ui"` loads an unpacked directory
+On Linux with Google Chrome running in an X11 session, `install` loads an unpacked directory
 the way a user does, without closing Chrome or any of its other windows. The profile `env` must carry
 `DISPLAY` (and `XAUTHORITY` when the X server requires it), and `xdotool` and `xprop` must be installed
 on the browser host. The worker opens one temporary window in the exact profile, navigates it to
@@ -255,7 +269,7 @@ The executor is a trusted command with literal argv from server configuration. I
 
 For an executor on the same computer, use its absolute Node executable as command and the absolute extension-worker.mjs path as the first argument. This does not require another daemon.
 
-On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. When the worker uses agent-desktop, it starts the agent-desktop binary itself as `ProgramArguments[0]` in a second unique Aqua job so macOS evaluates the granted responsible process. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
+On macOS, mutations run as a transient launchd job in the browser user's existing GUI session. This gives Chrome its normal Keychain context even when the MCP invokes the worker through SSH. The worker creates no persistent LaunchAgent and does not change Keychain permissions. The native Chrome step runs as a child of that worker, so macOS checks the permission of one program, the Node binary of BezBrowser. It is not started by launchd as `/usr/bin/swift`: that file is one of dozens of hard links to the same Xcode shim, macOS picks any of their names, and a granted permission then came and went between calls. An accepted job can finish after the SSH caller disconnects; status recovers its durable result and cleans up the transient job.
 
 Probe checks the actual hostname, UID, profile ownership and canonical paths. Mutation requests require the configured expectedHost and expectedUid to match. Each profile has its own binding. Profiles sharing one Chrome user-data directory share a restart boundary.
 
@@ -263,7 +277,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-Install and ordinary update use the native browser restart lifecycle by default. Local file updates retain extension-only reload. Opt-in macOS UI install and default management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
+Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install and default management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 

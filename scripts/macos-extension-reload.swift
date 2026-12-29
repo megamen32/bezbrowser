@@ -3,7 +3,9 @@ import ApplicationServices
 
 // Inspect only the web area of the owned Chrome tab. Never inspect another
 // window's page, click toolbar controls, or enable accessibility permissions.
+var restoreAccessibility: (() -> Void)?
 func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -> Never {
+    restoreAccessibility?()
     let receipt: [String: Any] = ["status": status, "reason": reason, "dispatched": dispatched]
     let data = try! JSONSerialization.data(withJSONObject: receipt)
     FileHandle.standardOutput.write(data)
@@ -34,6 +36,14 @@ func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
     guard AXUIElementCopyAttributeValue(el, key as CFString, &value) == .success else { return nil }
     return value
 }
+// Chrome describes page contents only to an assistive program that asks for them this way.
+// Without it the tree ends at an empty web area, unless another such program already runs.
+let enhanced = "AXEnhancedUserInterface" as CFString
+if (attr(root, "AXEnhancedUserInterface") as? Bool) != true,
+   AXUIElementSetAttributeValue(root, enhanced, kCFBooleanTrue) == .success {
+    restoreAccessibility = { AXUIElementSetAttributeValue(root, enhanced, kCFBooleanFalse) }
+}
+var pageWasActive = false, textsSeen = 0
 func activePage() -> Bool {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
     // Window/tab IDs are integers and the URL consists only of a validated
@@ -47,7 +57,9 @@ func activePage() -> Bool {
       """)
     var error: NSDictionary?
     let result = script?.executeAndReturnError(&error)
-    return error == nil && result?.booleanValue == true
+    let active = error == nil && result?.booleanValue == true
+    if active { pageWasActive = true }
+    return active
 }
 
 struct Evidence {
@@ -93,6 +105,7 @@ func collect() -> Evidence {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             target = target || text.contains(where: isTarget)
+            if web && !text.isEmpty { textsSeen += 1 }
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
@@ -277,4 +290,6 @@ while Date() < deadline {
     }
     Thread.sleep(forTimeInterval: 0.1)
 }
-finish("unavailable", "Chrome did not expose the exact profile path, unpacked extension directory, or unique enabled Reload control.")
+finish("unavailable", !pageWasActive ? "The temporary Chrome tab did not stay in front."
+    : textsSeen == 0 ? "Chrome did not describe the page to assistive programs."
+    : "Chrome did not show the expected \(mode == "profile" ? "profile path" : mode == "install" ? "Load unpacked button" : "extension control").")
