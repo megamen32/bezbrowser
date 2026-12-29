@@ -8,8 +8,9 @@
   of the worker, so one program is checked: the Node binary BezBrowser runs on.
 - A missing permission fails with `MACOS_PERMISSION_REQUIRED` before anything is changed and names the program and the
   switch. No message tells a person to load folders by hand any more.
-- The folder is set in the panel itself and keys go to the Chrome process by key code, so a Russian keyboard layout or
-  another active window does not matter. The panel is found by AppKit identifiers, not by its language.
+- The folder is set in the panel itself, so a Russian keyboard layout does not matter, and nothing is typed while another
+  program is in front. The panel is found by AppKit identifiers, not by its language, and the folder it shows is compared
+  with the wanted one before it is confirmed.
 - On macOS success is reported only after the profile holds the extension, enabled, from exactly that folder.
 - An unpacked extension registered from another folder moves to the new one and keeps its data.
 - Tab leases of other agents do not block an install that does not restart the browser.

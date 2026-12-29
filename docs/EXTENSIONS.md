@@ -168,7 +168,7 @@ unknown and holds the native gate; inspect its original journal rather than
 deleting the gate or issuing a replacement request. Adoption does not reconnect
 an offline bridge or replace the separate live runtime verification.
 
-Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. Keys go to the Chrome process only and by key code, so neither another active window nor the keyboard layout matters. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. The path is written into the panel directly, and the two keys it still needs go by key code and only while that Chrome is in front, so the keyboard layout does not matter and nothing is typed into another program. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
 
 ### Linux X11 install without restart
 

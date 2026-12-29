@@ -39,11 +39,3 @@ export function profileReceipt(profile, result, startedAt) {
     ms: Math.max(0, Date.now() - startedAt),
   };
 }
-
-export function matchesAxTarget(node, { roles = [], names = [], includes = [] } = {}) {
-  if (!node || (roles.length && !roles.includes(node.role))) return false;
-  const text = [node.title, node.description, node.value].map(clean).filter(Boolean);
-  const exact = names.map(clean);
-  const partial = includes.map(clean);
-  return text.some(value => exact.includes(value) || partial.some(token => value.includes(token)));
-}

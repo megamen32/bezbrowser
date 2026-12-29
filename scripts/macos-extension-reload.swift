@@ -158,50 +158,68 @@ func waitFor<T>(_ seconds: TimeInterval, _ read: () -> T?) -> T? {
     } while Date() < end
     return nil
 }
-// Keys go to this Chrome process only, never to whatever window has the focus, and by key code,
-// so the active keyboard layout does not matter.
-func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
+// The folder panel belongs to another process, so keys posted to Chrome alone end up in the page behind it.
+// They go through the session instead, by key code because of keyboard layouts, and only while this
+// Chrome is in front with the panel open.
+func panelKey(_ code: CGKeyCode, _ flags: CGEventFlags = []) -> Bool {
+    guard waitFor(4, { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil }) != nil,
+          panelPart("OKButton") != nil else { return false }
+    let source = CGEventSource(stateID: .hidSystemState)
     for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+        let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
         event?.flags = flags
-        event?.postToPid(pid)
-        Thread.sleep(forTimeInterval: 0.03)
+        event?.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.04)
     }
+    return true
 }
 func cancelPanel() {
-    for _ in 0..<3 where panelPart("CancelButton") != nil {
-        if panelPart("PathTextField") != nil { key(53) }
+    for _ in 0..<4 where panelPart("CancelButton") != nil {
+        if panelPart("PathTextField") != nil { _ = panelKey(53) }
         else if let cancel = panelPart("CancelButton") { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
         Thread.sleep(forTimeInterval: 0.4)
     }
 }
 // Until the panel's own button is pressed nothing is installed, so these failures are definite.
+func panelFailure(_ reason: String) -> Never {
+    cancelPanel()
+    finish("unavailable", reason)
+}
 func chooseDirectory() {
     guard waitFor(6, { panelPart("OKButton") }) != nil else {
         finish("unavailable", "Chrome did not open the folder panel of Load unpacked.")
     }
     var field: AXUIElement?
     for _ in 0..<3 where field == nil {
-        key(5, [.maskCommand, .maskShift]) // Go to Folder
+        guard panelKey(5, [.maskCommand, .maskShift]) else { panelFailure("Another program came in front of the folder panel.") } // Go to Folder
         field = waitFor(2) { panelPart("PathTextField") }
     }
-    guard let field else { cancelPanel(); finish("unavailable", "The folder panel did not open its path field.") }
+    guard let field else { panelFailure("The folder panel did not open its path field.") }
     AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, directory as CFString)
     guard waitFor(1, { (attr(field, "AXValue") as? String) == directory ? true : nil }) != nil else {
-        cancelPanel(); finish("unavailable", "The folder panel did not accept the extension directory.")
+        panelFailure("The folder panel did not accept the extension directory.")
     }
     for _ in 0..<3 where panelPart("PathTextField") != nil {
-        key(36)
+        guard panelKey(36) else { panelFailure("Another program came in front of the folder panel.") }
         _ = waitFor(1.5) { panelPart("PathTextField") == nil ? true : nil }
     }
-    guard panelPart("PathTextField") == nil else {
-        cancelPanel(); finish("unavailable", "The folder panel did not go to the extension directory.")
-    }
-    guard let choose = waitFor(3, { () -> AXUIElement? in
-        guard let button = panelPart("OKButton"), (attr(button, "AXEnabled") as? Bool) != false else { return nil }
+    guard panelPart("PathTextField") == nil else { panelFailure("The folder panel did not go to the extension directory.") }
+    // The location menu of the panel names the folder that would be chosen.
+    let names = Set([(directory as NSString).lastPathComponent, FileManager.default.displayName(atPath: directory)])
+    var shown = "nothing"
+    let ready = waitFor(3) { () -> AXUIElement? in
+        guard let panel = panelPart("open-panel"), let button = panelPart("OKButton"), (attr(button, "AXEnabled") as? Bool) != false,
+              descendant(panel, where: { (attr($0, "AXRole") as? String) == "AXPopUpButton" && names.contains(attr($0, "AXValue") as? String ?? "") }) != nil
+        else {
+            if let panel = panelPart("open-panel"), let menu = descendant(panel, where: { (attr($0, "AXRole") as? String) == "AXPopUpButton" && attr($0, "AXValue") is String }) {
+                shown = attr(menu, "AXValue") as? String ?? shown
+            }
+            return nil
+        }
         return button
-    }) else { cancelPanel(); finish("unavailable", "The folder panel did not enable its Select button.") }
-    press(choose, "Chrome's folder panel did not confirm the extension directory.")
+    }
+    guard let ready else { panelFailure("The folder panel shows \(shown) in place of the extension directory.") }
+    press(ready, "Chrome's folder panel did not confirm the extension directory.")
     guard waitFor(6, { panelPart("OKButton") == nil ? true : nil }) != nil else {
         finish("unknown", "Chrome's folder panel stayed open after the extension directory was chosen.", dispatched: true)
     }

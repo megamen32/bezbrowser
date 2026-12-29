@@ -680,7 +680,7 @@ async function updateFiles(request, binding, locations, journal, save, previous,
 async function installFast(request, binding, locations, journal, save, previous, signal) {
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
-    'Fast install currently requires a running macOS or Linux Google Chrome profile. ');
+    'Fast install currently requires a running macOS or Linux Google Chrome profile.');
   const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
   if (mac) await checkMacConsoleSession(binding.identity.uid);
   const beforeInstall = async () => {
@@ -706,7 +706,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   }
   journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
   if (parsed.kind === 'store') {
-    assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only. ');
+    assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only.');
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
     const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
