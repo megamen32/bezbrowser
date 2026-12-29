@@ -336,7 +336,7 @@ test('real isolated browser install, disabled update, storage preservation, relo
   await fs.writeFile(path.join(extensionPath, 'manifest.json'), JSON.stringify(manifest));
   await fs.writeFile(path.join(extensionPath, 'check.html'), '<!doctype html><title>Owned storage contract</title>');
   await fs.writeFile(path.join(extensionPath, 'worker.js'), "chrome.storage.local.get('marker').then(value => { if (!value.marker) chrome.storage.local.set({marker:'survives-update-and-reload'}); });\n");
-  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'install-v1', source: extensionPath });
+  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'install-v1', source: extensionPath, lifecycle: 'restart' });
   assert.equal(installed.ok, true, JSON.stringify(installed)); running = true;
   assert.equal(installed.result.version, '1.0.0'); assert.equal(installed.result.enabled, true); assert.equal(installed.result.persistent, true);
   assert.equal(installed.result.persistenceEvidence.creationFlags, 38);
@@ -419,7 +419,7 @@ test('real unsigned ZIP update retains its physical path, extension id and data'
   const manifest = { manifest_version: 3, name: 'Unsigned ZIP stable path contract', version: '1.0.0', permissions: ['storage'] };
   const pack = () => storedZip({ 'manifest.json': JSON.stringify(manifest), 'check.html': '<!doctype html><title>Owned ZIP storage contract</title>' });
   await fs.writeFile(archive, pack());
-  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'zip-install', source: archive });
+  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'zip-install', source: archive, lifecycle: 'restart' });
   assert.equal(installed.ok, true, JSON.stringify(installed)); running = true;
   assert.equal(installed.result.package.identity.pathBound, true);
   const extensionId = installed.result.extensionId, installedPath = installed.result.path;
@@ -460,7 +460,7 @@ test('real Mac GUI worker finishes after caller loss and status removes its tran
       '--profile-directory=Default', ...f.profile.launchArgs] } };
   const extension = path.join(f.root, 'interruption extension'); await fs.mkdir(extension);
   await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'GUI caller-loss contract', version: '1.0.0' }));
-  const input = { ...f.request, action: 'install', requestId: 'survive-caller-loss', source: extension };
+  const input = { ...f.request, action: 'install', requestId: 'survive-caller-loss', source: extension, lifecycle: 'restart' };
   const caller = spawn(process.execPath, [workerScript], { stdio: ['pipe', 'ignore', 'ignore'] });
   const callerExit = new Promise((resolve, reject) => { caller.once('error', reject); caller.once('close', (code, signal) => resolve({ code, signal })); });
   caller.stdin.end(JSON.stringify(input));
