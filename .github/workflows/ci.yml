@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [diag/macos-panel]
 
 permissions:
   contents: read
@@ -13,23 +12,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-contract:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: cargo fmt --manifest-path rust-server/Cargo.toml --check
-      - run: cargo test --manifest-path rust-server/Cargo.toml --locked
-      - run: cargo build --manifest-path rust-server/Cargo.toml --locked
-      - run: cargo test --manifest-path rust-server/bridge/Cargo.toml --locked
-      - run: cargo build --manifest-path rust-server/bridge/Cargo.toml --locked --example contract
-      - run: RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract" node --test test/bridge-contract.test.mjs
-      - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
-
   macos-native-step:
     runs-on: macos-15-intel
     timeout-minutes: 15
@@ -57,130 +39,15 @@ jobs:
         env:
           BEZBROWSER_MACOS_UI: '1'
         run: |
-          node --test --test-concurrency=1 test/macos-install-chrome.test.mjs test/macos-developer-mode-chrome.test.mjs || {
+          mkdir -p "$RUNNER_TEMP/shots"
+          ( n=100; while true; do screencapture -x -t jpg "$RUNNER_TEMP/shots/$n.jpg"; n=$((n+1)); sleep 6; done ) >/dev/null 2>&1 &
+          SHOTS=$!
+          node --test --test-name-pattern='language en' test/macos-install-chrome.test.mjs || {
+            kill $SHOTS
+            for f in "$RUNNER_TEMP"/shots/*.jpg; do sips -Z 800 -s formatOptions 35 "$f" >/dev/null; echo "SHOT $(basename $f) $(stat -f %Sm -t %T $f) $(base64 -i "$f" | tr -d '\n')"; done
             screencapture -x "$RUNNER_TEMP/failed.png" && sips -Z 1000 "$RUNNER_TEMP/failed.png" >/dev/null || true
             echo 'Permission requests seen by macOS:'
             log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -12
             exit 1
           }
 
-  linux-native-step:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xdotool x11-utils openbox
-      - name: Install an extension in a real Chrome
-        run: |
-          Xvfb :77 -screen 0 1400x1000x24 >/dev/null 2>&1 &
-          export DISPLAY=:77
-          sleep 2
-          openbox >/dev/null 2>&1 &
-          sleep 1
-          google-chrome --version
-          BEZBROWSER_LINUX_UI_CHROME=$(readlink -f "$(command -v google-chrome)") node --test test/linux-install-chrome.test.mjs
-
-  test-and-package:
-    name: Node 24 tests and package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Node 24
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-
-      - name: Install locked dependencies
-        run: npm ci --ignore-scripts
-
-      - name: Run full test suite
-        run: npm test
-
-      - name: Exercise isolated browser submit and synthetic downloads
-        env:
-          BEZBROWSER_SUBMIT_ONLY: '1'
-        run: |
-          PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/bezbrowser-browsers" npx --yes --package=playwright@1.58.2 playwright install chromium
-          find "$RUNNER_TEMP/bezbrowser-browsers" -maxdepth 3 -type f -name chrome -printf '%P\n'
-          BEZBROWSER_CHROME=$(find "$RUNNER_TEMP/bezbrowser-browsers" -type f \( -path '*/chrome-linux64/chrome' -o -path '*/chrome-linux/chrome' \) -print -quit)
-          test -x "$BEZBROWSER_CHROME"
-          export BEZBROWSER_CHROME
-          mkdir -m 700 "$RUNNER_TEMP/bezbrowser-artifacts"
-          BEZBROWSER_ARTIFACT_DIR="$RUNNER_TEMP/bezbrowser-artifacts" node --test test/chrome-integration.test.mjs > "$RUNNER_TEMP/bezbrowser-browser-test.log" 2>&1 || {
-            echo 'Isolated browser acceptance failed; synthetic assertion locations:'
-            grep -E '^test at test/chrome-integration.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-browser-test.log" | head -1 || true
-            exit 1
-          }
-          node --test test/features-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-resource-test.log" 2>&1 || {
-            echo 'Isolated browser resource acceptance failed.'
-            exit 1
-          }
-          node --test test/page-scripts-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" 2>&1 || {
-            echo 'Isolated browser MAIN-world page-script acceptance failed:'
-            grep -E 'error:|page-scripts-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-page-scripts-test.log" | head -5 || true
-            exit 1
-          }
-          node --test test/foreign-frame-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-foreign-frame-test.log" 2>&1 || {
-            echo 'Isolated browser sign-in next to a password manager failed:'
-            grep -E 'error:|foreign-frame-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-foreign-frame-test.log" | head -5 || true
-            exit 1
-          }
-          test -x /usr/bin/Xvfb
-          node --test test/background-input-chrome.test.mjs > "$RUNNER_TEMP/bezbrowser-background-input-test.log" 2>&1 || {
-            echo 'Isolated browser input into a background tab failed:'
-            grep -E 'error:|background-input-chrome.test.mjs:[0-9]+' "$RUNNER_TEMP/bezbrowser-background-input-test.log" | head -5 || true
-            exit 1
-          }
-
-      - name: Package and verify public source
-        shell: bash
-        run: |
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          import { execFileSync } from 'node:child_process';
-          import { mkdtemp, readFile } from 'node:fs/promises';
-          import path from 'node:path';
-          import { PUBLIC_PATHS, digest, extensionId, publicFiles, sourceDigest } from './scripts/lib/install-utils.mjs';
-
-          const artifact = path.join(process.env.RUNNER_TEMP, 'bezbrowser.tar.gz');
-          const receipt = JSON.parse(execFileSync(process.execPath,
-            ['scripts/package.mjs', '--output', artifact], { encoding: 'utf8' }));
-          const members = execFileSync('tar', ['-tzf', artifact], { encoding: 'utf8' }).trim().split('\n');
-          const excluded = new Set(['.git', '.agents', '.tmp', 'node_modules', 'bootstrap.json', '.env', '.DS_Store']);
-          for (const member of members) {
-            const parts = member.replace(/\/$/, '').split('/');
-            assert.equal(parts[0], 'bezbrowser', 'unexpected archive root');
-            assert(!parts.includes('..'), 'archive path escapes its root');
-            assert(!parts.some(part => excluded.has(part) || part.endsWith('.log')), 'private file in package');
-            if (parts.length > 1) assert(PUBLIC_PATHS.includes(parts[1]), 'file outside public paths');
-          }
-
-          const unpack = await mkdtemp(path.join(process.env.RUNNER_TEMP, 'bezbrowser-package-'));
-          execFileSync('tar', ['-xzf', artifact, '-C', unpack]);
-          const packagedRoot = path.join(unpack, 'bezbrowser');
-          const sourceFiles = await publicFiles(process.cwd());
-          const packagedFiles = await publicFiles(packagedRoot);
-          assert.deepEqual(packagedFiles.map(file => file.relative), sourceFiles.map(file => file.relative));
-          const sourceSha256 = await sourceDigest(process.cwd(), sourceFiles);
-          assert.equal(receipt.sourceSha256, sourceSha256);
-          assert.equal(await sourceDigest(packagedRoot, packagedFiles), sourceSha256);
-          assert.equal(receipt.sha256, digest(await readFile(artifact)));
-          assert.equal(receipt.credentials, 'excluded');
-          assert.equal(receipt.version, JSON.parse(await readFile('package.json', 'utf8')).version);
-          assert.equal(receipt.extensionId, extensionId(JSON.parse(await readFile('extension/manifest.json', 'utf8'))));
-          console.log(JSON.stringify({
-            ...receipt,
-            checkedOutCommit: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
-            verifiedPublicFiles: packagedFiles.length,
-          }, null, 2));
-          NODE
