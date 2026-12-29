@@ -10,7 +10,7 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
-export function mockChrome({ stored = {}, sendCommand, detach } = {}) {
+export function mockChrome({ stored = {}, managed = {}, sendCommand, detach } = {}) {
   const calls = [];
   const storage = { ...stored };
   const tabRows = new Map([[1, { id: 1, windowId: 1, title: 'One', url: 'https://example.test/', active: true, incognito: false }]]);
@@ -19,7 +19,7 @@ export function mockChrome({ stored = {}, sendCommand, detach } = {}) {
   const chrome = {
     runtime: { id: 'bezbrowser-test', getManifest: () => ({ version: '0.2.0' }),
       getURL: path => `chrome-extension://bezbrowser-test/${path}` },
-    storage: { local: {
+    storage: { managed: { async get() { return { ...managed }; } }, local: {
       async get(keys) {
         if (typeof keys === 'string') keys = [keys];
         return Object.fromEntries((keys ?? Object.keys(storage)).filter(key => key in storage).map(key => [key, storage[key]]));

@@ -61,3 +61,13 @@ The native GPTAdmin session header, MCP session header, or existing per-client I
 A shared stateless gateway can pass the first creation's returned `sessionId` on later creates.
 Separate conversations behind one shared credential otherwise have no common identity and start fresh groups.
 The optional `owner` field names the group. The opaque group key is scoped to the authenticated caller.
+
+## Simultaneous bridge leases
+
+The extension is the lease judge because it is the only component that sees every
+configured server. Each server asks by sending its lease; the extension accepts
+one active holder per tab and refuses another with the holder and purpose. The
+current force and same-owner reclaim rules remain the decision rules. A server
+being disconnected removes only that server's leases, so the remaining bridge
+continues and a returning bridge can claim again. This replaces single-active
+failover; `serverUrl` remains accepted as the one-address configuration.
