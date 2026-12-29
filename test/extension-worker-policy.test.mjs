@@ -138,6 +138,12 @@ test('an install keeps, moves or refuses an extension that is already registered
     [{ samePath: false, previous: { ...previous, installType: 'normal' } }, 'stop'],
   ]) assert.equal(plan(change).action, action, JSON.stringify(change));
   assert.equal(plan({ version: '2.0.0' }).next_action, 'update');
+  // The folder was edited to 2.0.0 while Chrome still runs 1.0.0 from it.
+  const edited = { ...previous, version: '2.0.0', loadedVersion: '1.0.0' };
+  assert.equal(plan({ previous: edited, version: '2.0.0' }).next_action, 'update');
+  assert.equal(plan({ previous: edited, version: '2.0.0', managed: true, samePath: false }).action, 'load');
+  assert.deepEqual(plan({ previous: { ...previous, loadedVersion: '1.0.0' } }), { action: 'keep' });
+  assert.match(plan({}).message, /action update/);
 });
 
 test('mutation completion keeps staged files nonterminal until runtime confirmation', () => {

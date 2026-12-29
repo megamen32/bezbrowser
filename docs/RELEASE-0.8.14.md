@@ -18,6 +18,7 @@
 - An unpacked extension with a `key` in its manifest moves to a new folder and keeps its data. Without one Chrome takes
   the ID from the folder, so the new folder is a second extension.
 - Tab leases of other agents do not block an install that does not restart the browser.
+- Installing a folder that was edited since Chrome loaded it answers with `update` instead of claiming the new version.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
 - `browser_profiles action:"list"` shows Chrome profiles created after BezBrowser was set up.
 

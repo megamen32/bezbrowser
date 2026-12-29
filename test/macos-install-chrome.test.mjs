@@ -75,7 +75,7 @@ for (const language of ['en', 'ru']) {
       assert(!left.includes('chrome://'), left);
     } finally {
       if (previousChild === undefined) delete process.env.BEZBROWSER_WORKER_GUI_CHILD; else process.env.BEZBROWSER_WORKER_GUI_CHILD = previousChild;
-      if (chrome.exitCode === null) {
+      if (chrome.exitCode === null && chrome.signalCode === null) {
         const exited = once(chrome, 'exit');
         chrome.kill();
         // A Chrome that is still closing would hold up the start of the next one.

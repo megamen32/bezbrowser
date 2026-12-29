@@ -186,6 +186,8 @@ export async function readNativeExtensions(binding) {
     const disabled = Array.isArray(record.disable_reasons) ? record.disable_reasons.some(value => value !== 0) : Boolean(record.disable_reasons);
     const enabled = !disabled && (record.state === undefined || record.state === 1);
     result.push({ extensionId, name: manifest?.name, version: manifest?.version, enabled, path: extensionPath,
+      // For a folder Chrome keeps no manifest, so version above is the folder's; only a service worker leaves the loaded one.
+      loadedVersion: record.service_worker_registration_info?.version,
       installType: installedType(record.location), nativeLocation: record.location, creationFlags: record.creation_flags,
       fromWebStore: record.from_webstore === true || record.from_webstore === 1,
       persistent: Number.isInteger(record.creation_flags) && (record.creation_flags & 32768) === 0, preferenceStore: store });
@@ -728,6 +730,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (existing.action === 'keep')
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
       extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
+      ...(existing.message ? { message: existing.message } : {}),
       persistent: previous.persistent, installType: previous.installType, idempotentNoop: true, journalPath: locations.journalPath };
   if (existing.action === 'stop') throw fail(existing.code, existing.message, { extensionId: prepared.extensionId, next_action: existing.next_action, dispatched: false });
   journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();

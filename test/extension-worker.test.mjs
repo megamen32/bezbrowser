@@ -66,12 +66,13 @@ test('Linux Chrome launcher wrappers bind their verified native executable', { s
 test('native inventory includes existing extensions and retains disabled/normal metadata', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), JSON.stringify({ extensions: { settings: {
-    [id]: { location: 1, creation_flags: 0, path: id + '/1.2.3_0', manifest: { name: 'Installed elsewhere', version: '1.2.3' }, disable_reasons: [1], from_webstore: true },
+    [id]: { location: 1, creation_flags: 0, path: id + '/1.2.3_0', manifest: { name: 'Installed elsewhere', version: '1.2.3' }, disable_reasons: [1], from_webstore: true,
+      service_worker_registration_info: { version: '1.2.0' } },
   } } }));
   const binding = await verifyProfileBinding(f.profile);
   const [entry] = await readNativeExtensions(binding);
   assert.equal(entry.extensionId, id); assert.equal(entry.enabled, false); assert.equal(entry.installType, 'normal');
-  assert.equal(entry.fromWebStore, true); assert.equal(entry.persistent, true);
+  assert.equal(entry.fromWebStore, true); assert.equal(entry.persistent, true); assert.equal(entry.version, '1.2.3'); assert.equal(entry.loadedVersion, '1.2.0');
   assert.equal(entry.path, path.join(f.profile.userDataDir, 'Default', 'Extensions', id, '1.2.3_0'));
 });
 
