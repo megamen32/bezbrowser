@@ -3,7 +3,9 @@ import ApplicationServices
 
 // Inspect only the web area of the owned Chrome tab. Never inspect another
 // window's page, click toolbar controls, or enable accessibility permissions.
+var restoreAccessibility: () -> Void = {}
 func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -> Never {
+    restoreAccessibility()
     let receipt: [String: Any] = ["status": status, "reason": reason, "dispatched": dispatched]
     let data = try! JSONSerialization.data(withJSONObject: receipt)
     FileHandle.standardOutput.write(data)
@@ -32,6 +34,11 @@ func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
     guard AXUIElementCopyAttributeValue(el, key as CFString, &value) == .success else { return nil }
     return value
 }
+// Chrome shows its pages to helpers only after one asks for it. Leave the setting as it was found.
+if attr(root, "AXEnhancedUserInterface") as? Bool != true {
+    AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    restoreAccessibility = { AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+}
 func activePage() -> Bool {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
     // Window/tab IDs are integers and the URL consists only of a validated
@@ -49,6 +56,8 @@ func activePage() -> Bool {
 }
 
 struct Evidence {
+    var web = false
+    var card = false
     var path = false
     var buttons = [AXUIElement]()
     var developer = [AXUIElement]()
@@ -87,10 +96,12 @@ func collect() -> Evidence {
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
         var target = insideTarget
+        if web { e.web = true }
         if web || mode == "uninstall-confirm" || mode == "store" {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             target = target || text.contains(where: isTarget)
+            if web && target { e.card = true }
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
@@ -119,23 +130,48 @@ func collect() -> Evidence {
     return e
 }
 
-func typeDirectoryIntoOpenPanel() -> Bool {
-    let escaped = directory.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-    let script = """
-    tell application \"System Events\"
-      tell process \"Google Chrome\"
-        keystroke \"g\" using {command down, shift down}
-        delay 0.2
-        keystroke \"\(escaped)\"
-        key code 36
-        delay 0.3
-        key code 36
-      end tell
-    end tell
-    """
-    var error: NSDictionary?
-    _ = NSAppleScript(source: script)?.executeAndReturnError(&error)
-    return error == nil
+func waitFor<T>(_ seconds: TimeInterval, _ find: () -> T?) -> T? {
+    let end = Date().addingTimeInterval(seconds)
+    while true {
+        if let found = find() { return found }
+        if Date() > end { return nil }
+        Thread.sleep(forTimeInterval: 0.08)
+    }
+}
+func role(_ el: AXUIElement) -> String { attr(el, "AXRole") as? String ?? "" }
+func openPanel() -> AXUIElement? {
+    guard let value = attr(root, "AXFocusedWindow") else { return nil }
+    let window = value as! AXUIElement
+    func named(_ el: AXUIElement) -> Bool { attr(el, "AXIdentifier") as? String == "open-panel" }
+    if named(window) { return window }
+    return (attr(window, "AXChildren") as? [AXUIElement] ?? []).first { named($0) || role($0) == "AXSheet" }
+}
+func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+        event?.flags = flags
+        event?.postToPid(pid)
+    }
+}
+// Works with any keyboard layout: the shortcut is a key position and the folder is set as a value.
+func chooseDirectoryInOpenPanel() -> String? {
+    guard waitFor(5, openPanel) != nil else { return "Chrome did not show its folder panel." }
+    key(5, [.maskCommand, .maskShift])
+    guard let field = waitFor(4, { () -> AXUIElement? in
+        guard let value = attr(root, "AXFocusedUIElement") else { return nil }
+        let focused = value as! AXUIElement
+        return ["AXTextField", "AXComboBox"].contains(role(focused)) ? focused : nil
+    }) else { return "The folder panel did not open its path field." }
+    guard AXUIElementSetAttributeValue(field, "AXValue" as CFString, directory as CFString) == .success,
+          attr(field, "AXValue") as? String == directory else { return "The folder panel did not take the path." }
+    Thread.sleep(forTimeInterval: 0.3)
+    key(36)
+    Thread.sleep(forTimeInterval: 0.6)
+    guard let panel = openPanel() else { return nil }
+    if let value = attr(panel, "AXDefaultButton") {
+        AXUIElementPerformAction(value as! AXUIElement, kAXPressAction as CFString)
+    } else { key(36) }
+    return waitFor(4, { openPanel() == nil ? true : nil }) == nil ? "The folder panel did not close." : nil
 }
 
 func press(_ element: AXUIElement, _ message: String) {
@@ -145,7 +181,8 @@ func press(_ element: AXUIElement, _ message: String) {
     }
 }
 
-let deadline = Date().addingTimeInterval(4)
+let deadline = Date().addingTimeInterval(8)
+var last = "the owned tab was never the active page of the front Chrome window"
 while Date() < deadline {
     if mode == "uninstall-confirm" {
         let view = collect()
@@ -163,6 +200,7 @@ while Date() < deadline {
     }
     guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
     let view = collect()
+    last = "page exposed: \(view.web), path: \(view.path), target: \(view.card), Developer mode switches: \(view.developer.count), on: \(view.developerOn), Load unpacked: \(view.load.count), Reload: \(view.buttons.count)"
     if mode == "developer" {
         if view.developerOn { finish("ready") }
         if let toggle = view.developer.first {
@@ -179,11 +217,22 @@ while Date() < deadline {
         continue
     }
     if mode == "install" {
-        if !view.developerOn && !view.developer.isEmpty { press(view.developer[0], "Chrome rejected enabling Developer mode.") }
+        if !view.developerOn && !view.developer.isEmpty {
+            press(view.developer[0], "Chrome rejected enabling Developer mode.")
+            _ = waitFor(3, { collect().load.isEmpty ? nil : true })
+            continue
+        }
         if let button = view.load.first {
             press(button, "Chrome could not open Load unpacked.")
-            guard typeDirectoryIntoOpenPanel() else { finish("unknown", "Chrome's extension file panel did not accept the requested path.", dispatched: true) }
-            finish("installed", dispatched: true)
+            if let problem = chooseDirectoryInOpenPanel() { finish("unknown", problem, dispatched: true) }
+            let completion = Date().addingTimeInterval(8)
+            while Date() < completion {
+                let after = collect()
+                if after.failed { finish("failed", "Chrome reports that loading the extension failed.", dispatched: true) }
+                if after.card { finish("installed", dispatched: true) }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            finish("unknown", "Chrome closed the folder panel but does not show the extension.", dispatched: true)
         }
         Thread.sleep(forTimeInterval: 0.10)
         continue
@@ -220,4 +269,4 @@ while Date() < deadline {
     }
     Thread.sleep(forTimeInterval: 0.1)
 }
-finish("unavailable", "Chrome did not expose the exact profile path, unpacked extension directory, or unique enabled Reload control.")
+finish("unavailable", "Chrome did not show what the step '\(mode)' needs (\(last)).")

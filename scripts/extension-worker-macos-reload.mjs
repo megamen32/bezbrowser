@@ -86,8 +86,8 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
   } catch (error) {
     if (error.details?.dispatched) throw error;
     // agent-desktop picks whichever Chrome window has the focus and cannot tell profiles apart.
-    // A profile-wide setting is never switched without knowing whose it is.
-    if (mode === 'developer') throw error;
+    // So it neither identifies the profile nor switches a profile-wide setting.
+    if (mode === 'profile' || mode === 'developer') throw error;
     aquaError = error;
   }
   try {
