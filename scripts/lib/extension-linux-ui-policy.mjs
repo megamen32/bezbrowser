@@ -9,7 +9,7 @@ export const INSTALL_KEYS = developerMode => developerMode ? ['Tab', 'Tab', 'Ret
 
 export function linuxUiSupport({ platform, family, display, tools = {} }) {
   if (platform !== 'linux' || family !== 'chrome') return { ok: false, code: 'FAST_INSTALL_UNAVAILABLE',
-    message: 'Fast install through the Chrome UI requires a Linux Google Chrome profile. Retry with lifecycle:"restart".' };
+    message: 'Fast install through the Chrome UI requires a Linux Google Chrome profile.' };
   if (!display) return { ok: false, code: 'DISPLAY_REQUIRED', message: 'The profile env needs DISPLAY for the X11 extension install.' };
   const missing = ['xdotool', 'xprop'].filter(name => tools[name] !== true);
   if (missing.length) return { ok: false, code: 'X11_TOOL_REQUIRED', message: 'The X11 extension install needs ' + missing.join(' and ') + ' on the browser host.' };
@@ -39,9 +39,11 @@ export function pageVerdict({ title, previous, profileName }) {
   return { action: 'ready', profileTitle: suffix ? 'verified' : 'absent' };
 }
 
-export function registrationVerdict({ entry, directory }) {
-  if (!entry) return { action: 'wait' };
-  if (entry.path !== directory || !entry.persistent || !entry.enabled) return { action: 'fail', code: 'NATIVE_REGISTRATION_NOT_OBSERVED',
+export function registrationVerdict({ entry, directory, previousPath }) {
+  const settled = entry?.path === directory && entry.persistent && entry.enabled;
+  // The profile still shows the earlier registration until Chrome writes the new one.
+  if (!entry || (!settled && previousPath !== undefined && entry.path === previousPath)) return { action: 'wait' };
+  if (!settled) return { action: 'fail', code: 'NATIVE_REGISTRATION_NOT_OBSERVED',
     message: 'The native registration did not match the prepared package.' };
   return { action: 'ready' };
 }

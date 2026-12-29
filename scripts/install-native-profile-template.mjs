@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
-import {createReadStream} from 'node:fs';
+import {createReadStream, readlinkSync} from 'node:fs';
 import {createHash, randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import os from 'node:os';
@@ -148,8 +148,14 @@ function processRows() {
   return execFileSync('ps', ['-axo', 'pid=,uid=,command='], {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024}).split('\n').map(line => {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
     return match ? {pid: Number(match[1]), uid: Number(match[2]), command: match[3]} : null;
-  }).filter(Boolean);
+  }).filter(Boolean).map(row => process.platform === 'linux' && row.uid === os.userInfo().uid ? {...row, program: linuxProgram(row.pid)} : row);
 }
+// An updated package leaves the running program behind as a deleted file.
+function linuxProgram(pid) {
+  try { return readlinkSync('/proc/' + pid + '/exe').replace(/ \(deleted\)$/, ''); } catch { return undefined; }
+}
+// The Linux launcher of Chrome starts it under the launcher's own name, so the command line alone does not name the program.
+const runsBrowser = (row, executable) => row.program === executable || row.command === executable || row.command.startsWith(executable + ' ');
 function defaultDataDirs(browser) {
   const home = os.homedir();
   if (process.platform === 'darwin') return {
@@ -158,11 +164,12 @@ function defaultDataDirs(browser) {
   const config = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
   return {chrome: ['google-chrome', 'google-chrome-for-testing'], chromium: ['chromium'], brave: ['BraveSoftware/Brave-Browser'], edge: ['microsoft-edge']}[browser.family].map(name => path.join(config, name));
 }
+export const usesDefaultDataDir = (userDataDir, browser) => defaultDataDirs(browser).includes(userDataDir);
 export async function profileProcessState(profilePath, browser, rows = processRows()) {
   const userDataDir = path.dirname(absolute(profilePath, 'profile'));
   const blockers = [];
   const processes = rows.filter(row => {
-    if (row.uid !== os.userInfo().uid || !(row.command === browser.executable || row.command.startsWith(browser.executable + ' '))) return false;
+    if (row.uid !== os.userInfo().uid || !runsBrowser(row, browser.executable)) return false;
     if (/\s--type(?:=|\s)/.test(row.command)) return false;
     const candidates = ['--user-data-dir=' + userDataDir, '--user-data-dir ' + userDataDir, '--user-data-dir="' + userDataDir + '"', "--user-data-dir='" + userDataDir + "'"];
     if (candidates.some(candidate => {
@@ -207,14 +214,14 @@ async function planInstall({templatePath, profilePath}) {
   const snapshots = Object.fromEntries(await Promise.all(STORES.map(async store => [store, await snapshot(path.join(profile, store))])));
   const template = loaded.template;
   const state = await profileProcessState(profile, template.browser);
-  const defaultDataDir = defaultDataDirs(template.browser).includes(state.userDataDir);
+  const defaultDataDir = usesDefaultDataDir(state.userDataDir, template.browser);
   const browserMajor = Number(String(template.browser.version).split('.')[0]);
   const accountDeveloperModeFalse = STORES.some(store => get(snapshots[store].value, ACCOUNT_MODE) === false);
   const hasAccountTemplate = Object.values(template.stores).some(item => item.values[ACCOUNT_MODE.join('.')] === true);
   const missingAccountScope = accountDeveloperModeFalse && !hasAccountTemplate;
   const blockers = [...state.blockers];
   if (missingAccountScope) blockers.push({code: 'ACCOUNT_DEVELOPER_MODE_FALSE', message: 'The profile has account-scope Developer Mode FALSE. Supply native account_values.extensions.ui.developer_mode TRUE with its exact same-scope authenticators from this browser; ordinary-scope signatures cannot replace it'});
-  if (!templateAppliesTo({defaultDataDir, browserMajor})) blockers.push({code: 'NATIVE_TEMPLATE_FOREIGN_AUTHENTICATORS', message: 'Chrome ' + browserMajor + ' binds the encrypted authenticators of an unpacked extension to the profile that created them, and a template is created in a temporary profile. Chrome would erase the extension about ten seconds after startup. Load the unpacked extension once from chrome://extensions in this profile, or update the files at the path it is already registered at'});
+  if (!templateAppliesTo({defaultDataDir, browserMajor})) blockers.push({code: 'NATIVE_TEMPLATE_FOREIGN_AUTHENTICATORS', message: 'Chrome ' + browserMajor + ' binds the encrypted authenticators of an unpacked extension to the profile that created them, and a template is created in a temporary profile. Chrome would erase the extension about ten seconds after startup. Install it through the open Chrome instead: browser_extensions action:"install" without lifecycle. Files at a path that is already registered are updated with action:"update"'});
   const writes = [];
   for (const [store, item] of Object.entries(template.stores)) {
     const before = snapshots[store];

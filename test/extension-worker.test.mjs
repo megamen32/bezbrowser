@@ -66,12 +66,13 @@ test('Linux Chrome launcher wrappers bind their verified native executable', { s
 test('native inventory includes existing extensions and retains disabled/normal metadata', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), JSON.stringify({ extensions: { settings: {
-    [id]: { location: 1, creation_flags: 0, path: id + '/1.2.3_0', manifest: { name: 'Installed elsewhere', version: '1.2.3' }, disable_reasons: [1], from_webstore: true },
+    [id]: { location: 1, creation_flags: 0, path: id + '/1.2.3_0', manifest: { name: 'Installed elsewhere', version: '1.2.3' }, disable_reasons: [1], from_webstore: true,
+      service_worker_registration_info: { version: '1.2.0' } },
   } } }));
   const binding = await verifyProfileBinding(f.profile);
   const [entry] = await readNativeExtensions(binding);
   assert.equal(entry.extensionId, id); assert.equal(entry.enabled, false); assert.equal(entry.installType, 'normal');
-  assert.equal(entry.fromWebStore, true); assert.equal(entry.persistent, true);
+  assert.equal(entry.fromWebStore, true); assert.equal(entry.persistent, true); assert.equal(entry.version, '1.2.3'); assert.equal(entry.loadedVersion, '1.2.0');
   assert.equal(entry.path, path.join(f.profile.userDataDir, 'Default', 'Extensions', id, '1.2.3_0'));
 });
 
@@ -90,7 +91,7 @@ test('failed requests are durable and idempotent, while changed arguments cannot
   assert.equal(await fs.readFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), 'utf8'), '{}');
 });
 
-test('macOS install uses the native lifecycle unless UI is explicitly selected', async t => {
+test('macOS install works in the open Chrome unless a restart is explicitly selected', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
@@ -102,13 +103,16 @@ test('macOS install uses the native lifecycle unless UI is explicitly selected',
     else process.env.BEZBROWSER_WORKER_GUI_CHILD = previousGuiChild;
   });
   const input = { ...f.request, action: 'install', browserConnected: true, source: path.join(f.root, 'missing-source') };
-  const native = await runExtensionWorker({ ...input, requestId: 'native-default' });
-  assert.equal(native.ok, false);
-  assert.equal(native.error.details.phase, 'preparing-source');
-  assert.equal(native.error.details.next_action, undefined);
-  const ui = await runExtensionWorker({ ...input, requestId: 'explicit-ui', lifecycle: 'ui' });
-  assert.equal(ui.ok, false);
-  assert.equal(ui.error.details.next_action, 'lifecycle:"restart"');
+  // The open-Chrome path looks for a running Chrome first, so without one it stops in that phase.
+  const phase = async extra => {
+    const result = await runExtensionWorker({ ...input, ...extra });
+    assert.equal(result.ok, false);
+    return result.error.details.phase;
+  };
+  const byDefault = await phase({ requestId: 'default' });
+  assert.equal(byDefault, await phase({ requestId: 'explicit-ui', lifecycle: 'ui' }));
+  assert.notEqual(byDefault, 'preparing-source');
+  assert.equal(await phase({ requestId: 'explicit-restart', lifecycle: 'restart' }), 'preparing-source');
 });
 
 test('Linux UI install refuses without a display before any window is opened or the browser is stopped', {
@@ -334,7 +338,7 @@ test('real isolated browser install, disabled update, storage preservation, relo
   await fs.writeFile(path.join(extensionPath, 'manifest.json'), JSON.stringify(manifest));
   await fs.writeFile(path.join(extensionPath, 'check.html'), '<!doctype html><title>Owned storage contract</title>');
   await fs.writeFile(path.join(extensionPath, 'worker.js'), "chrome.storage.local.get('marker').then(value => { if (!value.marker) chrome.storage.local.set({marker:'survives-update-and-reload'}); });\n");
-  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'install-v1', source: extensionPath });
+  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'install-v1', source: extensionPath, lifecycle: 'restart' });
   assert.equal(installed.ok, true, JSON.stringify(installed)); running = true;
   assert.equal(installed.result.version, '1.0.0'); assert.equal(installed.result.enabled, true); assert.equal(installed.result.persistent, true);
   assert.equal(installed.result.persistenceEvidence.creationFlags, 38);
@@ -417,7 +421,7 @@ test('real unsigned ZIP update retains its physical path, extension id and data'
   const manifest = { manifest_version: 3, name: 'Unsigned ZIP stable path contract', version: '1.0.0', permissions: ['storage'] };
   const pack = () => storedZip({ 'manifest.json': JSON.stringify(manifest), 'check.html': '<!doctype html><title>Owned ZIP storage contract</title>' });
   await fs.writeFile(archive, pack());
-  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'zip-install', source: archive });
+  const installed = await runExtensionWorker({ ...f.request, action: 'install', requestId: 'zip-install', source: archive, lifecycle: 'restart' });
   assert.equal(installed.ok, true, JSON.stringify(installed)); running = true;
   assert.equal(installed.result.package.identity.pathBound, true);
   const extensionId = installed.result.extensionId, installedPath = installed.result.path;
@@ -458,7 +462,7 @@ test('real Mac GUI worker finishes after caller loss and status removes its tran
       '--profile-directory=Default', ...f.profile.launchArgs] } };
   const extension = path.join(f.root, 'interruption extension'); await fs.mkdir(extension);
   await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'GUI caller-loss contract', version: '1.0.0' }));
-  const input = { ...f.request, action: 'install', requestId: 'survive-caller-loss', source: extension };
+  const input = { ...f.request, action: 'install', requestId: 'survive-caller-loss', source: extension, lifecycle: 'restart' };
   const caller = spawn(process.execPath, [workerScript], { stdio: ['pipe', 'ignore', 'ignore'] });
   const callerExit = new Promise((resolve, reject) => { caller.once('error', reject); caller.once('close', (code, signal) => resolve({ code, signal })); });
   caller.stdin.end(JSON.stringify(input));

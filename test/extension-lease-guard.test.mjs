@@ -9,7 +9,7 @@ test('lease guard preserves conflict details and force behavior', () => {
     [[{ expiresAt: 20 }, { expiresAt: 10 }], false, { allow: false, code: 'PROFILE_IN_USE',
       details: { affectedBrowserIds, leaseCount: 2, expiresAt: 20, dispatched: false } }],
     [[{ expiresAt: 20 }], true, { allow: true }],
-  ]) assert.deepEqual(leaseGuardDecision({ action: 'install', affectedBrowserIds, foreignLeases, force }), expected);
+  ]) assert.deepEqual(leaseGuardDecision({ action: 'install', restart: true, affectedBrowserIds, foreignLeases, force }), expected);
 });
 
 test('connect opens windows regardless of foreign leases, other actions keep their scope', () => {
@@ -19,7 +19,8 @@ test('connect opens windows regardless of foreign leases, other actions keep the
   const cases = [
     ...[[], [10], [20], [10, 20]].map(times => ['connect', AB, times, false, { allow: true }]),
     ['install', AB, [], false, { allow: true }],
-    ...['install', 'reload', 'uninstall'].map(action => [action, AB, [20], false, deny(AB, 1, 20)]),
+    ['install', AB, [20], false, { allow: true }],
+    ...['reload', 'uninstall'].map(action => [action, AB, [20], false, deny(AB, 1, 20)]),
     ['update', AB, [30, 10], false, deny(AB, 2, 30)],
     ['update_files', A, [], false, { allow: true }],
     ['update_files', A, [10], false, deny(A, 1, 10)],

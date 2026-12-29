@@ -23,6 +23,7 @@
 - 2026-12-28 · Если BezBrowser нужен режим разработчика Chrome, он включает его сам, а не просит об этом владельца.
 - 2026-12-29 · Если BezBrowser неудобен агентам, они берут и переделывают его сами, а не перекладывают шаг на владельца: это инструмент для агентов.
   - Примечание item `agents-find-bezbrowser-handy` (2026-12-29): ranked evidence from real agent transcripts and the bug ledger found 89 browser-related hits in the two-week window. Most costly recurring kinds were stale/reconnected tabs (many retries), lost leases after tab creation (manual recovery), and missing-tab lookup (agents had to infer the next call). Repaired: all three error paths now name the next `browser_tabs` → `browser_tab_claim` → retry sequence and include it in structured details. Installing extensions and several-servers-at-once remain in their own items. No private page contents or credentials recorded.
+- 2026-12-29 · Установка расширения в профили Chrome — обычная функция BezBrowser: агент делает её сам, владелец ничего не перетаскивает и не нажимает.
 - 2026-12-29 · Владелец пишет в чат боковой панели, а бесплатный ChatGPT Instant отвечает там же и сам работает на этой вкладке. Связку держит agent-herder, здесь для неё `browser_chat` с действием `wait`.
 
 ## Предложения агентов

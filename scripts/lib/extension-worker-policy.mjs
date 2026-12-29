@@ -123,12 +123,30 @@ export function confirmedFileJournal(journal, proof, finishedAt) {
     } }, status: 'completed', phase: 'completed', finishedAt };
 }
 
+export const restartRequested = request => request.lifecycle === 'restart' || request.updateMode === 'restart';
+
+// Loading a folder whose extension is already registered from another folder moves the registration there
+// and keeps the extension's data. A package file is unpacked into a new folder each time, so for it the
+// version decides.
+export function existingInstallPlan({ previous, version, managed, samePath, own }) {
+  if (!previous) return { action: 'load' };
+  // An extension that Chrome holds only until it quits is loaded again, so that it stays.
+  const settled = previous.enabled && previous.persistent;
+  if (settled && previous.version === version && (previous.loadedVersion ?? version) === version && (managed || samePath))
+    return { action: 'keep', message: 'This version is already installed, so nothing was loaded. If its files changed without a new version, use action update.' };
+  const stop = message => ({ action: 'stop', code: 'EXTENSION_ALREADY_INSTALLED', next_action: 'update', message });
+  if (own) return stop('BezBrowser itself is moved to another version with action update, which keeps its connection settings.');
+  if (previous.installType !== 'development') return stop('This extension ID is already installed from the Web Store or by a policy.');
+  if (samePath && settled) return stop('This folder is already installed in the profile. Use action update to reload its files.');
+  return { action: 'load' };
+}
+
 export function mutationRequestIdentity(request, binding) {
   return { action: request.action, source: request.source, extensionId: request.extensionId,
     ...(request.confirmRestart === true ? { confirmRestart: true } : {}),
     ...(request.action === 'adopt_existing' ? { expectedPath: request.expectedPath,
       expectedVersion: request.expectedVersion, expectedFingerprint: request.expectedFingerprint } : {}),
-    ...(request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart' ? { installLifecycle: 'ui' } : {}),
+    ...(request.action === 'install' && restartRequested(request) ? { installLifecycle: 'restart' } : {}),
     ...(request.action === 'update_files' ? { fileScope: [...new Set(request.fileScope ?? [binding.identity.directory])].sort(),
       ...(request.bridgeReload === true ? { bridgeReload: true, bridgeBrowserId: request.profile.browserId } : {}) } : {}),
     binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle };
@@ -185,6 +203,6 @@ export function restartGuardPlan({ confirmRestart = false, browserRunning = fals
   return { kind: 'refuse', code: 'RESTART_CONFIRMATION_REQUIRED',
     message: 'Restarting the browser to mutate profile "' + targetDirectory + '" would close the whole shared browser process, '
       + 'including every open window of the other profiles of the same user-data directory: ' + peers.join(', ') + '. '
-      + 'Repeat with confirmRestart:true, or use a files/lifecycle:"ui" update that does not restart the browser.',
+      + 'Repeat with confirmRestart:true, or leave the restart out: install without lifecycle and a files update keep the browser open.',
     details: { peerProfiles: peers, restartScope: 'browser', dispatched: false } };
 }

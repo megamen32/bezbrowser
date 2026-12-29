@@ -778,7 +778,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         priorError(prior);
       }
       const foreignLeases = browserIds.flatMap(browserId => store.list(browserId).filter(lease => !store.owned(browserId, lease.tabId, principal)));
-      const decision = updatePolicy.leaseGuardDecision({ action: payload.action, affectedBrowserIds: browserIds, foreignLeases, force: args.force });
+      const decision = updatePolicy.leaseGuardDecision({ action: payload.action,
+        restart: args.lifecycle === 'restart' || args.updateMode === 'restart', affectedBrowserIds: browserIds, foreignLeases, force: args.force });
       if (!decision.allow) fail(decision.code, 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.', decision.details);
       const commandId = randomUUID();
       gate.commandId = commandId;

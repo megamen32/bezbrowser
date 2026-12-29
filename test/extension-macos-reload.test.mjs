@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession, stepSucceeded } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession, checkMacAccessibility } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -288,13 +288,9 @@ test('Developer mode is switched on the extensions page of the verified profile,
   assert.deepEqual(failing.closed, [7]);
 });
 
-test('every native step has exactly one successful status', () => {
-  for (const [mode, status] of [['profile', 'ready'], ['probe', 'ready'], ['developer', 'ready'], ['press', 'reloaded'],
-    ['install', 'installed'], ['store', 'installed'], ['uninstall-confirm', 'confirmed']]) {
-    assert.equal(stepSucceeded(mode, status), true, mode);
-    assert.equal(stepSucceeded(mode, 'unknown'), false, mode);
-    assert.equal(stepSucceeded(mode, undefined), false, mode);
-  }
-  assert.equal(stepSucceeded('press', 'ready'), false);
-  assert.equal(stepSucceeded('other', undefined), false);
+test('missing Accessibility is refused before Chrome is touched, and an unreadable answer is not a refusal', async () => {
+  await assert.rejects(checkMacAccessibility(async () => false), error =>
+    error.code === 'MACOS_PERMISSION_REQUIRED' && error.message.includes(process.execPath) && error.details.dispatched === false);
+  await checkMacAccessibility(async () => true);
+  await checkMacAccessibility(async () => { throw new Error('osascript failed'); });
 });

@@ -29,6 +29,8 @@ export function profileReceipt(profile, result, startedAt) {
     version: extension?.version ?? native?.version ?? null,
     enabled: native?.uninstalled === true ? false : typeof extension?.enabled === 'boolean' ? extension.enabled :
       typeof native?.enabled === 'boolean' ? native.enabled : null,
+    ...(native?.loadedVersion !== undefined ? { loadedVersion: native.loadedVersion } : {}),
+    ...(typeof native?.message === 'string' ? { message: native.message } : {}),
     ...(result?.verification ? { verification: {
       live: result.verification.live, nativeReceipt: result.verification.nativeReceipt,
       ...(result.verification.reason ? { reason: result.verification.reason } : {}),
@@ -38,12 +40,4 @@ export function profileReceipt(profile, result, startedAt) {
     } } : {}),
     ms: Math.max(0, Date.now() - startedAt),
   };
-}
-
-export function matchesAxTarget(node, { roles = [], names = [], includes = [] } = {}) {
-  if (!node || (roles.length && !roles.includes(node.role))) return false;
-  const text = [node.title, node.description, node.value].map(clean).filter(Boolean);
-  const exact = names.map(clean);
-  const partial = includes.map(clean);
-  return text.some(value => exact.includes(value) || partial.some(token => value.includes(token)));
 }
