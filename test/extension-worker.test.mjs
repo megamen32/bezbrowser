@@ -89,7 +89,7 @@ test('failed requests are durable and idempotent, while changed arguments cannot
   assert.equal(await fs.readFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), 'utf8'), '{}');
 });
 
-test('macOS install uses the native lifecycle unless UI is explicitly selected', async t => {
+test('macOS install works in the open Chrome unless a restart is explicitly selected', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   const platform = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
@@ -101,13 +101,16 @@ test('macOS install uses the native lifecycle unless UI is explicitly selected',
     else process.env.BEZBROWSER_WORKER_GUI_CHILD = previousGuiChild;
   });
   const input = { ...f.request, action: 'install', browserConnected: true, source: path.join(f.root, 'missing-source') };
-  const native = await runExtensionWorker({ ...input, requestId: 'native-default' });
-  assert.equal(native.ok, false);
-  assert.equal(native.error.details.phase, 'preparing-source');
-  assert.equal(native.error.details.next_action, undefined);
-  const ui = await runExtensionWorker({ ...input, requestId: 'explicit-ui', lifecycle: 'ui' });
-  assert.equal(ui.ok, false);
-  assert.equal(ui.error.details.next_action, 'lifecycle:"restart"');
+  // The open-Chrome path looks for a running Chrome first, so without one it stops in that phase.
+  const phase = async extra => {
+    const result = await runExtensionWorker({ ...input, ...extra });
+    assert.equal(result.ok, false);
+    return result.error.details.phase;
+  };
+  const byDefault = await phase({ requestId: 'default' });
+  assert.equal(byDefault, await phase({ requestId: 'explicit-ui', lifecycle: 'ui' }));
+  assert.notEqual(byDefault, 'preparing-source');
+  assert.equal(await phase({ requestId: 'explicit-restart', lifecycle: 'restart' }), 'preparing-source');
 });
 
 test('Linux UI install refuses without a display before any window is opened or the browser is stopped', {

@@ -80,7 +80,7 @@ async function until(wait, read, ready, timeoutMs, pollMs) {
   }
 }
 
-export async function withLinuxExtensionInstall({ extensionId, directory, executable, launch, profileName,
+export async function withLinuxExtensionInstall({ extensionId, directory, previousPath, executable, launch, profileName,
   developerMode, beforeInstall, readEntry, readDeveloperMode }, api) {
   const { wait } = api;
   const timing = { ...TIMING, ...api.timing };
@@ -130,8 +130,8 @@ export async function withLinuxExtensionInstall({ extensionId, directory, execut
     await desktop.type(dialog, directory.slice(1) + '/');
     await desktop.key(dialog, 'Return');
     if (await gone(dialog) === undefined) throw uncertain('FOLDER_NOT_ACCEPTED', 'The folder dialog stayed open after the extension directory was submitted.');
-    const entry = await until(wait, () => readEntry(extensionId), value => registrationVerdict({ entry: value, directory }).action !== 'wait', timing.registrationMs, timing.pollMs);
-    const verdict = registrationVerdict({ entry, directory });
+    const entry = await until(wait, () => readEntry(extensionId), value => registrationVerdict({ entry: value, directory, previousPath }).action !== 'wait', timing.registrationMs, timing.pollMs);
+    const verdict = registrationVerdict({ entry, directory, previousPath });
     if (verdict.action !== 'ready') throw uncertain(verdict.code ?? 'NATIVE_REGISTRATION_NOT_OBSERVED',
       verdict.message ?? 'The extension registration was not observed in the profile after the folder was submitted.');
     result = { method: LINUX_UI_METHOD, installScope: 'extension', attempts, profileTitle, nativeRegistration: 'observed',

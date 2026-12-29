@@ -11,12 +11,13 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { browserCandidates, resolveProfile, restoreProfileOrder, gracefullyClose,
   launchProfiles, canRecoverAfterLaunchFailure } from './install-extension.mjs';
-import { profileProcessState, inspectProfile, installTemplate } from './install-native-profile-template.mjs';
+import { profileProcessState, inspectProfile, installTemplate, templateAppliesTo, usesDefaultDataDir } from './install-native-profile-template.mjs';
 import { createNativeProfileTemplate, parseBrowserVersion } from './create-native-profile-template.mjs';
 import { extensionIdFromKey } from '../src/extension-sources.mjs';
 import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
-import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
+import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
+import { restartRequested, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan } from './lib/extension-worker-policy.mjs';
 
@@ -307,6 +308,9 @@ async function supervisedCommand(command, label, binding, journal, save) {
   } finally { await output.close(); }
 }
 
+const importAppliesTo = binding => templateAppliesTo({ defaultDataDir: usesDefaultDataDir(binding.userDataDir, binding.browser),
+  browserMajor: Number.parseInt(binding.identity.browserVersion, 10) });
+
 async function currentProcesses(binding) { return profileProcessState(binding.profilePath, binding.browser); }
 
 const MAC_PROFILE_SELECTION_SCRIPT = `on run argv
@@ -374,13 +378,26 @@ async function requireDeveloperMode(binding, extensionId, directory) {
   if (plan.action === 'stop') throw fail(plan.code, plan.message, plan.details);
 }
 
-async function installOnLinuxDesktop(binding, prepared, beforeInstall) {
+// Chrome writes a new registration to the profile up to ten seconds after it loaded the extension.
+async function observeRegistration(binding, extensionId, directory) {
+  let entry;
+  for (const deadline = Date.now() + 25_000; Date.now() < deadline; await delay(300)) {
+    entry = (await readNativeExtensions(binding)).find(value => value.extensionId === extensionId);
+    const verdict = registrationVerdict({ entry: entry?.path ? { ...entry, path: await fs.realpath(entry.path).catch(() => entry.path) } : entry, directory });
+    if (verdict.action === 'ready') return { nativeRegistration: 'observed', preferenceStore: entry.preferenceStore, creationFlags: entry.creationFlags };
+  }
+  throw fail('NATIVE_REGISTRATION_NOT_OBSERVED', 'Chrome accepted the folder, but the profile does not hold this extension from it as enabled.',
+    { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true, extensionId, directory,
+      ...(entry ? { observed: { path: entry.path, version: entry.version, enabled: entry.enabled } } : {}) });
+}
+
+async function installOnLinuxDesktop(binding, prepared, beforeInstall, previousPath) {
   const { withLinuxExtensionInstall, nativeLinuxApi } = await import('./extension-worker-linux-ui.mjs');
   const { linuxUiSupport } = await import('./lib/extension-linux-ui-policy.mjs');
   const api = { ...nativeLinuxApi, processes: async () => (await currentProcesses(binding)).processes,
     support: async () => linuxUiSupport({ platform: process.platform, family: binding.browser.family,
       display: process.env.DISPLAY, tools: await nativeLinuxApi.desktop().tools() }) };
-  return withLinuxExtensionInstall({ extensionId: prepared.extensionId, directory: prepared.directory, executable: binding.executable,
+  return withLinuxExtensionInstall({ extensionId: prepared.extensionId, directory: prepared.directory, previousPath, executable: binding.executable,
     profileName: await profileDisplayName(binding), launch: ['--user-data-dir=' + binding.userDataDir, '--profile-directory=' + binding.identity.directory, '--new-window', ...binding.launchArgs, 'about:blank'],
     developerMode: await readDeveloperMode(binding), beforeInstall,
     readEntry: async extensionId => (await readNativeExtensions(binding)).find(entry => entry.extensionId === extensionId),
@@ -663,15 +680,15 @@ async function updateFiles(request, binding, locations, journal, save, previous,
 async function installFast(request, binding, locations, journal, save, previous, signal) {
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
-    'Fast install currently requires a running macOS or Linux Google Chrome profile. Retry with lifecycle:"restart".');
+    'Fast install currently requires a running macOS or Linux Google Chrome profile. ');
   const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
   if (mac) await checkMacConsoleSession(binding.identity.uid);
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
     await save();
   };
-  // Linux opens its own temporary window below, which also connects an offline profile.
-  if (!request.browserConnected && mac) await connectProfile(binding, journal, save);
+  // The temporary tab below opens the profile by itself; only a Chrome that is not running is started first.
+  if (mac && !(await currentProcesses(binding)).processes.length) await connectProfile(binding, journal, save);
   const { parseExtensionSource, searchExtensionSources } = await import('../src/extension-sources.mjs');
   let parsed = parseExtensionSource(request.source);
   let extensionName;
@@ -689,7 +706,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   }
   journal.phase = 'opening-extension-ui'; journal.extensionId = parsed.extensionId; await save();
   if (parsed.kind === 'store') {
-    assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only. Retry with lifecycle:"restart".');
+    assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only. ');
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
     const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
@@ -698,15 +715,20 @@ async function installFast(request, binding, locations, journal, save, previous,
   }
   journal.phase = 'preparing-source'; await save();
   const prepared = await prepare(request, binding, path.join(locations.operation, 'packages'), signal);
-  if (previous && previous.extensionId === prepared.extensionId && previous.version === prepared.manifest.version)
+  previous = (await readNativeExtensions(binding)).find(entry => entry.extensionId === prepared.extensionId);
+  const directory = await fs.realpath(prepared.directory);
+  const existing = existingInstallPlan({ previous, version: prepared.manifest.version, managed: prepared.managed,
+    samePath: Boolean(previous?.path) && await fs.realpath(previous.path).catch(() => previous.path) === directory,
+    own: prepared.extensionId === bridgeExtensionId });
+  if (existing.action === 'keep')
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
       extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
       persistent: previous.persistent, installType: previous.installType, idempotentNoop: true, journalPath: locations.journalPath };
-  if (previous && previous.extensionId === prepared.extensionId)
-    throw fail('EXTENSION_ALREADY_INSTALLED', 'This extension ID is already installed. Use action update or lifecycle:"restart" for a different version.', { extensionId: prepared.extensionId, next_action: 'update' });
+  if (existing.action === 'stop') throw fail(existing.code, existing.message, { extensionId: prepared.extensionId, next_action: existing.next_action, dispatched: false });
   journal.extensionId = prepared.extensionId; journal.prepared = publicPrepared(prepared); await save();
   const ui = mac ? await withMacExtensionInstall(binding, { extensionId: prepared.extensionId, extensionName: prepared.manifest.name,
-    directory: prepared.directory, mode: 'unpacked', beforeInstall }) : await installOnLinuxDesktop(binding, prepared, beforeInstall);
+    directory, mode: 'unpacked', beforeInstall }) : await installOnLinuxDesktop(binding, prepared, beforeInstall, previous?.path);
+  if (mac) Object.assign(ui, await observeRegistration(binding, prepared.extensionId, directory));
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: prepared.extensionId, version: prepared.manifest.version, enabled: true, persistent: true,
     installType: 'development', path: prepared.directory, package: publicPrepared(prepared), ui, journalPath: locations.journalPath };
@@ -753,9 +775,10 @@ async function performMutation(request, binding, locations, journal, save, signa
       journalPath: locations.journalPath };
   }
   if (installs) {
-    if (request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart')
+    if (request.action === 'install' && !restartRequested(request))
       return installFast(request, binding, locations, journal, save, previous, signal).catch(error => {
-        error.details = { ...error.details, next_action: 'lifecycle:"restart"' };
+        if (error.code === 'FAST_INSTALL_UNAVAILABLE' && importAppliesTo(binding))
+          error.details = { ...error.details, next_action: 'lifecycle:"restart"' };
         throw error;
       });
     const effective = { ...request };

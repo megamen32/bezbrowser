@@ -123,11 +123,26 @@ export function confirmedFileJournal(journal, proof, finishedAt) {
     } }, status: 'completed', phase: 'completed', finishedAt };
 }
 
+export const restartRequested = request => request.lifecycle === 'restart' || request.updateMode === 'restart';
+
+// Loading a folder whose extension is already registered from another folder moves the registration there
+// and keeps the extension's data. A package file is unpacked into a new folder each time, so for it the
+// version decides.
+export function existingInstallPlan({ previous, version, managed, samePath, own }) {
+  if (!previous) return { action: 'load' };
+  if (previous.enabled && previous.version === version && (managed || samePath)) return { action: 'keep' };
+  const stop = message => ({ action: 'stop', code: 'EXTENSION_ALREADY_INSTALLED', next_action: 'update', message });
+  if (own) return stop('BezBrowser itself is moved to another version with action update, which keeps its connection settings.');
+  if (previous.installType !== 'development') return stop('This extension ID is already installed from the Web Store or by a policy.');
+  if (samePath && previous.enabled) return stop('This folder is already installed in the profile. Use action update to reload its files.');
+  return { action: 'load' };
+}
+
 export function mutationRequestIdentity(request, binding) {
   return { action: request.action, source: request.source, extensionId: request.extensionId,
     ...(request.action === 'adopt_existing' ? { expectedPath: request.expectedPath,
       expectedVersion: request.expectedVersion, expectedFingerprint: request.expectedFingerprint } : {}),
-    ...(request.action === 'install' && request.lifecycle === 'ui' && request.updateMode !== 'restart' ? { installLifecycle: 'ui' } : {}),
+    ...(request.action === 'install' && restartRequested(request) ? { installLifecycle: 'restart' } : {}),
     ...(request.action === 'update_files' ? { fileScope: [...new Set(request.fileScope ?? [binding.identity.directory])].sort(),
       ...(request.bridgeReload === true ? { bridgeReload: true, bridgeBrowserId: request.profile.browserId } : {}) } : {}),
     binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle };

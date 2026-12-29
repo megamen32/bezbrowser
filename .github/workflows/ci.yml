@@ -38,7 +38,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test test/macos-swift.test.mjs test/agent-desktop-macos.test.mjs
+      - run: node --test test/macos-swift.test.mjs
       - name: Let the test control Chrome on this disposable machine
         run: |
           swift_real=$(xcrun --find swift)
@@ -52,11 +52,12 @@ jobs:
           done > "$sql"
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" < "$sql"
           sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" < "$sql"
-      - name: Press the Developer mode switch in a real Chrome
+      - name: Install an extension and press the Developer mode switch in a real Chrome
         env:
           BEZBROWSER_MACOS_UI: '1'
         run: |
-          node --test test/macos-developer-mode-chrome.test.mjs || {
+          node --test --test-concurrency=1 test/macos-install-chrome.test.mjs test/macos-developer-mode-chrome.test.mjs || {
+            screencapture -x "$RUNNER_TEMP/failed.png" && sips -Z 1000 "$RUNNER_TEMP/failed.png" >/dev/null || true
             echo 'Permission requests seen by macOS:'
             log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -12
             exit 1

@@ -45,6 +45,7 @@ test('the native registration must match the prepared directory and be enabled a
   const entry = { path: '/pkg', persistent: true, enabled: true };
   assert.deepEqual(registrationVerdict({ entry: undefined, directory: '/pkg' }), { action: 'wait' });
   assert.equal(registrationVerdict({ entry, directory: '/pkg' }).action, 'ready');
+  assert.equal(registrationVerdict({ entry: { ...entry, path: '/old' }, directory: '/pkg', previousPath: '/old' }).action, 'wait');
   for (const other of [{ ...entry, path: '/elsewhere' }, { ...entry, persistent: false }, { ...entry, enabled: false }])
     assert.equal(registrationVerdict({ entry: other, directory: '/pkg' }).code, 'NATIVE_REGISTRATION_NOT_OBSERVED');
 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
-  confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
+  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
@@ -122,8 +122,22 @@ test('mutation identity binds adoption pins and physical file scope and omits ob
     const result = mutationRequestIdentity({ ...request, action, expectedPath: '/x', expectedVersion: 'v', expectedFingerprint: 'hash' }, binding);
     assert.equal(Object.hasOwn(result, 'expectedPath'), action === 'adopt_existing');
   }
-  assert.equal(mutationRequestIdentity({ action: 'install', lifecycle: 'ui' }, binding).installLifecycle, 'ui');
-  assert.equal(mutationRequestIdentity({ action: 'install', lifecycle: 'ui', updateMode: 'restart' }, binding).installLifecycle, undefined);
+  assert.equal(mutationRequestIdentity({ action: 'install', lifecycle: 'ui' }, binding).installLifecycle, undefined);
+  assert.equal(mutationRequestIdentity({ action: 'install' }, binding).installLifecycle, undefined);
+  assert.equal(mutationRequestIdentity({ action: 'install', lifecycle: 'restart' }, binding).installLifecycle, 'restart');
+  assert.equal(mutationRequestIdentity({ action: 'install', lifecycle: 'ui', updateMode: 'restart' }, binding).installLifecycle, 'restart');
+});
+
+test('an install keeps, moves or refuses an extension that is already registered', () => {
+  const previous = { version: '1.0.0', enabled: true, installType: 'development' };
+  const plan = change => existingInstallPlan({ previous, version: '1.0.0', managed: false, samePath: true, own: false, ...change });
+  for (const [change, action] of [
+    [{ previous: undefined }, 'load'], [{}, 'keep'], [{ samePath: false }, 'load'], [{ samePath: false, managed: true }, 'keep'],
+    [{ samePath: false, managed: true, version: '2.0.0' }, 'load'], [{ version: '2.0.0' }, 'stop'],
+    [{ previous: { ...previous, enabled: false } }, 'load'], [{ samePath: false, own: true }, 'stop'],
+    [{ samePath: false, previous: { ...previous, installType: 'normal' } }, 'stop'],
+  ]) assert.equal(plan(change).action, action, JSON.stringify(change));
+  assert.equal(plan({ version: '2.0.0' }).next_action, 'update');
 });
 
 test('mutation completion keeps staged files nonterminal until runtime confirmation', () => {

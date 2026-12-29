@@ -14,8 +14,10 @@ let args = CommandLine.arguments
 guard args.count == 12, ["profile", "probe", "press", "developer", "install", "store", "uninstall-confirm"].contains(args[1]),
       let pid = Int32(args[2]), let wid = Int(args[3]), let tid = Int(args[4]),
       args[7].range(of: "^[a-p]{32}$", options: .regularExpression) != nil,
-      args[8].range(of: "^chrome://version/#bezbrowser-[a-f0-9-]+$", options: .regularExpression) != nil,
-      AXIsProcessTrusted() else { finish("unavailable", "Chrome's native Accessibility interface is unavailable.") }
+      args[8].range(of: "^chrome://version/#bezbrowser-[a-f0-9-]+$", options: .regularExpression) != nil
+      else { finish("unavailable", "The native Chrome step received invalid arguments.") }
+// The caller names the program that macOS wants the permission for.
+guard AXIsProcessTrusted() else { finish("untrusted", "macOS has not granted Accessibility.") }
 let mode = args[1], profile = args[5], directory = args[6], extensionId = args[7]
 let expected = mode == "profile" ? args[8] : args[9]
 let extensionName = args[10] == "-" ? nil : args[10]
@@ -99,11 +101,12 @@ func collect() -> Evidence {
                 }) }) { e.path = true }
                 if role == "AXButton" && target && text.contains(where: reloadLabels.contains) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.buttons.append(el) }
-                if role == "AXCheckBox" && text.contains(where: { containsLabel($0, developerLabels) }) {
+                let dom = attr(el, "AXDOMIdentifier") as? String
+                if role == "AXCheckBox" && (dom == "devMode" || text.contains(where: { containsLabel($0, developerLabels) })) {
                     e.developer.append(el)
                     if (attr(el, "AXValue") as? Bool) == true { e.developerOn = true }
                 }
-                if role == "AXButton" && text.contains(where: { containsLabel($0, loadLabels) }) &&
+                if role == "AXButton" && (dom == "loadUnpacked" || text.contains(where: { containsLabel($0, loadLabels) })) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.load.append(el) }
                 if role == "AXButton" && target && text.contains(where: { containsLabel($0, storeLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
@@ -119,23 +122,76 @@ func collect() -> Evidence {
     return e
 }
 
-func typeDirectoryIntoOpenPanel() -> Bool {
-    let escaped = directory.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-    let script = """
-    tell application \"System Events\"
-      tell process \"Google Chrome\"
-        keystroke \"g\" using {command down, shift down}
-        delay 0.2
-        keystroke \"\(escaped)\"
-        key code 36
-        delay 0.3
-        key code 36
-      end tell
-    end tell
-    """
-    var error: NSDictionary?
-    _ = NSAppleScript(source: script)?.executeAndReturnError(&error)
-    return error == nil
+func descendant(_ root: AXUIElement, _ depth: Int = 0, where match: (AXUIElement) -> Bool) -> AXUIElement? {
+    if match(root) { return root }
+    if depth > 12 || (attr(root, "AXRole") as? String) == "AXWebArea" { return nil }
+    for child in attr(root, "AXChildren") as? [AXUIElement] ?? [] {
+        if let found = descendant(child, depth + 1, where: match) { return found }
+    }
+    return nil
+}
+// AppKit names the parts of its folder panel the same way in every language.
+func panelPart(_ identifier: String) -> AXUIElement? {
+    for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
+        if let found = descendant(window, where: { (attr($0, "AXIdentifier") as? String) == identifier }) { return found }
+    }
+    return nil
+}
+func waitFor<T>(_ seconds: TimeInterval, _ read: () -> T?) -> T? {
+    let end = Date().addingTimeInterval(seconds)
+    repeat {
+        if let value = read() { return value }
+        Thread.sleep(forTimeInterval: 0.08)
+    } while Date() < end
+    return nil
+}
+// Keys go to this Chrome process only, never to whatever window has the focus, and by key code,
+// so the active keyboard layout does not matter.
+func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+        event?.flags = flags
+        event?.postToPid(pid)
+        Thread.sleep(forTimeInterval: 0.03)
+    }
+}
+func cancelPanel() {
+    for _ in 0..<3 where panelPart("CancelButton") != nil {
+        if panelPart("PathTextField") != nil { key(53) }
+        else if let cancel = panelPart("CancelButton") { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
+        Thread.sleep(forTimeInterval: 0.4)
+    }
+}
+// Until the panel's own button is pressed nothing is installed, so these failures are definite.
+func chooseDirectory() {
+    guard waitFor(6, { panelPart("OKButton") }) != nil else {
+        finish("unavailable", "Chrome did not open the folder panel of Load unpacked.")
+    }
+    var field: AXUIElement?
+    for _ in 0..<3 where field == nil {
+        key(5, [.maskCommand, .maskShift]) // Go to Folder
+        field = waitFor(2) { panelPart("PathTextField") }
+    }
+    guard let field else { cancelPanel(); finish("unavailable", "The folder panel did not open its path field.") }
+    AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, directory as CFString)
+    guard waitFor(1, { (attr(field, "AXValue") as? String) == directory ? true : nil }) != nil else {
+        cancelPanel(); finish("unavailable", "The folder panel did not accept the extension directory.")
+    }
+    for _ in 0..<3 where panelPart("PathTextField") != nil {
+        key(36)
+        _ = waitFor(1.5) { panelPart("PathTextField") == nil ? true : nil }
+    }
+    guard panelPart("PathTextField") == nil else {
+        cancelPanel(); finish("unavailable", "The folder panel did not go to the extension directory.")
+    }
+    guard let choose = waitFor(3, { () -> AXUIElement? in
+        guard let button = panelPart("OKButton"), (attr(button, "AXEnabled") as? Bool) != false else { return nil }
+        return button
+    }) else { cancelPanel(); finish("unavailable", "The folder panel did not enable its Select button.") }
+    press(choose, "Chrome's folder panel did not confirm the extension directory.")
+    guard waitFor(6, { panelPart("OKButton") == nil ? true : nil }) != nil else {
+        finish("unknown", "Chrome's folder panel stayed open after the extension directory was chosen.", dispatched: true)
+    }
 }
 
 func press(_ element: AXUIElement, _ message: String) {
@@ -145,7 +201,8 @@ func press(_ element: AXUIElement, _ message: String) {
     }
 }
 
-let deadline = Date().addingTimeInterval(4)
+// Chrome builds the accessibility tree of a page only after it is first asked for.
+let deadline = Date().addingTimeInterval(8)
 while Date() < deadline {
     if mode == "uninstall-confirm" {
         let view = collect()
@@ -163,26 +220,26 @@ while Date() < deadline {
     }
     guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
     let view = collect()
-    if mode == "developer" {
-        if view.developerOn { finish("ready") }
-        if let toggle = view.developer.first {
+    if mode == "developer" || mode == "install" {
+        var dispatched = false
+        if !view.developerOn, let toggle = view.developer.first {
             press(toggle, "Chrome rejected enabling Developer mode.")
-            let completion = Date().addingTimeInterval(3)
-            while Date() < completion {
-                guard activePage() else { finish("unknown", "The tab lost focus after Chrome accepted the Developer mode switch.", dispatched: true) }
-                if collect().developerOn { finish("ready", dispatched: true) }
-                Thread.sleep(forTimeInterval: 0.08)
+            dispatched = true
+            guard waitFor(3, { activePage() && collect().developerOn ? true : nil }) != nil else {
+                finish("unknown", "Chrome did not show Developer mode as on.", dispatched: true)
             }
-            finish("unknown", "Chrome did not show Developer mode as on.", dispatched: true)
         }
-        Thread.sleep(forTimeInterval: 0.10)
-        continue
+        if mode == "developer" && (view.developerOn || dispatched) { finish("ready", dispatched: dispatched) }
+        if mode == "developer" { Thread.sleep(forTimeInterval: 0.10); continue }
     }
     if mode == "install" {
-        if !view.developerOn && !view.developer.isEmpty { press(view.developer[0], "Chrome rejected enabling Developer mode.") }
-        if let button = view.load.first {
+        if let button = collect().load.first {
             press(button, "Chrome could not open Load unpacked.")
-            guard typeDirectoryIntoOpenPanel() else { finish("unknown", "Chrome's extension file panel did not accept the requested path.", dispatched: true) }
+            chooseDirectory()
+            // The caller reads the registration from the profile. Here only a refusal is recognised.
+            if waitFor(1.5, { collect().failed ? true : nil }) != nil {
+                finish("failed", "Chrome refused to load the unpacked extension.", dispatched: true)
+            }
             finish("installed", dispatched: true)
         }
         Thread.sleep(forTimeInterval: 0.10)

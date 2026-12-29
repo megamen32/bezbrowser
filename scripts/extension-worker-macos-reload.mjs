@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { isAgentDesktopMissing, runAgentDesktopStep, runAquaExecutable } from './agent-desktop-macos.mjs';
+import { STEP_ERROR, nativeStepOutcome, appleEventsFailure } from './lib/extension-macos-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -14,7 +14,7 @@ const method = 'macOS-Chrome-extensions-UI';
 
 function failure(reason, dispatched = false) {
   const error = new Error(reason);
-  error.code = dispatched ? 'OUTCOME_UNKNOWN' : 'EXTENSION_RELOAD_UNAVAILABLE';
+  error.code = dispatched ? 'OUTCOME_UNKNOWN' : STEP_ERROR;
   error.details = { dispatched, outcomeUnknown: dispatched, actionMayHaveOccurred: dispatched };
   return error;
 }
@@ -56,49 +56,26 @@ export async function checkMacConsoleSession(uid, readUsers = readConsoleUsers) 
 }
 
 async function jxa(action, args) {
-  const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', controls, action, ...args],
-    { timeout: 15000, maxBuffer: 64 * 1024 });
-  return JSON.parse(stdout);
+  try {
+    const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', controls, action, ...args],
+      { timeout: 15000, maxBuffer: 64 * 1024 });
+    return JSON.parse(stdout);
+  } catch (error) { throw appleEventsFailure({ stderr: error.stderr, program: process.execPath }) ?? error; }
 }
 
-const STEP_DONE = { profile: 'ready', probe: 'ready', developer: 'ready', press: 'reloaded',
-  install: 'installed', store: 'installed', 'uninstall-confirm': 'confirmed' };
-
-export const stepSucceeded = (mode, status) => status !== undefined && STEP_DONE[mode] === status;
-
+// The step runs as a child of this worker, so macOS checks the permission of the Node program that
+// BezBrowser runs on. Started by launchd, /usr/bin/swift has no name of its own: it is one of dozens of
+// hard links to the same Xcode shim, and macOS picks any of them, so a granted permission came and went.
 async function nativeStep(mode, handle, binding, extensionId, directory, expectedUrl, extensionName) {
   const args = [swift, mode, String(handle.pid), String(handle.windowId), String(handle.tabId),
     binding.profilePath, directory, extensionId, handle.check,
     expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
-  const accept = result => {
-    if (stepSucceeded(mode, result.status)) return result;
-    if (result.status === 'failed') {
-      const error = failure(result.reason ?? 'Chrome rejected loading the new extension package.');
-      error.code = 'EXTENSION_RELOAD_FAILED';
-      error.details = { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true };
-      throw error;
-    }
-    throw failure(result.reason ?? 'Chrome did not confirm the requested extension action.', result.dispatched === true);
-  };
-  let aquaError;
-  try {
-    return accept(await runAquaExecutable('/usr/bin/swift', args, mode));
-  } catch (error) {
-    if (error.details?.dispatched) throw error;
-    // agent-desktop picks whichever Chrome window has the focus and cannot tell profiles apart.
-    // A profile-wide setting is never switched without knowing whose it is.
-    if (mode === 'developer') throw error;
-    aquaError = error;
-  }
-  try {
-    return await runAgentDesktopStep(mode, { pid: handle.pid, directory, profilePath: binding.profilePath,
-      extensionId, extensionName, expectedUrl });
-  } catch (error) {
-    const safeAgentDesktopFallback = isAgentDesktopMissing(error) ||
-      (error?.code === 'EXTENSION_RELOAD_UNAVAILABLE' && error.details?.dispatched === false);
-    if (!safeAgentDesktopFallback) throw error;
-    throw aquaError ?? error;
-  }
+  let stdout, stderr;
+  try { ({ stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 60000, maxBuffer: 1024 * 1024 })); }
+  catch (error) { ({ stdout, stderr } = { stdout: '', stderr: '', ...error }); }
+  const outcome = nativeStepOutcome({ mode, stdout, stderr, program: process.execPath });
+  if (outcome.ok) return outcome.result;
+  throw Object.assign(new Error(outcome.message), { code: outcome.code, details: outcome.details });
 }
 
 async function navigate(tab, url) {

@@ -173,7 +173,7 @@ test('connect opens an exact native profile and verifies its existing extension'
   assert.equal(result.verification.live, 'verified');
 });
 
-test('connect opens a sibling while its group lease remains intact and install stays blocked', async t => {
+test('connect opens a sibling while its group lease remains intact; only a restarting install is blocked', async t => {
   let now = 10000; const calls = [];
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 4' })];
   const { manager, store } = managerFixture(t, async (p, request) => { calls.push([p.id, request.action]); return nativeResult; }, profiles, new Bridge(['b1', 'b2']), { now: () => now });
@@ -182,8 +182,11 @@ test('connect opens a sibling while its group lease remains intact and install s
   assert.equal(result.verification.live, 'verified');
   assert.deepEqual(calls, [['sibling', 'connect']]);
   assert.deepEqual(store.owned('b1', 1, 'bob'), lease);
-  await assert.rejects(manager.call('install', { profileId: 'sibling', source: '/package', requestId: 'install-sibling' }, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
+  await assert.rejects(manager.call('install', { profileId: 'sibling', source: '/package', lifecycle: 'restart', requestId: 'restart-sibling' }, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
   assert.equal(calls.length, 1);
+  await manager.call('install', { profileId: 'sibling', source: '/package', requestId: 'install-sibling' }, { principal: 'alice' });
+  assert.deepEqual(calls.at(-1), ['sibling', 'install']);
+  assert.deepEqual(store.owned('b1', 1, 'bob'), lease);
   now++;
   assert.ok(store.check({ browserId: 'b1', tabId: 1, leaseId: lease.leaseId, principal: 'bob' }).expiresAt > lease.expiresAt);
 });
@@ -248,7 +251,7 @@ test('native restart coordinates all sibling profiles despite different executor
     executor: { command: process.execPath, args: ['different-adapter'] } })];
   const { manager, store } = managerFixture(t, async () => { calls++; return nativeResult; }, profiles, new Bridge(['b1', 'b2']));
   store.acquire({ browserId: 'b2', tabId: 1, principal: 'bob' });
-  const args = { profileId: 'fixture', source: '/package', requestId: 'coordinated' };
+  const args = { profileId: 'fixture', source: '/package', lifecycle: 'restart', requestId: 'coordinated' };
   await assert.rejects(manager.call('install', args, { principal: 'alice' }), { code: 'PROFILE_IN_USE' });
   assert.equal(calls, 0);
   const result = await manager.call('install', { ...args, force: true }, { principal: 'alice' });
