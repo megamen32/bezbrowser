@@ -132,7 +132,7 @@ export function existingInstallPlan({ previous, version, managed, samePath, own 
   if (!previous) return { action: 'load' };
   // An extension that Chrome holds only until it quits is loaded again, so that it stays.
   const settled = previous.enabled && previous.persistent;
-  if (settled && (previous.loadedVersion ?? previous.version) === version && (managed || samePath)) return previous.loadedVersion ?
+  if (settled && previous.version === version && (previous.loadedVersion ?? version) === version && (managed || samePath)) return previous.loadedVersion ?
     { action: 'keep' } : { action: 'keep', message: 'Chrome keeps no record of the version it loaded from this folder. If its files were edited since, use action update.' };
   const stop = message => ({ action: 'stop', code: 'EXTENSION_ALREADY_INSTALLED', next_action: 'update', message });
   if (own) return stop('BezBrowser itself is moved to another version with action update, which keeps its connection settings.');

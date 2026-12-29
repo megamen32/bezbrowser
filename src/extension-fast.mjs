@@ -29,6 +29,8 @@ export function profileReceipt(profile, result, startedAt) {
     version: extension?.version ?? native?.version ?? null,
     enabled: native?.uninstalled === true ? false : typeof extension?.enabled === 'boolean' ? extension.enabled :
       typeof native?.enabled === 'boolean' ? native.enabled : null,
+    ...(native?.loadedVersion !== undefined ? { loadedVersion: native.loadedVersion } : {}),
+    ...(typeof native?.message === 'string' ? { message: native.message } : {}),
     ...(result?.verification ? { verification: {
       live: result.verification.live, nativeReceipt: result.verification.nativeReceipt,
       ...(result.verification.reason ? { reason: result.verification.reason } : {}),

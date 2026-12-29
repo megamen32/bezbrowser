@@ -18,4 +18,6 @@ test('receipt shaping stays compact and reports uninstall as disabled', () => {
   const receipt = profileReceipt(profiles[1], { extensionId: 'a'.repeat(32), version: '1.2.3', uninstalled: true }, Date.now() - 12);
   assert.deepEqual({ ...receipt, ms: undefined }, { profile: 'Profile 4', extensionId: 'a'.repeat(32), version: '1.2.3', enabled: false, ms: undefined });
   assert.ok(receipt.ms >= 12);
+  const kept = profileReceipt(profiles[1], { native: { version: '1.2.3', loadedVersion: null, message: 'use action update' } }, Date.now());
+  assert.equal(kept.loadedVersion, null); assert.equal(kept.message, 'use action update');
 });

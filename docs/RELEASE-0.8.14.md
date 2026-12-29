@@ -18,16 +18,18 @@
 - An unpacked extension with a `key` in its manifest moves to a new folder and keeps its data. Without one Chrome takes
   the ID from the folder, so the new folder is a second extension.
 - Tab leases of other agents do not block an install that does not restart the browser.
-- Installing a folder that was edited since Chrome loaded it answers with `update` instead of claiming the new version.
+- Installing a folder again answers with `update` when Chrome is known to have loaded another version from it. For an
+  extension without a service worker Chrome keeps no such record: then `loadedVersion` is null and edited files need an
+  explicit `action:"update"`.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
 - `browser_profiles action:"list"` shows Chrome profiles created after BezBrowser was set up.
 
-An install restarts Chrome only with an explicit `lifecycle:"restart"`. A restart that would also close other profiles of
+An install restarts Chrome only with an explicit `lifecycle:"restart"` or `updateMode:"restart"`. A restart that would also close other profiles of
 the same user-data directory is refused with `RESTART_CONFIRMATION_REQUIRED` unless `confirmRestart:true` is given.
 
 Not supported yet: Web Store installs on Linux without a restart, and any native install on Windows.
 
 Reliability: CI installs an extension in a real Chrome with a throwaway profile, on macOS in English and Russian and on
-Linux X11, and checks that the other tabs are still open.
+Linux X11. On macOS it checks that the other tabs are still open, on Linux that Chrome keeps running.
 
 Roll back by installing 0.8.13. Extensions installed by 0.8.14 stay installed.
