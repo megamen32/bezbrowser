@@ -449,7 +449,8 @@ test('an old create receipt survives an upgrade and fences a historical tab id',
   })).digest('hex');
   f.service.store.db.prepare('UPDATE commands SET request_hash=? WHERE request_id=?').run(oldHash, input.requestId);
   await f.connect('after-upgrade');
-  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'BROWSER_RECONNECTED' });
+  await assert.rejects(f.service.callTool('browser_tabs', input), error =>
+    error.code === 'BROWSER_RECONNECTED' && error.message.includes('browser_tabs') && error.message.includes('browser_tab_claim'));
   assert.equal(f.frames.filter(frame => frame.operation === 'tabs.create').length, 1);
 });
 
@@ -486,9 +487,18 @@ test('a duplicate create after release cannot resurrect a lease or regroup its t
   const input = { action: 'create', requestId: 'original-create' };
   const { lease } = await f.service.callTool('browser_tabs', input);
   await f.service.callTool('browser_tab_release', { tabId: lease.tabId, leaseId: lease.leaseId });
-  await assert.rejects(f.service.callTool('browser_tabs', input), { code: 'LEASE_LOST' });
+  await assert.rejects(f.service.callTool('browser_tabs', input), error =>
+    error.code === 'LEASE_LOST' && error.message.includes('browser_tabs') && error.message.includes('browser_tab_claim'));
   assert.equal(created, 1);
   assert.deepEqual(f.service.store.list('test-browser'), []);
+});
+
+test('missing tab recovery error tells an agent to list then claim', async t => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.service.callTool('browser_tab_claim', { tabId: 99 }, { principal: 'a' }),
+    error => error.code === 'TAB_NOT_FOUND' && error.message.includes('browser_tabs') && error.message.includes('browser_tab_claim'),
+  );
 });
 
 test('tab actions without leaseId reuse the caller lease or claim an unleased tab', async t => {
