@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan } from '../scripts/lib/extension-worker-policy.mjs';
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
 const identity = { id: 'p', hostname: 'host', uid: 501, userDataDir: '/profiles', directory: 'Default', path: '/profiles/Default', browserId: 'b' };
@@ -173,4 +173,27 @@ test('native request plan isolates GUI and executable effects from validated act
     [{ ...request, extensionId: undefined }, 'EXTENSION_ID_REQUIRED'], [{ ...request, requestId: '' }, 'REQUEST_ID_REQUIRED'],
     [{ ...request, fileScope: ['../Default'] }, 'INVALID_FILE_SCOPE']])
     assert.throws(() => nativeRequestPlan(input, context), { code });
+});
+
+test('a restart of a shared browser process is refused without explicit confirmRestart', () => {
+  // Browser closed: the restart lifecycle kills nothing, so no confirmation is needed.
+  assert.deepEqual(restartGuardPlan({ browserRunning: false, peerDirectories: ['Profile 2'], targetDirectory: 'Default' }), { kind: 'proceed' });
+  // The target is the only profile of the browser process.
+  assert.deepEqual(restartGuardPlan({ browserRunning: true, peerDirectories: [], targetDirectory: 'Default' }), { kind: 'proceed' });
+  // Explicit confirmation always proceeds.
+  assert.deepEqual(restartGuardPlan({ browserRunning: true, peerDirectories: ['Profile 2'], targetDirectory: 'Default', confirmRestart: true }), { kind: 'proceed' });
+  const refusal = restartGuardPlan({ browserRunning: true, peerDirectories: ['Profile 2', 'Profile 3'], targetDirectory: 'Default' });
+  assert.equal(refusal.kind, 'refuse');
+  assert.equal(refusal.code, 'RESTART_CONFIRMATION_REQUIRED');
+  assert.ok(refusal.message.includes('Profile 2') && refusal.message.includes('Profile 3') && refusal.message.includes('Default'));
+  assert.deepEqual(refusal.details.peerProfiles, ['Profile 2', 'Profile 3']);
+  assert.equal(refusal.details.restartScope, 'browser');
+  assert.equal(refusal.details.dispatched, false);
+});
+
+test('confirmRestart binds the durable mutation identity', () => {
+  const binding = { identity, launchArgs: [], env: {}, lifecycle: {} };
+  const base = { version: 1, action: 'reload', requestId: 'r', extensionId: id, profile: identity };
+  assert.deepEqual(mutationRequestIdentity(base, binding), mutationRequestIdentity({ ...base }, binding));
+  assert.notDeepEqual(mutationRequestIdentity({ ...base, confirmRestart: true }, binding), mutationRequestIdentity(base, binding));
 });

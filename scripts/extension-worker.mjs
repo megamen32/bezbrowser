@@ -18,7 +18,7 @@ import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan } from './lib/extension-worker-policy.mjs';
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from './lib/extension-worker-policy.mjs';
 
 const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -401,6 +401,11 @@ async function restoreProfiles(binding) {
   const localState = await readJson(path.join(binding.userDataDir, 'Local State'), {});
   return restoreProfileOrder(localState.profile?.last_active_profiles, binding.identity.directory, localState.profile?.last_used)
     .filter(directory => existsSync(path.join(binding.userDataDir, directory, 'Preferences')));
+}
+
+async function peerProfileDirectories(binding) {
+  const localState = await readJson(path.join(binding.userDataDir, 'Local State'), {});
+  return Object.keys(localState.profile?.info_cache ?? {}).filter(directory => directory !== binding.identity.directory);
 }
 
 async function startBrowser(binding, journal, save) {
@@ -805,6 +810,15 @@ async function performMutation(request, binding, locations, journal, save, signa
     }
   }
   signal?.throwIfAborted();
+  // One choke point before every whole-process restart: a shared running browser
+  // needs explicit confirmation before its other profiles lose their windows.
+  const guard = restartGuardPlan({
+    confirmRestart: request.confirmRestart === true,
+    browserRunning: (await currentProcesses(binding)).processes.length > 0,
+    peerDirectories: await peerProfileDirectories(binding),
+    targetDirectory: binding.identity.directory,
+  });
+  if (guard.kind === 'refuse') throw fail(guard.code, guard.message, guard.details);
   journal.phase = 'closing-browser'; await save();
   await stopBrowser(binding, journal, save);
   // The browser may flush a recent enable/disable change only at shutdown.
