@@ -23,6 +23,9 @@
   explicit `action:"update"`.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
 - `browser_profiles action:"list"` shows Chrome profiles created after BezBrowser was set up.
+- The extension keeps every configured bridge address connected at once instead of switching between them, and decides
+  itself which one holds a tab. A setup with one address works as before.
+- Errors about lost tabs and leases name the next call to make.
 
 An install restarts Chrome only with an explicit `lifecycle:"restart"` or `updateMode:"restart"`. A restart that would also close other profiles of
 the same user-data directory is refused with `RESTART_CONFIRMATION_REQUIRED` unless `confirmRestart:true` is given.
