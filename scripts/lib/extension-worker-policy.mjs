@@ -142,6 +142,7 @@ export function existingInstallPlan({ previous, version, managed, samePath, own 
 
 export function mutationRequestIdentity(request, binding) {
   return { action: request.action, source: request.source, extensionId: request.extensionId,
+    ...(request.confirmRestart === true ? { confirmRestart: true } : {}),
     ...(request.action === 'adopt_existing' ? { expectedPath: request.expectedPath,
       expectedVersion: request.expectedVersion, expectedFingerprint: request.expectedFingerprint } : {}),
     ...(request.action === 'install' && restartRequested(request) ? { installLifecycle: 'restart' } : {}),
@@ -190,4 +191,17 @@ export function nativeRequestPlan(request, { platform, guiChild, actions, mutati
       !(request.action === 'update_files' && (platform === 'darwin' || request.bridgeReload === true)) },
   gui: platform === 'darwin' && mutationActions.includes(request.action) && request.action !== 'adopt_existing' &&
     !(request.action === 'update_files' && request.bridgeReload === true) && guiChild !== '1' };
+}
+
+// Chrome runs one process per user-data directory. Closing that process closes the
+// windows of every profile it hosts, so a restart lifecycle touching a shared,
+// running browser needs the caller's explicit confirmation.
+export function restartGuardPlan({ confirmRestart = false, browserRunning = false, peerDirectories = [], targetDirectory }) {
+  if (!browserRunning || confirmRestart === true || peerDirectories.length === 0) return { kind: 'proceed' };
+  const peers = [...peerDirectories].sort();
+  return { kind: 'refuse', code: 'RESTART_CONFIRMATION_REQUIRED',
+    message: 'Restarting the browser to mutate profile "' + targetDirectory + '" would close the whole shared browser process, '
+      + 'including every open window of the other profiles of the same user-data directory: ' + peers.join(', ') + '. '
+      + 'Repeat with confirmRestart:true, or leave the restart out: install without lifecycle and a files update keep the browser open.',
+    details: { peerProfiles: peers, restartScope: 'browser', dispatched: false } };
 }

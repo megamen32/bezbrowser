@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { normalizeExtensionProfiles, runExtensionWorker, createExtensionManager } from '../src/extension-manager.mjs';
+import { discoveredProfileEntries } from '../src/extension-manager-policy.mjs';
 import { createBrowserService } from '../src/browser.mjs';
 import { LeaseStore, BrowserError } from '../src/leases.mjs';
 
@@ -982,3 +983,49 @@ test('a restarted service lifts the host gate of a sent self reload by observati
   await service.close();
 });
 
+
+test('discovered profiles extend the configured list without overriding bindings', () => {
+  const configured = [profile({ id: 'fixture', directory: 'Default', userDataDir: '/profiles/chrome' })];
+  const discovered = [{ directory: 'Default', userDataDir: '/profiles/chrome', name: 'Default' },
+    { directory: 'Profile 7', userDataDir: '/profiles/chrome', name: 'Work 7' },
+    { directory: 'Default', userDataDir: '/profiles/other', name: 'Other root' }];
+  const entries = discoveredProfileEntries({ discovered, configured });
+  assert.deepEqual(entries.map(entry => [entry.profileId, entry.directory, entry.nativeExecutorConfigured, entry.discovered, entry.name]),
+    [['Profile 7', 'Profile 7', false, true, 'Work 7'], ['Default', 'Default', false, true, 'Other root']]);
+  assert.ok(entries.every(entry => entry.browserConnected === false && entry.restartScope === 'browser'
+    && entry.userDataDir !== undefined));
+});
+
+test('browser_profiles re-scans the live user-data directory on every list call', async t => {
+  const userDataDir = join(dir(t), 'Chrome');
+  mkdirSync(join(userDataDir, 'Default'), { recursive: true });
+  const writeLocalState = infoCache => writeFileSync(join(userDataDir, 'Local State'),
+    JSON.stringify({ profile: { info_cache: infoCache } }));
+  writeLocalState({ Default: { name: 'Default' } });
+  const service = createBrowserService({ stateDir: dir(t), deviceKey: 'a'.repeat(64), bridge: new Bridge(),
+    extensionProfiles: [profile({ userDataDir, directory: 'Default', browserId: 'b7' })] });
+  t.after(() => service.close());
+  assert.deepEqual((await service.callTool('browser_profiles')).profiles.map(item => item.profileId), ['fixture']);
+  // A numbered profile created after the executor registered, exactly as Chrome records it in Local State.
+  mkdirSync(join(userDataDir, 'Profile 7'));
+  writeLocalState({ Default: { name: 'Default' }, 'Profile 7': { name: 'Work 7' } });
+  const after = await service.callTool('browser_profiles');
+  const discovered = after.profiles.find(item => item.directory === 'Profile 7');
+  assert.ok(discovered, 'a profile created after registration must appear on the next list call');
+  assert.equal(discovered.name, 'Work 7');
+  assert.equal(discovered.userDataDir, userDataDir);
+  assert.equal(discovered.nativeExecutorConfigured, false);
+  assert.equal(discovered.browserConnected, false);
+  assert.equal(discovered.discovered, true);
+  assert.equal(after.profiles.find(item => item.profileId === 'fixture').nativeExecutorConfigured, true);
+});
+
+test('install forwards confirmRestart to the native restart-lifecycle request', async t => {
+  const requests = [];
+  const { manager } = managerFixture(t, async (_profile, request) => { requests.push(request); return nativeResult; },
+    [profile({ browserId: 'b1' }), profile({ id: 'sibling', browserId: 'b2', directory: 'Profile 1' })]);
+  await manager.call('install', { profileId: 'fixture', source: '/package', requestId: 'guarded', confirmRestart: true });
+  assert.equal(requests[0].confirmRestart, true);
+  await manager.call('install', { profileId: 'fixture', source: '/package', requestId: 'unguarded' });
+  assert.equal('confirmRestart' in requests[1], false);
+});

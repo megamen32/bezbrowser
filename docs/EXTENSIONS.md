@@ -54,7 +54,8 @@ On macOS the program that BezBrowser runs on, its Node binary, needs Accessibili
 one is missing, the call fails with `MACOS_PERMISSION_REQUIRED`, changes no extension in that profile, and `details` names the
 program and the switch. Asking a person to drag folders into Chrome is never the next step.
 
-`lifecycle:"restart"` closes and reopens the whole browser. Chrome 159 and later refuses an extension
+`lifecycle:"restart"` closes and reopens the whole browser, and needs `confirmRestart:true` when that would close
+other profiles of the same user-data directory. Chrome 159 and later refuses an extension
 registered that way in its default user-data directory, so there the call fails before the browser is
 closed. Windows has no native install yet.
 

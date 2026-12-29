@@ -156,3 +156,14 @@ export function leaseGuardDecision({ action, restart = false, affectedBrowserIds
   return { allow: false, code: 'PROFILE_IN_USE', details: { affectedBrowserIds,
     leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false } };
 }
+
+// A fresh Local State scan reports more Chrome profiles than the executor has
+// registered. Configured entries keep their bindings; every other profile of a
+// configured user-data directory is reported as discovered and unregistered.
+export function discoveredProfileEntries({ discovered, configured }) {
+  const known = new Set(configured.map(profile => JSON.stringify([profile.userDataDir, profile.directory])));
+  return discovered.filter(entry => !known.has(JSON.stringify([entry.userDataDir, entry.directory])))
+    .map(entry => ({ profileId: entry.directory, directory: entry.directory, userDataDir: entry.userDataDir,
+      ...(entry.name ? { name: entry.name } : {}), browserConnected: false, nativeExecutorConfigured: false,
+      restartScope: 'browser', fileUpdateScope: 'extension', discovered: true }));
+}

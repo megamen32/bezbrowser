@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import fs from 'node:fs/promises';
+import { isAbsolute, join as joinPath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError, fail } from './leases.mjs';
 import { extensionIdFromKey, parseExtensionSource } from './extension-sources.mjs';
 import { profileReceipt, resolveProfileTargets } from './extension-fast.mjs';
 import { reloadOwnExtension, cleanupReloadTab } from './self-reload.mjs';
 import * as updatePolicy from './extension-manager-policy.mjs';
+import { discoveredProfileEntries } from './extension-manager-policy.mjs';
 import manifest from '../extension/manifest.json' with { type: 'json' };
 
 const bridgeExtensionId = extensionIdFromKey(manifest.key);
@@ -239,6 +241,22 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       })),
       localServerRequired: false,
     };
+  }
+  // Effect: a fresh read of Chrome's Local State on the browser host. The list tool
+  // must see profiles created after the executor registered; when this process runs
+  // away from the browser host the read fails and the list degrades to configured only.
+  async function readDiscoveredProfiles(userDataDir) {
+    try {
+      const localState = JSON.parse(await fs.readFile(joinPath(userDataDir, 'Local State'), 'utf8'));
+      return Object.entries(localState.profile?.info_cache ?? {}).map(([directory, info]) => ({ directory,
+        userDataDir, ...(info && typeof info.name === 'string' && info.name ? { name: info.name } : {}) }));
+    } catch { return []; }
+  }
+  async function inventory() {
+    const base = descriptors();
+    const discovered = (await Promise.all([...new Set(configured.map(profile => profile.userDataDir))]
+      .map(root => readDiscoveredProfiles(root)))).flat();
+    return { ...base, profiles: [...base.profiles, ...discoveredProfileEntries({ discovered, configured })] };
   }
   const requestFor = (profile, action, requestId, extras = {}) => ({
     version: 1, action, requestId, profile: nativeProfile(profile),
@@ -700,6 +718,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       ...updatePolicy.nativeFilePayload(fromFiles, context.fileScope ?? [profile.directory], args.extensionId, profile.browserId, bridgeExtensionId),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
+      ...(args.confirmRestart !== undefined ? { confirmRestart: args.confirmRestart === true } : {}),
       ...(profile.browserId ? { browserConnected: Boolean(connected(profile.browserId)) } : {}),
       ...(args.lifecycle ? { lifecycle: args.lifecycle } : {}),
       ...(args.updateMode ? { updateMode: args.updateMode } : {}),
@@ -824,7 +843,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     try { return await response.promise; }
     finally { if (flights.get(flightKey) === entry) flights.delete(flightKey); }
   }
-  return { call, descriptors, affected, select,
+  return { call, descriptors, inventory, affected, select,
     async close() {
       closing = true;
       recoveryAbort.abort();

@@ -112,7 +112,7 @@ export const definitions = [
   tool('browser_cdp', 'Send a CDP method supported by Chrome debugger to the owned tab or its flat child session. Chrome determines supported domains.', tabSchema({
     method: { type: 'string' }, params: { type: 'object', additionalProperties: true }, sessionId: { type: 'string' },
   }, ['method'])),
-  tool('browser_extensions', 'Manage extensions with per-profile receipts. install loads an unpacked folder, ZIP or CRX through the open Chrome on macOS and Linux X11, and a Web Store extension on macOS: no restart, tabs stay, agents\' tab leases do not block it, Developer mode is switched on by itself; profile:"*" takes every profile. Never ask the owner to drag folders. If macOS withholds a permission, the error names the exact program and switch. ' + extensionUpdateHint, schema({
+  tool('browser_extensions', 'Manage extensions with per-profile receipts. install loads an unpacked folder, ZIP or CRX through the open Chrome on macOS and Linux X11, and a Web Store extension on macOS: no restart, tabs stay, agents\' tab leases do not block it, Developer mode is switched on by itself; profile:"*" takes every profile. Never ask the owner to drag folders. If macOS withholds a permission, the error names the exact program and switch. A restart that would close other profiles of the same user-data directory requires confirmRestart:true. ' + extensionUpdateHint, schema({
     ...browserProperty, profile: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }], description: 'Profile name, directory, profileId, browserId, * or an array of selectors.' },
     profileId: { type: 'string', description: 'Exact native profile ID from browser_profiles, including offline profiles.' },
     action: { type: 'string', enum: ['list','get','enable','disable','uninstall','install','update','reload','connect','bootstrap','status','fleet_update'] },
@@ -128,6 +128,8 @@ export const definitions = [
     recoverStale: { type: 'boolean', default: false, description: 'For status, recover an owner-dead pre-mutation native receipt after checking its durable phase and lock.' },
     timeoutMs: { type: 'integer', minimum: 1, description: 'Waiting deadline. A native mutation already accepted continues independently of request cancellation.' },
     lifecycle: { type: 'string', enum: ['restart', 'ui'], description: 'Omit it. restart closes and reopens the whole browser; Chrome 159 and later refuses such an install in its default data directory.' },
+    confirmRestart: { type: 'boolean', default: false,
+      description: 'Confirm a restart-lifecycle mutation may close the whole shared browser process, including the open windows of every other Chrome profile of the same user-data directory. Without it such a mutation is refused.' },
   }, ['action'])),
   tool('browser_profiles', 'List native profile bindings and connected browsers. An optional native executor is required only for install/update/reload; direct remote WSS browser control remains independent. probe verifies the configured physical host, user and profile.', schema({
     ...browserProperty, profileId: { type: 'string' },

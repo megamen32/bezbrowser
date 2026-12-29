@@ -477,7 +477,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
       const result = store.commandGet(args.commandId, caller(context)); delete result.principal; delete result.requestHash; return result;
     }
     if (name === 'browser_profiles') {
-      if ((args.action || 'list') === 'list') return extensions.descriptors();
+      if ((args.action || 'list') === 'list') return extensions.inventory();
       if (args.action === 'probe') return extensions.call('probe', args, context);
       fail('INVALID_ACTION', 'Unsupported profile action.');
     }

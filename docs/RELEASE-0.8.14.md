@@ -19,9 +19,12 @@
   the ID from the folder, so the new folder is a second extension.
 - Tab leases of other agents do not block an install that does not restart the browser.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
+- `browser_profiles action:"list"` shows Chrome profiles created after BezBrowser was set up.
 
-A restart happens only with an explicit `lifecycle:"restart"`. Not supported yet: Web Store installs on Linux without a
-restart, and any native install on Windows.
+An install restarts Chrome only with an explicit `lifecycle:"restart"`. A restart that would also close other profiles of
+the same user-data directory is refused with `RESTART_CONFIRMATION_REQUIRED` unless `confirmRestart:true` is given.
+
+Not supported yet: Web Store installs on Linux without a restart, and any native install on Windows.
 
 Reliability: CI installs an extension in a real Chrome with a throwaway profile, on macOS in English and Russian and on
 Linux X11, and checks that the other tabs are still open.

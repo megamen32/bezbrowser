@@ -13,6 +13,7 @@ import { validateTemplate, FORMAT } from '../scripts/install-native-profile-temp
 
 import { promoteExtensionFiles } from '../scripts/lib/extension-file-update.mjs';
 import { prepareExtensionSource, extensionIdFromKey, extensionIdFromPath } from '../src/extension-sources.mjs';
+import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 
 const workerScript = fileURLToPath(new URL('../scripts/extension-worker.mjs', import.meta.url));
 const id = 'abcdefghijklmnopabcdefghijklmnop';
@@ -739,4 +740,45 @@ test('an update with Developer mode off stops before any file is written, on the
   assert.equal(result.error?.code, 'DEVELOPER_MODE_OFF', JSON.stringify(result));
   assert.equal(result.error.details.actionMayHaveOccurred, false);
   assert.equal(await fs.readFile(path.join(target, 'worker.js'), 'utf8'), 'const generation = 1;');
+});
+
+test('a restart-lifecycle mutation never closes a shared browser without confirmRestart', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const bridgeExtensionId = extensionIdFromKey(bridgeManifest.key);
+  // A sibling profile of the same user-data directory, exactly as Chrome records it in Local State.
+  const localState = JSON.parse(await fs.readFile(path.join(f.profile.userDataDir, 'Local State'), 'utf8'));
+  await fs.mkdir(path.join(f.profile.userDataDir, 'Profile 2'));
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Local State'), JSON.stringify({ ...localState,
+    profile: { ...localState.profile, info_cache: { Default: { name: 'Default' }, 'Profile 2': { name: 'Work 2' } } } }));
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Preferences'), JSON.stringify({ extensions: { settings: {
+    [bridgeExtensionId]: { location: 1, creation_flags: 0, path: path.join(f.root, 'extension'),
+      manifest: { name: 'Bezbrowser Bridge', version: '0.8.0' }, enabled: true, persistent: true } } } }));
+  const alive = async pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // The fixture browser keeps ps's command column anchored at the executable path
+  // (exec -a "$0"), exactly how a real Chrome process appears to the process scan.
+  await fs.writeFile(f.profile.executable,
+    '#!/bin/bash\nif [ "$1" = "--version" ]; then printf "Google Chrome 157.0.0.0\\n"; exit 0; fi\n'
+    + 'exec -a "$0" bash -c \'trap "exit 0" INT TERM; while :; do sleep 3600 & wait $!; done\' keeper "$@"\n', { mode: 0o700 });
+  const keeperPids = [];
+  t.after(() => { for (const pid of [...keeperPids]) { try { process.kill(pid, 'SIGKILL'); } catch {} } });
+  const fake = spawn(f.profile.executable, ['--user-data-dir=' + f.profile.userDataDir, '--keep-alive'], { stdio: 'ignore' });
+  t.after(() => { try { fake.kill('SIGKILL'); } catch {} });
+  await delay(100);
+  assert.ok(await alive(fake.pid));
+  const refused = await runExtensionWorker({ ...f.request, action: 'reload', requestId: 'shared-guard', extensionId: bridgeExtensionId });
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.equal(refused.error.code, 'RESTART_CONFIRMATION_REQUIRED');
+  assert.ok(refused.error.message.includes('Profile 2'));
+  assert.ok(await alive(fake.pid), 'the shared browser must survive a refused restart');
+  const refusedJournal = await fs.readFile(refused.error.details.journalPath, 'utf8').then(JSON.parse);
+  assert.ok(!refusedJournal.shutdownStarted, 'a refused restart must not issue any browser shutdown');
+  // Explicit confirmation proceeds past the guard and runs the real restart lifecycle.
+  const confirmed = await runExtensionWorker({ ...f.request, action: 'reload', requestId: 'shared-guard-confirmed',
+    extensionId: bridgeExtensionId, confirmRestart: true });
+  assert.notEqual(confirmed.error?.code, 'RESTART_CONFIRMATION_REQUIRED', JSON.stringify(confirmed));
+  assert.equal(confirmed.ok, true, JSON.stringify(confirmed));
+  assert.equal(confirmed.result.reloadScope, 'browser');
+  assert.ok(!await alive(fake.pid), 'the confirmed restart closed the originally running browser');
+  keeperPids.push(...(confirmed.result.persistenceEvidence?.browserPids ?? []));
+  assert.ok(keeperPids.length > 0, 'the restart lifecycle relaunched the browser');
 });
