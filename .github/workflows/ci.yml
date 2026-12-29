@@ -63,6 +63,14 @@ jobs:
             log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -12
             exit 1
           }
+      - name: Keep the picture of the screen
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-screen
+          path: ${{ runner.temp }}/failed.png
+          if-no-files-found: ignore
+          retention-days: 3
 
   linux-native-step:
     runs-on: ubuntu-24.04

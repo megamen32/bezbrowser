@@ -33,7 +33,7 @@ async function unpacked(root, name, key, version = '1.0.0') {
 }
 
 for (const language of ['en', 'ru']) {
-  test('an extension is installed in the open Chrome, language ' + language, { skip, timeout: 240000 }, async () => {
+  test('an extension is installed in the open Chrome, language ' + language, { skip, timeout: 300000 }, async () => {
     const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bezbrowser install-'));
     const userDataDir = path.join(root, 'user data');
     const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
@@ -41,11 +41,12 @@ for (const language of ['en', 'ru']) {
     const page = path.join(root, 'kept.html');
     await fs.writeFile(page, '<title>kept</title>');
     const chrome = spawn(executable, ['--user-data-dir=' + userDataDir, '--profile-directory=Default',
-      '--no-first-run', '--no-default-browser-check', '--lang=' + language, '-AppleLanguages', '(' + language + ')', page], { stdio: 'ignore' });
+      '--no-first-run', '--no-default-browser-check', '--lang=' + language, '-AppleLanguages', '(' + language + ')', '-ApplePersistenceIgnoreState', 'YES', page], { stdio: 'ignore' });
     const previousChild = process.env.BEZBROWSER_WORKER_GUI_CHILD;
     process.env.BEZBROWSER_WORKER_GUI_CHILD = '1';
     try {
-      assert(await until(() => fs.access(path.join(userDataDir, 'Default', 'Preferences')).then(() => true, () => false), 30000), 'Chrome made no profile');
+      assert(await until(() => fs.access(path.join(userDataDir, 'Default', 'Preferences')).then(() => true, () => false), 60000),
+        'Chrome made no profile, exit code ' + chrome.exitCode + ', signal ' + chrome.signalCode);
       assert(await until(() => { try { return urls().includes('kept.html'); } catch { return false; } }, 40000), 'Chrome opened no window');
       const install = async (source, requestId) => {
         const started = Date.now();
@@ -74,7 +75,12 @@ for (const language of ['en', 'ru']) {
       assert(!left.includes('chrome://'), left);
     } finally {
       if (previousChild === undefined) delete process.env.BEZBROWSER_WORKER_GUI_CHILD; else process.env.BEZBROWSER_WORKER_GUI_CHILD = previousChild;
-      if (chrome.exitCode === null) { chrome.kill(); await Promise.race([once(chrome, 'exit'), delay(10000)]); }
+      if (chrome.exitCode === null) {
+        const exited = once(chrome, 'exit');
+        chrome.kill();
+        // A Chrome that is still closing would hold up the start of the next one.
+        if (!await Promise.race([exited, delay(15000)])) { chrome.kill('SIGKILL'); await exited; }
+      }
       await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
     }
   });
