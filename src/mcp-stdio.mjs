@@ -2,6 +2,9 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+/** Pure: the call that only listens, for up to 25 s. */
+export const isChatWait = params => params?.name === 'browser_chat' && params.arguments?.action === 'wait';
+
 export const MAX_STDIO_FRAME_BYTES = 64 * 1024 * 1024;
 const MAX_PENDING = 1024;
 
@@ -197,8 +200,9 @@ export async function runStdio({ url, token, clientId = randomUUID(), sessionId 
         }
         // Tool calls piped on one stdin run in the order they were written, so a
         // claim, type and key sequence behaves like a script. Other requests
-        // (cancellation, task polling) are never queued behind a tool call.
-        const job = message.method === 'tools/call'
+        // (cancellation, task polling) are never queued behind a tool call, and
+        // no tool call waits behind the long wait for a person's chat message.
+        const job = message.method === 'tools/call' && !isChatWait(message.params)
           ? (toolChain = toolChain.then(() => forward(message), () => forward(message)))
           : forward(message);
         jobs.add(job);

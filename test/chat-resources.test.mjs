@@ -11,6 +11,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { startServer } from '../src/server.mjs';
 import { boundedSubscriptionResponse } from '../src/mcp-subscriptions.mjs';
+import { pendingChats } from '../src/chat-resources.mjs';
 import { createChatStore } from '../extension/user-interface.js';
 import { createExecutor } from '../extension/executor.js';
 import { mockChrome } from './extension-fixtures.mjs';
@@ -366,4 +367,37 @@ test('real chat store and executor push through authenticated WS, then MCP claim
   assert.equal(state.threads[1].messages.filter(message => message.role === 'assistant').length, 1);
   assert.equal(f.server.tasks.list('owner/client:resources-test').tasks.length, 0, 'Queue operations must not fill the task ledger');
   stream.controller.abort(); await stream.reader.cancel().catch(() => {});
+});
+
+test('the pending requests of several browsers come oldest first, each with its browser', () => {
+  const row = (messageId, createdAt) => ({ messageId, createdAt });
+  assert.deepEqual(pendingChats([{ browserId: 'a', requests: [row('m2', 2)] }, null, { browserId: 'b', requests: [row('m1', 1), row('m3', 3)] }])
+    .map(item => [item.browserId, item.messageId]), [['b', 'm1'], ['a', 'm2'], ['b', 'm3']]);
+});
+
+test('browser_chat wait answers when a person writes in any browser, and does not poll meanwhile', async t => {
+  const f = await fixture(t), quiet = await f.connect(), busy = await f.connect('other-browser');
+  const wait = waitMs => f.rpc('tools/call', { name: 'browser_chat', arguments: { action: 'wait', waitMs } });
+  assert.deepEqual((await wait(50)).result.structuredContent.requests, []);
+  f.commands.length = 0;
+  const waiting = wait(20000);
+  while (f.commands.length < 2) await new Promise(resolve => setTimeout(resolve, 5));
+  // Other calls of the same client go on while it waits.
+  assert.equal((await bounded(f.rpc('tools/call', { name: 'browser_status', arguments: {} }))).result.structuredContent.browsers.length, 2);
+  assert.equal(f.commands.length, 2);
+  busy.state.requests = [{ messageId: 'message-1', conversationId, tabId: 7, status: 'pending', createdAt: 123 }];
+  busy.state.pending = busy.state.total = 1; busy.state.revision++;
+  busy.event();
+  const got = (await bounded(waiting)).result.structuredContent.requests;
+  assert.deepEqual(got, [{ browserId: 'other-browser', messageId: 'message-1', conversationId, tabId: 7, status: 'pending', createdAt: 123 }]);
+  assert.equal(quiet.state.pending, 0);
+});
+
+test('over stdio other tool calls do not queue behind the wait', async t => {
+  const f = await fixture(t), browser = await f.connect(), client = await f.client({ stdio: true });
+  const waiting = client.callTool({ name: 'browser_chat', arguments: { action: 'wait', waitMs: 20000 } });
+  assert.notEqual((await bounded(client.callTool({ name: 'browser_status', arguments: {} }), 'Tool blocked by the wait')).isError, true);
+  browser.state.requests = [{ messageId: 'message-1', conversationId, tabId: 7, status: 'pending', createdAt: 123 }];
+  browser.state.pending = browser.state.total = 1; browser.state.revision++; browser.event();
+  assert.equal((await bounded(waiting)).structuredContent.requests[0].messageId, 'message-1');
 });

@@ -141,6 +141,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
   // It is never restored against potentially reused Chrome tab IDs after restart.
   const sessionTabs = new Map();
   const scripts = new PageScriptStore(stateDir);
+  const resources = createChatResources({ bridge, requestTimeoutMs });
   const accounts = createAccountTools({ bridge, stateDir, requestTimeoutMs });
   const delivered = new Map(); const ackWaiters = new Set();
   const leaseLive = scope => store.byLeaseId(scope.leaseId)?.tab_id === scope.tabId;
@@ -492,6 +493,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
         args.browserId = profile.browserId;
       }
     }
+    if (name === 'browser_chat' && args.action === 'wait') return resources.waitPending({ principal: caller(context), waitMs: args.waitMs, signal: context.signal });
     const connection = bridge.resolve(args.browserId);
     await reconciliation.get(connection.browserId);
     if (bridge.resolve(connection.browserId) !== connection) fail('BROWSER_RECONNECTED', 'Browser reconnected during lease reconciliation.');
@@ -726,7 +728,7 @@ export function createBrowserService({ stateDir, deviceKey, requestTimeoutMs = 6
     return result;
   }
 
-  return { bridge, store, scripts, extensions, resources: createChatResources({bridge,requestTimeoutMs}), toolDefinitions: () => definitions, callTool,
+  return { bridge, store, scripts, extensions, resources, toolDefinitions: () => definitions, callTool,
     accounts: { purge: () => accounts.purge() },
     async close() { await extensions.close(); await bridge.close(); scripts.close(); store.close(); } };
 }
