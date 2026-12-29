@@ -84,7 +84,7 @@ async function nativeStep(mode, handle, binding, extensionId, directory, expecte
     binding.profilePath, directory, extensionId, handle.check,
     expectedUrl ?? (mode === 'profile' ? handle.check : 'chrome://extensions/?id=' + extensionId), extensionName ?? '-', binding.executable];
   let stdout, stderr;
-  try { ({ stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 60000, maxBuffer: 1024 * 1024 })); }
+  try { ({ stdout, stderr } = await execute('/usr/bin/swift', args, { timeout: 90000, maxBuffer: 1024 * 1024 })); }
   catch (error) { ({ stdout, stderr } = { stdout: '', stderr: '', ...error }); }
   const outcome = nativeStepOutcome({ mode, stdout, stderr, program: process.execPath });
   if (outcome.ok) return outcome.result;

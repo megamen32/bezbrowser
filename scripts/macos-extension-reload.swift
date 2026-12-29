@@ -4,6 +4,11 @@ import ApplicationServices
 // Inspect only the web area of the owned Chrome tab. Never inspect another
 // window's page, click toolbar controls, or enable accessibility permissions.
 var restoreAccessibility: (() -> Void)?
+let started = Date()
+// The caller reads the last line when the step is stopped before it could answer.
+func note(_ stage: String) {
+    FileHandle.standardError.write(Data(String(format: "%.1f s: %@\n", Date().timeIntervalSince(started), stage).utf8))
+}
 func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -> Never {
     restoreAccessibility?()
     let receipt: [String: Any] = ["status": status, "reason": reason, "dispatched": dispatched]
@@ -136,9 +141,11 @@ func collect() -> Evidence {
     return e
 }
 
+// A file list can hold thousands of elements and none of the panel's controls.
+let lists = Set(["AXWebArea", "AXBrowser", "AXOutline", "AXTable", "AXList", "AXGrid"])
 func descendant(_ root: AXUIElement, _ depth: Int = 0, where match: (AXUIElement) -> Bool) -> AXUIElement? {
     if match(root) { return root }
-    if depth > 12 || (attr(root, "AXRole") as? String) == "AXWebArea" { return nil }
+    if depth > 12 || lists.contains(attr(root, "AXRole") as? String ?? "") { return nil }
     for child in attr(root, "AXChildren") as? [AXUIElement] ?? [] {
         if let found = descendant(child, depth + 1, where: match) { return found }
     }
@@ -146,8 +153,13 @@ func descendant(_ root: AXUIElement, _ depth: Int = 0, where match: (AXUIElement
 }
 // AppKit names the parts of its folder panel the same way in every language.
 func panelPart(_ identifier: String) -> AXUIElement? {
+    func named(_ name: String) -> (AXUIElement) -> Bool { { (attr($0, "AXIdentifier") as? String) == name } }
     for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
-        if let found = descendant(window, where: { (attr($0, "AXIdentifier") as? String) == identifier }) { return found }
+        // The panel is a sheet of the browser window, or a window of its own.
+        let sheets = (attr(window, "AXChildren") as? [AXUIElement] ?? []).filter { (attr($0, "AXRole") as? String) == "AXSheet" }
+        for panel in named("open-panel")(window) ? [window] : sheets {
+            if let found = descendant(panel, where: named(identifier)) { return found }
+        }
     }
     return nil
 }
@@ -187,24 +199,29 @@ func panelFailure(_ reason: String) -> Never {
     finish("unavailable", reason)
 }
 func chooseDirectory() {
-    guard waitFor(6, { panelPart("OKButton") }) != nil else {
+    note("waiting for the folder panel")
+    guard waitFor(10, { panelPart("OKButton") }) != nil else {
         finish("unavailable", "Chrome did not open the folder panel of Load unpacked.")
     }
+    note("opening the path field of the folder panel")
     var field: AXUIElement?
     for _ in 0..<3 where field == nil {
         guard panelKey(5, [.maskCommand, .maskShift]) else { panelFailure("Another program came in front of the folder panel.") } // Go to Folder
         field = waitFor(2) { panelPart("PathTextField") }
     }
     guard let field else { panelFailure("The folder panel did not open its path field.") }
+    note("setting the path")
     AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, directory as CFString)
     guard waitFor(1, { (attr(field, "AXValue") as? String) == directory ? true : nil }) != nil else {
         panelFailure("The folder panel did not accept the extension directory.")
     }
+    note("going to the folder")
     for _ in 0..<3 where panelPart("PathTextField") != nil {
         guard panelKey(36) else { panelFailure("Another program came in front of the folder panel.") }
         _ = waitFor(1.5) { panelPart("PathTextField") == nil ? true : nil }
     }
     guard panelPart("PathTextField") == nil else { panelFailure("The folder panel did not go to the extension directory.") }
+    note("comparing the folder the panel shows")
     // The location menu of the panel names the folder that would be chosen.
     let names = Set([(directory as NSString).lastPathComponent, FileManager.default.displayName(atPath: directory)])
     var shown = "nothing"
@@ -220,6 +237,7 @@ func chooseDirectory() {
         return button
     }
     guard let ready else { panelFailure("The folder panel shows \(shown) in place of the extension directory.") }
+    note("confirming the folder")
     press(ready, "Chrome's folder panel did not confirm the extension directory.")
     guard waitFor(6, { panelPart("OKButton") == nil ? true : nil }) != nil else {
         finish("unknown", "Chrome's folder panel stayed open after the extension directory was chosen.", dispatched: true)
@@ -269,6 +287,7 @@ while Date() < deadline {
         if let button = before.load.first {
             press(button, "Chrome could not open Load unpacked.")
             chooseDirectory()
+            note("reading the page for a refusal")
             // The caller reads the registration from the profile. Here only a refusal is recognised.
             if !before.failed, waitFor(1.5, { collect().failed ? true : nil }) != nil {
                 finish("failed", "Chrome refused to load the unpacked extension.", dispatched: true)
