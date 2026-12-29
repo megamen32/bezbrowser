@@ -29,7 +29,8 @@ export function controlToolDefinitions({tool, tabSchema, schema, browserProperty
       label:{type:'string',maxLength:200},submit:{type:'boolean',default:false},
     },['action'])),
     { ...tool('browser_chat', 'Read, claim or answer sidepanel requests. Subscribe to the chat inbox resource for changes. Use includeContent:false on poll/claim and get for bounded content chunks. Short synchronous operations; no Tasks capability needed. Ownership comes from the authenticated server.', profile({
-      action:{type:'string',enum:['poll','claim','get','reply','cancel'],default:'poll'},
+      action:{type:'string',enum:['poll','wait','claim','get','reply','cancel'],default:'poll',description:'wait: answers once a request is pending in any connected browser, with metadata only; needs no browserId.'},
+      waitMs:{type:'integer',minimum:0,maximum:25000,default:25000,description:'How long wait may last; an empty list then.'},
       messageId:{type:'string',minLength:1,maxLength:128},text:{type:'string',maxLength:50000},tabId:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100,default:20},
       includeContent:{type:'boolean',default:true,description:'False returns bounded request metadata on poll/claim. Legacy default includes text/context.'},
       offset:{type:'integer',minimum:0,description:'Byte offset for get; assemble decoded base64 bytes before UTF-8/JSON decoding.'},
