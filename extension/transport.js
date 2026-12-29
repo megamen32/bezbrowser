@@ -3,6 +3,7 @@ import { PROTOCOL, RECONNECT_ALARM, ExecutorError, normalizeConfig,
 import { createExecutor, RUNTIME_CODE_VERSION } from './executor.js';
 import { createPageScripts } from './page-scripts.js';
 import { tabTools } from './tab-tools.js';
+import { judgeLease } from './lease-judge.js';
 
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used.
  *  One socket per configured bridge URL; every bridge authenticates independently. */
@@ -26,6 +27,7 @@ export function createTransport({
   const contexts = new Map(); // url -> live context
   const retries = new Map(); // url -> { failures, timer }; backoff survives context replacement
   const errors = new Map(); // url -> last error of that bridge
+  const leases = new Map();
   let lastError;
   let desired = false;
   let state = 'stopped';
@@ -107,6 +109,7 @@ export function createTransport({
   function endContext(context) {
     if (context.closed) return;
     context.closed = true;
+    for (const [key, lease] of leases) if (lease.serverUrl === context.url) leases.delete(key);
     executor.disconnect(context.connection);
     if (context.handshakeTimer !== undefined) clearTimeout(context.handshakeTimer);
     if (context.heartbeatTimer !== undefined) clearInterval(context.heartbeatTimer);
@@ -244,7 +247,16 @@ export function createTransport({
     }
     if (message.type === 'lease') {
       if (message.epoch !== context.epoch) return;
-      executor.updateLease(context.connection, message.lease, message.sessionGroup);
+      const lease = { ...message.lease, serverUrl: context.url, purpose: message.lease?.purpose ?? message.lease?.owner };
+      const decision = judgeLease({ leases: [...leases.values()], candidate: lease, now: now() });
+      if (!decision.allowed) {
+        context.rejectedLeases ??= new Map();
+        context.rejectedLeases.set(lease.tabId, decision.holder);
+        return;
+      }
+      const key = `${context.url}:${lease.tabId}`;
+      if (lease.expiresAt > now()) leases.set(key, lease); else leases.delete(key);
+      executor.updateLease(context.connection, lease, message.sessionGroup);
       return;
     }
     if (message.type === 'cancel') {
@@ -255,6 +267,13 @@ export function createTransport({
     }
     if (message.type !== 'command') return protocolError(context);
     if (typeof message.id !== 'string' || !message.id) return protocolError(context);
+    const rejected = context.rejectedLeases?.get(message.lease?.tabId);
+    if (rejected) {
+      send(context, { type: 'result', id: message.id, epoch: message.epoch,
+        error: { code: 'TAB_LEASED', message: 'This tab is leased by another server.',
+          details: { holder: rejected.owner, purpose: rejected.purpose } } });
+      return;
+    }
     if (context.seen.has(message.id)) {
       send(context, { type: 'result', id: message.id, epoch: message.epoch,
         error: { code: 'DUPLICATE_COMMAND', message: 'This command id was already received on this connection.' } });

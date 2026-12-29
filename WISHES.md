@@ -29,3 +29,8 @@
 Формат: `- ГГГГ-ММ-ДД · кто предложил · что и зачем`.
 
 - 2026-12-27 · Claude Opus 5.6 · При обновлении распакованной копии старше 0.6.0 сохранять прежний `key` в манифесте: в новых версиях он другой, и Chrome считает их разными расширениями.
+
+## Bridges at the same time
+
+Keep every configured BezBrowser bridge connected together. The extension must
+judge tab leases across bridges and preserve one-address configurations.
