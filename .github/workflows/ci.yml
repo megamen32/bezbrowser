@@ -40,14 +40,14 @@ jobs:
           BEZBROWSER_MACOS_UI: '1'
         run: |
           mkdir -p "$RUNNER_TEMP/shots"
-          ( n=100; while true; do screencapture -x -t jpg "$RUNNER_TEMP/shots/$n.jpg"; n=$((n+1)); sleep 6; done ) >/dev/null 2>&1 &
+          ( n=100; while true; do screencapture -x -t jpg "$RUNNER_TEMP/shots/$n.jpg"; n=$((n+1)); sleep 4; done ) >/dev/null 2>&1 &
           SHOTS=$!
           node --test --test-name-pattern='language en' test/macos-install-chrome.test.mjs || {
             kill $SHOTS
-            for f in "$RUNNER_TEMP"/shots/*.jpg; do sips -Z 800 -s formatOptions 35 "$f" >/dev/null; echo "SHOT $(basename $f) $(stat -f %Sm -t %T $f) $(base64 -i "$f" | tr -d '\n')"; done
+            for f in $(ls "$RUNNER_TEMP"/shots/*.jpg | tail -7); do sips -Z 800 -s formatOptions 35 "$f" >/dev/null; echo "SHOT $(basename $f) $(stat -f %Sm -t %T $f) $(base64 -i "$f" | tr -d '\n')"; done
             screencapture -x "$RUNNER_TEMP/failed.png" && sips -Z 1000 "$RUNNER_TEMP/failed.png" >/dev/null || true
             echo 'Permission requests seen by macOS:'
-            log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -12
+            log show --last 3m --style compact --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "AUTHREQ"' | grep -E 'swift|osascript|PROMPT' | cut -c1-900 | tail -1
             exit 1
           }
 

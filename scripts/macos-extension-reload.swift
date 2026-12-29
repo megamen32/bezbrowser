@@ -98,6 +98,7 @@ func isTarget(_ text: String) -> Bool {
     return normalized == extensionId.lowercased() || (extensionName != nil && normalized == extensionName!.lowercased())
 }
 
+var dump = Set<String>()
 func collect() -> Evidence {
     var e = Evidence(), seen = 0
     func visit(_ el: AXUIElement, _ depth: Int, _ insideWebArea: Bool, _ insideTarget: Bool) {
@@ -112,6 +113,7 @@ func collect() -> Evidence {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             target = target || text.contains(where: isTarget)
             if web && !text.isEmpty { textsSeen += 1 }
+            if role == "AXLink" || role == "AXButton" { dump.insert(role + ":" + text.joined(separator: "|")) }
             if mode == "profile" {
                 if text.contains(absPath) { e.path = true }
             } else {
@@ -333,4 +335,4 @@ while Date() < deadline {
 }
 finish("unavailable", !pageWasActive ? "The temporary Chrome tab did not stay in front."
     : textsSeen == 0 ? "Chrome did not describe the page to assistive programs."
-    : "Chrome did not show the expected \(mode == "profile" ? "profile path" : mode == "install" ? "Load unpacked button" : "extension control" + lastSeen).")
+    : "Chrome did not show the expected \(mode == "profile" ? "profile path" : mode == "install" ? "Load unpacked button" : "extension control" + lastSeen + dump.sorted().joined(separator: "; ")).")
