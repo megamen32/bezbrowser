@@ -6,7 +6,7 @@
 - The macOS permission no longer comes and goes. The native step was started as `/usr/bin/swift`, one of dozens of hard
   links to the same Xcode shim, and macOS compared the permission with whichever name it picked. It now runs as a child
   of the worker, so one program is checked: the Node binary BezBrowser runs on.
-- A missing permission fails with `MACOS_PERMISSION_REQUIRED` before Chrome is touched and names the program and the
+- A missing permission fails with `MACOS_PERMISSION_REQUIRED` before any extension is changed and names the program and the
   switch. No message tells a person to load folders by hand any more.
 - The folder is set in the panel itself, so a Russian keyboard layout does not matter. The two keys it still needs are sent
   only right after a check that this Chrome and its panel are in front. The panel is found by AppKit identifiers, not by its language, and the folder it shows is compared
