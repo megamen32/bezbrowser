@@ -8,6 +8,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runExtensionWorker } from '../scripts/extension-worker.mjs';
+import { withMacExtensionReload } from '../scripts/extension-worker-macos-reload.mjs';
 
 // Installs through the real chrome://extensions page and the real folder panel of a throwaway Chrome.
 // It takes the keyboard focus and needs to be the only Chrome on the machine.
@@ -62,6 +63,11 @@ for (const language of ['en', 'ru']) {
       const moved = await install(second, 'other-folder');
       assert.equal(moved.extensionId, installed.extensionId);
       assert.equal(moved.path, second);
+      await fs.writeFile(path.join(second, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Install fixture', version: '1.1.0', key }));
+      const binding = { identity: { platform: 'darwin', browser: 'chrome', directory: 'Default' }, executable,
+        browser: { executable }, userDataDir, profilePath: path.join(userDataDir, 'Default') };
+      const reload = await withMacExtensionReload(binding, installed.extensionId, second, press => press(), undefined, 'Install fixture');
+      assert.equal(reload.reloadScope, 'extension');
       assert.equal(chrome.exitCode, null);
       const left = urls();
       assert(left.includes('kept.html'), left);

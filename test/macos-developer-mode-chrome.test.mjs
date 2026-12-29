@@ -45,7 +45,7 @@ test('Developer mode is switched on in a real Chrome', { skip, timeout: 150000 }
   const userDataDir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bezbrowser-devmode-'));
   const profilePath = path.join(userDataDir, 'Default');
   const chrome = spawn(executable, ['--user-data-dir=' + userDataDir, '--profile-directory=Default',
-    '--no-first-run', '--no-default-browser-check', '--force-renderer-accessibility', 'about:blank'], { stdio: 'ignore' });
+    '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: 'ignore' });
   try {
     assert(await until(() => fs.access(path.join(profilePath, 'Preferences')).then(() => true, () => false), 30000),
       'Chrome did not create its profile');

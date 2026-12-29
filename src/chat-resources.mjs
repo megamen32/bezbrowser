@@ -43,6 +43,11 @@ export function projectChatInbox(value, browserId) {
   return result;
 }
 
+/** Pure: the pending requests of several inboxes, oldest first, each with its browser. */
+export const pendingChats = inboxes => inboxes.filter(Boolean)
+  .flatMap(({ browserId, requests }) => requests.map(request => ({ browserId, ...request })))
+  .sort((a, b) => a.createdAt - b.createdAt);
+
 /** No queue cache, sampling loop or independent credential store. The browser
  * owns the durable state; an offline browser is an error, never an empty inbox. */
 export function createChatResources({ bridge, requestTimeoutMs = 60000 }) {
@@ -76,6 +81,30 @@ export function createChatResources({ bridge, requestTimeoutMs = 60000 }) {
         throw new ProtocolError(-32603, error.message ?? 'Cannot read browser chat inbox',
           { code: error.code ?? 'CHAT_READ_FAILED', browserId });
       }
+    },
+    /** Answers as soon as a person has written in any connected browser; an empty list after waitMs.
+     * Listens before it reads, so a message written in between is not missed. */
+    async waitPending({ principal = 'owner', waitMs = 25000, signal } = {}) {
+      let changed = true, wake = () => {};
+      const stop = this.subscribe(() => { changed = true; wake(); });
+      const aborted = () => wake();
+      signal?.addEventListener('abort', aborted, { once: true });
+      const deadline = Date.now() + waitMs;
+      try {
+        for (;;) {
+          changed = false;
+          const inboxes = await Promise.all(bridge.list().filter(item => ID.test(item.browserId)).map(({ browserId }) =>
+            bridge.command({ browserId, operation: 'chat.inbox', args: { agentId: principal }, principal, signal,
+              timeoutMs: Math.min(requestTimeoutMs, 5000), recordReceipt: false })
+              .then(value => projectChatInbox(value, browserId)).catch(() => null)));
+          const requests = pendingChats(inboxes), left = deadline - Date.now();
+          if (requests.length || left <= 0 || signal?.aborted) return { requests };
+          if (!changed) await new Promise(resolve => {
+            const timer = setTimeout(resolve, left);
+            wake = () => { clearTimeout(timer); resolve(); };
+          });
+        }
+      } finally { stop(); signal?.removeEventListener('abort', aborted); }
     },
     subscribe(listener) {
       const connection = value => {
