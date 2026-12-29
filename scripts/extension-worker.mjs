@@ -729,7 +729,7 @@ async function installFast(request, binding, locations, journal, save, previous,
     own: prepared.extensionId === bridgeExtensionId });
   if (existing.action === 'keep')
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
-      extensionId: previous.extensionId, version: previous.version, enabled: previous.enabled, path: previous.path,
+      extensionId: previous.extensionId, version: previous.version, loadedVersion: previous.loadedVersion ?? null, enabled: previous.enabled, path: previous.path,
       ...(existing.message ? { message: existing.message } : {}),
       persistent: previous.persistent, installType: previous.installType, idempotentNoop: true, journalPath: locations.journalPath };
   if (existing.action === 'stop') throw fail(existing.code, existing.message, { extensionId: prepared.extensionId, next_action: existing.next_action, dispatched: false });
