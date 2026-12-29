@@ -143,8 +143,8 @@ test('an install keeps, moves or refuses an extension that is already registered
   assert.equal(plan({ previous: edited, version: '2.0.0' }).next_action, 'update');
   assert.equal(plan({ previous: edited, version: '2.0.0', managed: true, samePath: false }).action, 'load');
   assert.equal(plan({ previous: edited, managed: true, samePath: false }).action, 'load');
-  assert.deepEqual(plan({ previous: { ...previous, loadedVersion: '1.0.0' } }), { action: 'keep' });
-  for (const managed of [false, true]) assert.match(plan({ managed }).message, /action update/);
+  for (const change of [{}, { managed: true }, { previous: { ...previous, loadedVersion: '1.0.0' } }])
+    assert.match(plan(change).message, /nothing was loaded.*action update/);
 });
 
 test('mutation completion keeps staged files nonterminal until runtime confirmation', () => {

@@ -13,14 +13,15 @@
   with the wanted one before it is confirmed.
 - On Linux a Chrome started from its launcher is recognised as running. The launcher starts Chrome under its own name, so
   installs and updates took such a Chrome for a stopped one.
-- On macOS success is reported only after the profile holds the extension, enabled, from exactly that folder.
+- On macOS a load is reported as done only after the profile holds the extension, enabled, from exactly that folder.
 - Updating an unpacked extension on macOS finds its Reload button. It was looked for in the wrong part of the page.
 - An unpacked extension with a `key` in its manifest moves to a new folder and keeps its data. Without one Chrome takes
-  the ID from the folder, so the new folder is a second extension.
+  the ID from the folder, so the new folder is a second extension. BezBrowser's own extension is not moved by an install, only by `action:"update"`.
 - Tab leases of other agents do not block an install that does not restart the browser.
-- Installing a folder again answers with `update` when Chrome is known to have loaded another version from it. For an
-  extension without a service worker Chrome keeps no such record: then `loadedVersion` is null and edited files need an
-  explicit `action:"update"`.
+- Installing the version that is already there loads nothing and says so (`idempotentNoop`), for a folder, a ZIP or a CRX.
+  Files that changed without a new version need `action:"update"`. When Chrome is known to have loaded another version
+  from the same folder, the install is refused with the same advice. `loadedVersion` is null when Chrome keeps no record,
+  as for an extension without a service worker.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
 - `browser_profiles action:"list"` shows Chrome profiles created after BezBrowser was set up.
 - The extension keeps every configured bridge address connected at once instead of switching between them, and decides
