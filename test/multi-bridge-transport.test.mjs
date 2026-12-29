@@ -60,6 +60,38 @@ test('a command from the second bridge is answered only on the second socket', a
   assert.ok(s.calls.some(call => call.api === 'tabs.query'));
 });
 
+test('an accepted lease clears an earlier rejection for the same tab', async t => {
+  const s = await setup(t);
+  await authenticateBoth(s);
+  const socketA = socketFor(A);
+  const socketB = socketFor(B);
+  const leaseA = { tabId: 1, leaseId: 'lease-a', fence: 1, owner: 'a', purpose: 'first', expiresAt: 1100 };
+  const leaseB = { tabId: 1, leaseId: 'lease-b', fence: 1, owner: 'b', purpose: 'second', expiresAt: 2000 };
+  socketA.receive({ type: 'lease', epoch: 'epoch-a', lease: leaseA });
+  socketB.receive({ type: 'lease', epoch: 'epoch-b', lease: leaseB });
+  s.timers.advance(101);
+  socketB.receive({ type: 'lease', epoch: 'epoch-b', lease: leaseB });
+  socketB.receive({ type: 'command', id: 'after-release', epoch: 'epoch-b', operation: 'tabs.list', args: {}, lease: leaseB });
+  await until(() => socketB.sent.some(message => message.type === 'result' && message.id === 'after-release'));
+  assert.equal(socketB.sent.find(message => message.id === 'after-release').error, undefined);
+});
+
+test('a takeover removes the previous active holder for the tab', async t => {
+  const s = await setup(t);
+  await authenticateBoth(s);
+  const socketA = socketFor(A);
+  const socketB = socketFor(B);
+  const oldLease = { tabId: 1, leaseId: 'old', fence: 1, owner: 'a', purpose: 'old', expiresAt: 5000 };
+  const takeover = { tabId: 1, leaseId: 'new', fence: 2, owner: 'b', purpose: 'new', force: true, expiresAt: 5000 };
+  socketA.receive({ type: 'lease', epoch: 'epoch-a', lease: oldLease });
+  socketB.receive({ type: 'lease', epoch: 'epoch-b', lease: takeover });
+  const renewal = { ...takeover, force: false, expiresAt: 6000 };
+  socketB.receive({ type: 'lease', epoch: 'epoch-b', lease: renewal });
+  socketB.receive({ type: 'command', id: 'after-takeover', epoch: 'epoch-b', operation: 'tabs.list', args: {}, lease: renewal });
+  await until(() => socketB.sent.some(message => message.type === 'result' && message.id === 'after-takeover'));
+  assert.equal(socketB.sent.find(message => message.id === 'after-takeover').error, undefined);
+});
+
 test('closing one bridge leaves the other connected and only that bridge retries', async t => {
   const s = await setup(t);
   await authenticateBoth(s);

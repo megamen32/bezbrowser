@@ -159,6 +159,18 @@ test('bootstrap refresh repairs a stale endpoint even when its revision was alre
   assert.equal(transport.getStatus().browserLabel, 'repaired');
 });
 
+test('managed bootstrap accepts a serverUrls-only policy', async t => {
+  FakeSocket.instances = [];
+  const mock = mockChrome({ managed: { serverUrls: ['wss://managed-a.test', 'wss://managed-b.test'], deviceKey: DEVICE_KEY,
+    browserLabel: 'managed' } });
+  const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...fakeTimers(),
+    fetch: async () => ({ ok: false }) });
+  t.after(() => transport.dispose());
+  await transport.start();
+  assert.deepEqual(FakeSocket.instances.map(socket => socket.url), ['wss://managed-a.test/bridge', 'wss://managed-b.test/bridge']);
+  assert.deepEqual(mock.storage.serverUrls, ['wss://managed-a.test/bridge', 'wss://managed-b.test/bridge']);
+});
+
 test('explicit options survive a packaged endpoint change', async t => {
   const mock = mockChrome({ stored: { serverUrl: 'wss://remote.test/bridge', deviceKey: DEVICE_KEY,
     browserLabel: 'manual', browserId: 'stable-browser', explicitOptions: true } });

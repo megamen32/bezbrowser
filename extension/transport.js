@@ -143,7 +143,8 @@ export function createTransport({
     } catch { /* bootstrap.json is optional */ }
     try {
       const managed = await chrome.storage.managed?.get(null);
-      if (managed && typeof managed.serverUrl === 'string' && managed.serverUrl) return managed;
+      if (managed && ((typeof managed.serverUrl === 'string' && managed.serverUrl) ||
+          (Array.isArray(managed.serverUrls) && managed.serverUrls.length))) return managed;
     } catch { /* no managed policy */ }
     return null;
   }
@@ -253,6 +254,10 @@ export function createTransport({
         context.rejectedLeases ??= new Map();
         context.rejectedLeases.set(lease.tabId, decision.holder);
         return;
+      }
+      context.rejectedLeases?.delete(lease.tabId);
+      for (const [key, active] of leases) {
+        if (active.tabId === lease.tabId && active.serverUrl !== context.url) leases.delete(key);
       }
       const key = `${context.url}:${lease.tabId}`;
       if (lease.expiresAt > now()) leases.set(key, lease); else leases.delete(key);
