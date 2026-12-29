@@ -129,12 +129,12 @@ test('mutation identity binds adoption pins and physical file scope and omits ob
 });
 
 test('an install keeps, moves or refuses an extension that is already registered', () => {
-  const previous = { version: '1.0.0', enabled: true, installType: 'development' };
+  const previous = { version: '1.0.0', enabled: true, persistent: true, installType: 'development' };
   const plan = change => existingInstallPlan({ previous, version: '1.0.0', managed: false, samePath: true, own: false, ...change });
   for (const [change, action] of [
     [{ previous: undefined }, 'load'], [{}, 'keep'], [{ samePath: false }, 'load'], [{ samePath: false, managed: true }, 'keep'],
     [{ samePath: false, managed: true, version: '2.0.0' }, 'load'], [{ version: '2.0.0' }, 'stop'],
-    [{ previous: { ...previous, enabled: false } }, 'load'], [{ samePath: false, own: true }, 'stop'],
+    [{ previous: { ...previous, enabled: false } }, 'load'], [{ previous: { ...previous, persistent: false } }, 'load'], [{ samePath: false, own: true }, 'stop'],
     [{ samePath: false, previous: { ...previous, installType: 'normal' } }, 'stop'],
   ]) assert.equal(plan(change).action, action, JSON.stringify(change));
   assert.equal(plan({ version: '2.0.0' }).next_action, 'update');

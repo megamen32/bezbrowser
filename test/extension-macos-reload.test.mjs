@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession, checkMacAccessibility } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -286,4 +286,11 @@ test('Developer mode is switched on the extensions page of the verified profile,
   const failing = fixture({ onNative(mode) { if (mode === 'developer') throw new Error('Chrome did not show Developer mode as on.'); } });
   await assert.rejects(withMacDeveloperMode(binding, id, directory, failing.api), /did not show/);
   assert.deepEqual(failing.closed, [7]);
+});
+
+test('missing Accessibility is refused before Chrome is touched, and an unreadable answer is not a refusal', async () => {
+  await assert.rejects(checkMacAccessibility(async () => false), error =>
+    error.code === 'MACOS_PERMISSION_REQUIRED' && error.message.includes(process.execPath) && error.details.dispatched === false);
+  await checkMacAccessibility(async () => true);
+  await checkMacAccessibility(async () => { throw new Error('osascript failed'); });
 });

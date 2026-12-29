@@ -6,13 +6,14 @@
 - The macOS permission no longer comes and goes. The native step was started as `/usr/bin/swift`, one of dozens of hard
   links to the same Xcode shim, and macOS compared the permission with whichever name it picked. It now runs as a child
   of the worker, so one program is checked: the Node binary BezBrowser runs on.
-- A missing permission fails with `MACOS_PERMISSION_REQUIRED` before anything is changed and names the program and the
+- A missing permission fails with `MACOS_PERMISSION_REQUIRED` before Chrome is touched and names the program and the
   switch. No message tells a person to load folders by hand any more.
-- The folder is set in the panel itself, so a Russian keyboard layout does not matter, and nothing is typed while another
-  program is in front. The panel is found by AppKit identifiers, not by its language, and the folder it shows is compared
+- The folder is set in the panel itself, so a Russian keyboard layout does not matter. The two keys it still needs are sent
+  only right after a check that this Chrome and its panel are in front. The panel is found by AppKit identifiers, not by its language, and the folder it shows is compared
   with the wanted one before it is confirmed.
 - On macOS success is reported only after the profile holds the extension, enabled, from exactly that folder.
-- An unpacked extension registered from another folder moves to the new one and keeps its data.
+- An unpacked extension with a `key` in its manifest moves to a new folder and keeps its data. Without one Chrome takes
+  the ID from the folder, so the new folder is a second extension.
 - Tab leases of other agents do not block an install that does not restart the browser.
 - Removed: the agent-desktop fallback. It took whichever Chrome window had the focus and could not tell profiles apart.
 

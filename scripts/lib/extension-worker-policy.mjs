@@ -130,11 +130,13 @@ export const restartRequested = request => request.lifecycle === 'restart' || re
 // version decides.
 export function existingInstallPlan({ previous, version, managed, samePath, own }) {
   if (!previous) return { action: 'load' };
-  if (previous.enabled && previous.version === version && (managed || samePath)) return { action: 'keep' };
+  // An extension that Chrome holds only until it quits is loaded again, so that it stays.
+  const settled = previous.enabled && previous.persistent;
+  if (settled && previous.version === version && (managed || samePath)) return { action: 'keep' };
   const stop = message => ({ action: 'stop', code: 'EXTENSION_ALREADY_INSTALLED', next_action: 'update', message });
   if (own) return stop('BezBrowser itself is moved to another version with action update, which keeps its connection settings.');
   if (previous.installType !== 'development') return stop('This extension ID is already installed from the Web Store or by a policy.');
-  if (samePath && previous.enabled) return stop('This folder is already installed in the profile. Use action update to reload its files.');
+  if (samePath && settled) return stop('This folder is already installed in the profile. Use action update to reload its files.');
   return { action: 'load' };
 }
 

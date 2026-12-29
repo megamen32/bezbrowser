@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -33,7 +33,8 @@ test('an extension is installed in the open Chrome on Linux X11', { skip, timeou
     '--no-first-run', '--no-default-browser-check', 'about:blank'], { stdio: 'ignore' });
   try {
     assert(await until(() => fs.access(path.join(userDataDir, 'Default', 'Preferences')).then(() => true, () => false), 30000), 'Chrome made no profile');
-    await delay(3000);
+    assert(await until(() => { try { return execFileSync('xdotool', ['search', '--onlyvisible', '--pid', String(chrome.pid)]).length > 0; } catch { return false; } }, 30000),
+      'Chrome opened no window');
     const install = async requestId => {
       const started = Date.now();
       const response = await runExtensionWorker({ version: 1, action: 'install', requestId, source, stateDir: path.join(root, 'state'),
@@ -46,6 +47,7 @@ test('an extension is installed in the open Chrome on Linux X11', { skip, timeou
     const installed = await install('one');
     assert.equal(installed.path, source);
     assert.equal(installed.ui.nativeRegistration, 'observed');
+    assert.equal(installed.ui.uiCleanupWarning, undefined);
     assert.equal((await install('again')).idempotentNoop, true);
     assert.equal(chrome.exitCode, null);
   } finally {

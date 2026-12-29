@@ -17,7 +17,7 @@ of that user-data directory; "no restart" leaves Chrome, its windows and its tab
 | Update bezbrowser itself in a registered profile without a restart | `update` | `update` | unpacked directory, ZIP or CRX |
 | Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
 | Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
-| Move an unpacked extension to another folder, with its data | `install` from the new folder | `install` from the new folder | unpacked directory |
+| Move an unpacked extension to another folder, with its data | `install` from the new folder | `install` from the new folder | unpacked directory with a `key` in its manifest; without one Chrome derives the ID from the folder and installs a second extension |
 | Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
 
 On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
@@ -168,7 +168,7 @@ unknown and holds the native gate; inspect its original journal rather than
 deleting the gate or issuing a replacement request. Adoption does not reconnect
 an offline bridge or replace the separate live runtime verification.
 
-Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. The path is written into the panel directly, and the two keys it still needs go by key code and only while that Chrome is in front, so the keyboard layout does not matter and nothing is typed into another program. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. The path is written into the panel directly, and the two keys it still needs go by key code and only after a check that this Chrome is in front with its panel open, so the keyboard layout does not matter. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
 
 ### Linux X11 install without restart
 
@@ -277,7 +277,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install and default management operations keep the existing Chrome process and user tabs open. `reload` reports reloadScope:"browser" when the explicit restart lifecycle is used.
+Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install, enable, disable and uninstall keep the existing Chrome process and user tabs open unless `lifecycle:"restart"` is given. `reload` restarts the browser and reports reloadScope:"browser"; to reload one unpacked extension, use `update` with its folder.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 

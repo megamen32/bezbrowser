@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { STEP_ERROR, nativeStepOutcome, appleEventsFailure } from './lib/extension-macos-ui-policy.mjs';
+import { STEP_ERROR, nativeStepOutcome, appleEventsFailure, permissionRequired } from './lib/extension-macos-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -53,6 +53,19 @@ export async function checkMacConsoleSession(uid, readUsers = readConsoleUsers) 
   }
   return active[0].CGSSessionScreenIsLocked === false || active[0].CGSSessionScreenIsLocked === undefined
     ? 'unlocked' : 'unknown';
+}
+
+async function accessibilityTrusted() {
+  const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', '-e',
+    "ObjC.import('ApplicationServices'); $.AXIsProcessTrusted()"], { timeout: 10000 });
+  return stdout.trim() !== 'false';
+}
+
+// Asked before Chrome is started or a tab is opened. An unreadable answer is left to the native step.
+export async function checkMacAccessibility(trusted = accessibilityTrusted) {
+  if (await trusted().catch(() => true)) return;
+  const { code, message, details } = permissionRequired('Accessibility', process.execPath);
+  throw Object.assign(new Error(message), { code, details });
 }
 
 async function jxa(action, args) {

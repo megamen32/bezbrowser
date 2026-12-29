@@ -75,7 +75,8 @@ struct Evidence {
 }
 let reloadLabels = Set(["Reload", "Reload extension", "Перезагрузить", "Перезагрузить расширение"])
 let completed = Set(["Reloaded", "Перезапущено.", "Перезагружено"])
-let failures = Set(["Failed to load extension", "Ошибка загрузки", "Не удалось загрузить расширение"])
+// An extension may itself be named like one of these messages.
+let failures = Set(["Failed to load extension", "Ошибка загрузки", "Не удалось загрузить расширение"]).subtracting([extensionName ?? ""])
 let developerLabels = ["developer mode", "режим разработчика"]
 let loadLabels = ["load unpacked", "загрузить распакованное", "загрузить распакованное расширение", "распаковать"]
 let storeLabels = ["add to chrome", "добавить в chrome"]
@@ -159,8 +160,8 @@ func waitFor<T>(_ seconds: TimeInterval, _ read: () -> T?) -> T? {
     return nil
 }
 // The folder panel belongs to another process, so keys posted to Chrome alone end up in the page behind it.
-// They go through the session instead, by key code because of keyboard layouts, and only while this
-// Chrome is in front with the panel open.
+// They go through the session instead, by key code because of keyboard layouts, each one right after
+// a check that this Chrome is in front with the panel open.
 func panelKey(_ code: CGKeyCode, _ flags: CGEventFlags = []) -> Bool {
     guard waitFor(4, { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil }) != nil,
           panelPart("OKButton") != nil else { return false }
@@ -264,11 +265,12 @@ while Date() < deadline {
         if mode == "developer" { Thread.sleep(forTimeInterval: 0.10); continue }
     }
     if mode == "install" {
-        if let button = collect().load.first {
+        let before = collect()
+        if let button = before.load.first {
             press(button, "Chrome could not open Load unpacked.")
             chooseDirectory()
             // The caller reads the registration from the profile. Here only a refusal is recognised.
-            if waitFor(1.5, { collect().failed ? true : nil }) != nil {
+            if !before.failed, waitFor(1.5, { collect().failed ? true : nil }) != nil {
                 finish("failed", "Chrome refused to load the unpacked extension.", dispatched: true)
             }
             finish("installed", dispatched: true)

@@ -681,8 +681,8 @@ async function installFast(request, binding, locations, journal, save, previous,
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
     'Fast install currently requires a running macOS or Linux Google Chrome profile.');
-  const { checkMacConsoleSession, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
-  if (mac) await checkMacConsoleSession(binding.identity.uid);
+  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
+  if (mac) { await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility(); }
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
     await save();

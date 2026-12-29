@@ -12,7 +12,7 @@ const details = (dispatched, outcomeUnknown = dispatched) => ({ dispatched, outc
 export function permissionRequired(permission, program) {
   return { ok: false, code: 'MACOS_PERMISSION_REQUIRED',
     message: `macOS has not granted ${permission} to the program BezBrowser runs on: ${program}. `
-      + `Turn it on in System Settings > Privacy & Security > ${permission}, then repeat the request. Nothing was changed in Chrome.`,
+      + `Turn it on in System Settings > Privacy & Security > ${permission}, then repeat the request. No extension was changed.`,
     details: { ...details(false), permission, program } };
 }
 
