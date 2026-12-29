@@ -48,7 +48,7 @@ if (attr(root, "AXEnhancedUserInterface") as? Bool) != true,
    AXUIElementSetAttributeValue(root, enhanced, kCFBooleanTrue) == .success {
     restoreAccessibility = { AXUIElementSetAttributeValue(root, enhanced, kCFBooleanFalse) }
 }
-var pageWasActive = false, textsSeen = 0
+var pageWasActive = false, textsSeen = 0, lastSeen = ""
 func activePage() -> Bool {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
     // Window/tab IDs are integers and the URL consists only of a validated
@@ -118,7 +118,8 @@ func collect() -> Evidence {
                 if role == "AXLink" && text.contains(where: { value in pathForms.contains(where: {
                     value == $0 || value.hasSuffix(" " + $0) || value.hasSuffix(": " + $0)
                 }) }) { e.path = true }
-                if role == "AXButton" && target && text.contains(where: reloadLabels.contains) &&
+                // The address names the extension and its folder link is checked, so its page has one such button.
+                if role == "AXButton" && text.contains(where: reloadLabels.contains) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.buttons.append(el) }
                 let dom = attr(el, "AXDOMIdentifier") as? String
                 if role == "AXCheckBox" && (dom == "devMode" || text.contains(where: { containsLabel($0, developerLabels) })) {
@@ -310,6 +311,7 @@ while Date() < deadline {
         Thread.sleep(forTimeInterval: 0.10)
         continue
     }
+    lastSeen = " (folder link: \(view.path ? "yes" : "no"), Reload buttons: \(view.buttons.count))"
     if view.path && (mode == "profile" || view.buttons.count == 1) {
         if mode != "press" { finish("ready") }
         guard !view.succeeded && activePage() else { finish("unavailable", "Chrome's reload target changed or has a stale notification.") }
@@ -331,4 +333,4 @@ while Date() < deadline {
 }
 finish("unavailable", !pageWasActive ? "The temporary Chrome tab did not stay in front."
     : textsSeen == 0 ? "Chrome did not describe the page to assistive programs."
-    : "Chrome did not show the expected \(mode == "profile" ? "profile path" : mode == "install" ? "Load unpacked button" : "extension control").")
+    : "Chrome did not show the expected \(mode == "profile" ? "profile path" : mode == "install" ? "Load unpacked button" : "extension control" + lastSeen).")
