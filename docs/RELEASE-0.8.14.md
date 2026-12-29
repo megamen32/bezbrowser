@@ -11,6 +11,8 @@
 - The folder is set in the panel itself, so a Russian keyboard layout does not matter. The two keys it still needs are sent
   only right after a check that this Chrome and its panel are in front. The panel is found by AppKit identifiers, not by its language, and the folder it shows is compared
   with the wanted one before it is confirmed.
+- On Linux a Chrome started from its launcher is recognised as running. The launcher starts Chrome under its own name, so
+  installs and updates took such a Chrome for a stopped one.
 - On macOS success is reported only after the profile holds the extension, enabled, from exactly that folder.
 - An unpacked extension with a `key` in its manifest moves to a new folder and keeps its data. Without one Chrome takes
   the ID from the folder, so the new folder is a second extension.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
-import {createReadStream} from 'node:fs';
+import {createReadStream, readlinkSync} from 'node:fs';
 import {createHash, randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import os from 'node:os';
@@ -148,8 +148,14 @@ function processRows() {
   return execFileSync('ps', ['-axo', 'pid=,uid=,command='], {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024}).split('\n').map(line => {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);
     return match ? {pid: Number(match[1]), uid: Number(match[2]), command: match[3]} : null;
-  }).filter(Boolean);
+  }).filter(Boolean).map(row => process.platform === 'linux' && row.uid === os.userInfo().uid ? {...row, program: linuxProgram(row.pid)} : row);
 }
+// An updated package leaves the running program behind as a deleted file.
+function linuxProgram(pid) {
+  try { return readlinkSync('/proc/' + pid + '/exe').replace(/ \(deleted\)$/, ''); } catch { return undefined; }
+}
+// The Linux launcher of Chrome starts it under the launcher's own name, so the command line alone does not name the program.
+const runsBrowser = (row, executable) => row.program === executable || row.command === executable || row.command.startsWith(executable + ' ');
 function defaultDataDirs(browser) {
   const home = os.homedir();
   if (process.platform === 'darwin') return {
@@ -163,7 +169,7 @@ export async function profileProcessState(profilePath, browser, rows = processRo
   const userDataDir = path.dirname(absolute(profilePath, 'profile'));
   const blockers = [];
   const processes = rows.filter(row => {
-    if (row.uid !== os.userInfo().uid || !(row.command === browser.executable || row.command.startsWith(browser.executable + ' '))) return false;
+    if (row.uid !== os.userInfo().uid || !runsBrowser(row, browser.executable)) return false;
     if (/\s--type(?:=|\s)/.test(row.command)) return false;
     const candidates = ['--user-data-dir=' + userDataDir, '--user-data-dir ' + userDataDir, '--user-data-dir="' + userDataDir + '"', "--user-data-dir='" + userDataDir + "'"];
     if (candidates.some(candidate => {

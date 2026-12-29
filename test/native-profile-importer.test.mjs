@@ -1,3 +1,5 @@
+import {once} from 'node:events';
+import {spawn} from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -147,9 +149,23 @@ test('process ownership excludes sibling roots and helper processes', async t =>
     {pid: 101, uid: os.userInfo().uid, command: browser.executable + ' --user-data-dir=' + dir + '-sibling --headless=new'},
     {pid: 102, uid: os.userInfo().uid, command: browser.executable + ' --type=renderer --user-data-dir=' + dir},
     {pid: 103, uid: os.userInfo().uid, command: browser.executable + '-foreign --user-data-dir=' + dir},
+    {pid: 104, uid: os.userInfo().uid, program: browser.executable, command: '/usr/bin/google-chrome-stable --user-data-dir=' + dir},
+    {pid: 105, uid: os.userInfo().uid, program: browser.executable, command: '/usr/bin/google-chrome-stable --type=gpu-process --user-data-dir=' + dir},
+    {pid: 106, uid: os.userInfo().uid, program: '/usr/bin/other', command: '/usr/bin/google-chrome-stable --user-data-dir=' + dir},
   ];
   const state = await profileProcessState(f.profilePath, browser, rows);
-  assert.deepEqual(state.processes, [{pid: 100}]);
+  assert.deepEqual(state.processes, [{pid: 100}, {pid: 104}]);
+});
+
+test('a program that the Linux launcher started under its own name is found', {skip: process.platform !== 'linux'}, async t => {
+  const f = await fixture(t);
+  const executable = await fs.realpath(process.execPath);
+  const child = spawn('/bin/bash', ['-c', 'exec -a /usr/bin/google-chrome-stable "$0" "$@"', executable, '-e', 'console.log(1); setTimeout(() => {}, 30000)',
+    '--', '--user-data-dir=' + path.dirname(f.profilePath)], {stdio: ['ignore', 'pipe', 'ignore']});
+  t.after(() => child.kill());
+  await once(child.stdout, 'data');
+  const state = await profileProcessState(f.profilePath, {...f.template.browser, executable});
+  assert.deepEqual(state.processes, [{pid: child.pid}]);
 });
 
 test('binding mismatch is detected before target mutation', async t => {
