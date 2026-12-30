@@ -252,9 +252,16 @@ func press(_ element: AXUIElement, _ message: String) {
     }
 }
 
-// Chrome builds the accessibility tree of a page only after it is first asked for.
-let deadline = Date().addingTimeInterval(8)
-while Date() < deadline {
+// Chrome builds the accessibility tree of a page only after it is first asked for, and in a browser
+// with many tabs the first answer takes longer than the search in it. So the time for the search
+// starts with the first text of the page.
+let patience = Date().addingTimeInterval(30)
+var deadline = Date().addingTimeInterval(8)
+func timeLeft() -> Bool {
+    if mode != "uninstall-confirm" && pageWasActive && textsSeen == 0 { deadline = min(patience, Date().addingTimeInterval(8)) }
+    return Date() < deadline
+}
+while timeLeft() {
     if mode == "uninstall-confirm" {
         let view = collect()
         if let button = view.confirm.first {
