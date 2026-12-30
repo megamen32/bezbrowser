@@ -87,7 +87,6 @@ let developerLabels = ["developer mode", "режим разработчика"]
 let loadLabels = ["load unpacked", "загрузить распакованное", "загрузить распакованное расширение", "распаковать"]
 let storeLabels = ["add to chrome", "добавить в chrome"]
 let confirmLabels = ["add extension", "добавить расширение"]
-let removeLabels = ["remove extension", "удалить расширение"]
 let removeConfirmLabels = ["remove", "удалить"]
 let cancelLabels = ["cancel", "отмена"]
 let skip = Set(["AXTabGroup", "AXToolbar", "AXMenuBar", "AXMenu", "AXTab", "AXPopUpButton"])
@@ -136,8 +135,9 @@ func collect() -> Evidence {
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
                 if role == "AXButton" && target && text.contains(where: { containsLabel($0, confirmLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.confirm.append(el) }
-                if mode == "remove" && role == "AXButton" && (dom == "remove-extension" || text.contains(where: { containsLabel($0, removeLabels) })) &&
-                    (attr(el, "AXEnabled") as? Bool) != false { e.remove.append(el) }
+                // The row has the same name in every language; the control in it is a link.
+                if mode == "remove" && dom == "remove-extension",
+                   let control = descendant(el, where: { ["AXLink", "AXButton"].contains(attr($0, "AXRole") as? String ?? "") }) { e.remove.append(control) }
                 if text.contains(where: completed.contains) { e.succeeded = true }
                 if text.contains(where: failures.contains) { e.failed = true }
             }
@@ -254,9 +254,10 @@ func chooseDirectory() {
 // Chrome asks for the removal in a dialog of its own, outside the page.
 func dialogButton(_ labels: [String]) -> AXUIElement? {
     for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
-        if let found = descendant(window, where: { el in
+        guard let dialog = descendant(window, where: { (attr($0, "AXSubrole") as? String) == "AXApplicationAlertDialog" }) else { continue }
+        if let found = descendant(dialog, where: { el in
             (attr(el, "AXRole") as? String) == "AXButton" && (attr(el, "AXEnabled") as? Bool) != false &&
-                ["AXTitle", "AXDescription"].contains { containsLabel(attr(el, $0) as? String ?? "", labels) }
+                containsLabel(attr(el, "AXTitle") as? String ?? "", labels)
         }) { return found }
     }
     return nil
@@ -300,7 +301,7 @@ while timeLeft() {
     let view = collect()
     if mode == "remove" {
         if view.remove.count == 1 && activePage() { removeExtension(view.remove[0]) }
-        lastSeen = " (Remove buttons: \(view.remove.count))"
+        lastSeen = " (Remove controls: \(view.remove.count))"
         Thread.sleep(forTimeInterval: 0.10)
         continue
     }

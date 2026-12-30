@@ -72,9 +72,9 @@ with `status` and the same `requestId`.
 | browser_extension_search | MCP server | Search Chrome Web Store names and return candidate IDs/URLs |
 | browser_extensions list/get | Extension over WSS | Inspect installed extensions |
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
-| browser_extensions uninstall | Optional native executor when configured | Remove the selected extension without Chrome's mandatory cross-extension confirmation dialog |
+| browser_extensions uninstall | Native executor | Remove the extension through Chrome's own page and dialog on macOS; elsewhere with `lifecycle:"restart"` |
 | browser_extensions install/update | Optional native executor | Install a package or update an existing unpacked extension from a local source |
-| browser_extensions enable/disable/uninstall | Browser extension plus optional native executor | Manage the extension in a connected profile, opening an offline configured profile first |
+| browser_extensions enable/disable | Browser extension plus optional native executor | Manage the extension in a connected profile, opening an offline configured profile first |
 | browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
 | browser_extensions bootstrap | Optional native executor | Atomically refresh the packaged bootstrap in an already registered extension without restarting Chrome |
 | browser_extensions fleet_update | Optional native executor | Sequentially update every configured profile with durable per-profile request IDs and safe recovery of pre-dispatch failures |
@@ -82,7 +82,7 @@ with `status` and the same `requestId`.
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
 | browser_command_status | MCP ledger | Inspect a receipt by commandId |
 
-All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Stock Chrome requires a native confirmation dialog when one extension uninstalls another. Without a configured executor, uninstall returns that platform requirement; it does not claim silent removal.
+All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Chrome refuses a removal that one extension asks for another without a click, so on macOS the native executor presses Remove on the extension's own page and confirms Chrome's dialog, with the browser left open and in profiles without the BezBrowser extension too. On Linux and Windows such a request answers `UNINSTALL_NEEDS_RESTART` and removes nothing.
 
 ## Agent workflow
 
@@ -278,7 +278,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install, enable, disable and uninstall keep the existing Chrome process and user tabs open unless `lifecycle:"restart"` is given. `reload` restarts the browser and reports reloadScope:"browser"; to reload one unpacked extension, use `update` with its folder.
+Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install, enable and disable, and uninstall on macOS, keep the existing Chrome process and user tabs open unless `lifecycle:"restart"` is given. `reload` restarts the browser and reports reloadScope:"browser"; to reload one unpacked extension, use `update` with its folder.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 
