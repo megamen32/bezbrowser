@@ -81,6 +81,7 @@ export function normalizeConfig(value = {}) {
     serverUrls: resolved.serverUrls,
     deviceKey: typeof value.deviceKey === 'string' ? value.deviceKey : '',
     browserLabel: typeof value.browserLabel === 'string' ? value.browserLabel.trim().slice(0, 200) : '',
+    ...(Number.isSafeInteger(value.tabLimit) && value.tabLimit >= 1 ? { tabLimit: value.tabLimit } : {}),
     ...(resolved.warnings.length ? { warnings: resolved.warnings } : {}),
   };
 }

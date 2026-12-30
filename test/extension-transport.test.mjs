@@ -171,6 +171,19 @@ test('managed bootstrap accepts a serverUrls-only policy', async t => {
   assert.deepEqual(mock.storage.serverUrls, ['wss://managed-a.test/bridge', 'wss://managed-b.test/bridge']);
 });
 
+test('managed tab limit is read even when the bridge is already configured locally', async t => {
+  FakeSocket.instances = [];
+  const mock = mockChrome({
+    stored: { serverUrl: 'wss://local.test/bridge', deviceKey: DEVICE_KEY, browserLabel: 'local' },
+    managed: { tabLimit: 2 },
+  });
+  const transport = createTransport({ chrome: mock.chrome, WebSocket: FakeSocket, crypto: webcrypto, ...fakeTimers(),
+    fetch: async () => ({ ok: false }) });
+  t.after(() => transport.dispose());
+  await transport.start();
+  assert.equal(mock.storage.tabLimit, 2);
+});
+
 test('explicit options survive a packaged endpoint change', async t => {
   const mock = mockChrome({ stored: { serverUrl: 'wss://remote.test/bridge', deviceKey: DEVICE_KEY,
     browserLabel: 'manual', browserId: 'stable-browser', explicitOptions: true } });

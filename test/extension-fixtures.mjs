@@ -16,10 +16,11 @@ export function mockChrome({ stored = {}, managed = {}, sendCommand, detach } = 
   const tabRows = new Map([[1, { id: 1, windowId: 1, title: 'One', url: 'https://example.test/', active: true, incognito: false }]]);
   const extensions = new Map([['example-extension', { id: 'example-extension', enabled: true, name: 'Example' }]]);
   const record = (api, args) => { calls.push({ api, args }); };
+  const sessionStorage = {};
   const chrome = {
     runtime: { id: 'bezbrowser-test', getManifest: () => ({ version: '0.2.0' }),
       getURL: path => `chrome-extension://bezbrowser-test/${path}` },
-    storage: { managed: { async get() { return { ...managed }; } }, local: {
+    storage: { managed: { async get() { return { ...managed }; } }, session: { async get(keys) { if (keys == null) return { ...sessionStorage }; if (typeof keys === 'string') keys = [keys]; return Object.fromEntries((keys ?? Object.keys(sessionStorage)).filter(key => key in sessionStorage).map(key => [key, sessionStorage[key]])); }, async set(values) { Object.assign(sessionStorage, values); }, async remove(keys) { for (const key of Array.isArray(keys) ? keys : [keys]) delete sessionStorage[key]; } }, local: {
       async get(keys) {
         if (typeof keys === 'string') keys = [keys];
         return Object.fromEntries((keys ?? Object.keys(storage)).filter(key => key in storage).map(key => [key, storage[key]]));
@@ -56,7 +57,7 @@ export function mockChrome({ stored = {}, managed = {}, sendCommand, detach } = 
       async uninstall(id) { record('management.uninstall', [id]); extensions.delete(id); },
     },
   };
-  return { chrome, calls, storage, tabRows };
+  return { chrome, calls, storage, sessionStorage, tabRows };
 }
 
 export async function until(predicate, message = 'Condition did not become true') {

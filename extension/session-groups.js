@@ -2,6 +2,31 @@
 // Group IDs and storage.session share the lifetime of the running browser.
 import { LEASE_TAB_PREFIX, scheduleLeaseExpiry } from './session-expiry.js';
 
+
+const managedTabKey = id => `bezbrowser.createdTab.${id}`;
+
+export async function rememberCreatedTab(chrome, tab) {
+  if (!chrome.storage.session || !Number.isSafeInteger(tab?.id)) return;
+  await chrome.storage.session.set({ [managedTabKey(tab.id)]: true });
+}
+
+export async function forgetCreatedTab(chrome, id) {
+  if (!chrome.storage.session) return;
+  await chrome.storage.session.remove(managedTabKey(id));
+}
+
+export async function listCreatedOpenTabs(chrome, openTabs) {
+  if (!chrome.storage.session) return [];
+  const saved = await chrome.storage.session.get(null);
+  const liveIds = new Set(openTabs.map(tab => tab.id));
+  const ids = Object.keys(saved).filter(key => key.startsWith('bezbrowser.createdTab.'))
+    .map(key => Number(key.slice('bezbrowser.createdTab.'.length)));
+  const live = ids.filter(id => Number.isSafeInteger(id) && liveIds.has(id));
+  const stale = ids.filter(id => Number.isSafeInteger(id) && !liveIds.has(id));
+  if (stale.length) await chrome.storage.session.remove(stale.map(managedTabKey));
+  return live;
+}
+
 function storageKey(groupId) {
   return `bezbrowser.tabGroup.${groupId}`;
 }
@@ -251,7 +276,7 @@ export function removeLeaseTab(chrome, oldId, replacementId) {
 
 export function createSessionTab(chrome, options, session, guard, epoch) {
   return queue(chrome, async () => {
-    if (!session?.id) { guard(); return { tab: await chrome.tabs.create(options) }; }
+    if (!session?.id) { guard(); const tab = await chrome.tabs.create(options); await rememberCreatedTab(chrome, tab); return { tab }; }
     let group;
     let groupingError;
     try { group = await findGroup(chrome, session.id, options.windowId); }
@@ -260,11 +285,11 @@ export function createSessionTab(chrome, options, session, guard, epoch) {
     const followGroup = group && options.windowId === undefined;
     guard();
     let tab;
-    try { tab = await chrome.tabs.create(followGroup ? { ...options, windowId: group.windowId } : options); }
+    try { tab = await chrome.tabs.create(followGroup ? { ...options, windowId: group.windowId } : options); await rememberCreatedTab(chrome, tab); }
     catch (error) {
       if (!followGroup || !/no window with id/i.test(error.message)) throw error;
       guard();
-      tab = await chrome.tabs.create(options);
+      tab = await chrome.tabs.create(options); await rememberCreatedTab(chrome, tab);
     }
     if (groupingError) return { tab, groupingError };
     // Chrome creates the tab before the server can issue the lease. Give that

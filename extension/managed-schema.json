@@ -18,6 +18,12 @@
       "title": "Browser label",
       "type": "string"
     },
+    "tabLimit": {
+      "title": "Maximum number of Chrome tabs for this profile",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
     "bootstrapRevision": {
       "title": "Revision (change to force a re-read)",
       "type": "string"
