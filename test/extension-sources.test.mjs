@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import {
-  ExtensionSourceError, extensionIdFromKey, extensionIdFromPath, parseExtensionSource,
+  ExtensionSourceError, carriedPreparedKey, extensionIdFromKey, extensionIdFromPath, parseExtensionSource,
   prepareExtensionSource, searchExtensionSources, unpackZip, verifyCrx,
 } from '../src/extension-sources.mjs';
 
@@ -283,4 +283,33 @@ test('real Web Store search and CRX package verify end to end', { skip: !process
   assert.equal(prepared.provenance.signature.verified, true);
   assert.equal(extensionIdFromKey(prepared.manifest.key), ID);
   t.diagnostic(JSON.stringify({ extensionId: ID, version: prepared.manifest.version, sha256: prepared.sha256, signature: prepared.provenance.signature }));
+});
+
+test('carryover rewrites only a package whose ID would change', () => {
+  const carry = keyBytes(rsa).toString('base64'), other = keyBytes(ec).toString('base64');
+  const carryId = extensionIdFromKey(carry), otherId = extensionIdFromKey(other);
+  assert.equal(carriedPreparedKey(carry, other, carryId), carry);
+  assert.equal(carriedPreparedKey(other, carry, carryId), carry);
+  assert.equal(carriedPreparedKey(undefined, carry, carryId), carry);
+  for (const [prepared, carryKey, expected] of [[other, carry, otherId], [other, undefined, otherId], [other, 'junk', carryId], [carry, carry, carryId]])
+    assert.equal(carriedPreparedKey(prepared, carryKey, expected), prepared);
+});
+
+test('a release package keeps the previous manifest key when updating a pre-0.6.0 copy', async t => {
+  const root = await fixture(t);
+  const legacyKey = keyBytes(rsa).toString('base64'), releasedKey = keyBytes(ec).toString('base64');
+  const legacyId = extensionIdFromKey(legacyKey);
+  const released = { ...manifest, version: '0.6.0', key: releasedKey };
+  const source = await save(root, 'released.zip', zip([
+    { name: 'manifest.json', data: JSON.stringify(released) }, { name: 'worker.js', data: 'const generation = 2;' }]));
+  await assert.rejects(prepareExtensionSource({ source, expectedExtensionId: legacyId, destinationRoot: root }),
+    { code: 'EXTENSION_ID_MISMATCH' });
+  const prepared = await prepareExtensionSource({ source, expectedExtensionId: legacyId, destinationRoot: root, carryKey: legacyKey });
+  assert.equal(prepared.extensionId, legacyId);
+  assert.equal(prepared.manifest.key, legacyKey);
+  assert.equal(JSON.parse(await fs.readFile(join(prepared.directory, 'manifest.json'), 'utf8')).key, legacyKey);
+  const crx = await save(root, 'released.crx', crx3(zip([{ name: 'manifest.json', data: JSON.stringify(released) }]), ec));
+  const fromCrx = await prepareExtensionSource({ source: crx, expectedExtensionId: legacyId, destinationRoot: root, carryKey: legacyKey });
+  assert.equal(fromCrx.extensionId, legacyId);
+  assert.equal(fromCrx.manifest.key, legacyKey);
 });
