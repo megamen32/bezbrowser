@@ -22,7 +22,7 @@ test('native journal only inspects an owner for nonterminal work and retains unc
   }
   assert.equal(journalInspectionPlan({ status: 'running' }).action, 'inspect_owner');
   assert.equal(journalInspectionPlan({ status: 'running' }, true).journal.status, 'running');
-  for (const [phase, uncertain] of [['preparing', false], ['adopting-existing', true], ['reloading-extension', true]]) {
+  for (const [phase, uncertain] of [['preparing', false], ['adopting-existing', true], ['reloading-extension', true], ['uninstalling-extension', true]]) {
     const result = journalInspectionPlan({ status: 'running', phase }, false).journal;
     assert.equal(result.status, 'unknown'); assert.equal(result.error.details.actionMayHaveOccurred, uncertain);
   }

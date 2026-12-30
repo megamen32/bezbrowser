@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
+import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, addedWindows, detailsWindow, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
   pageVerdict, registrationVerdict } from '../scripts/lib/extension-linux-ui-policy.mjs';
 import { withLinuxExtensionInstall } from '../scripts/extension-worker-linux-ui.mjs';
 
@@ -22,6 +22,15 @@ test('the owned window is the single window Chrome added for the selected profil
   assert.deepEqual(ownedWindow([1, 2], [1, 2]), { action: 'wait' });
   assert.deepEqual(ownedWindow([2, 1], [1, 3, 2]), { action: 'use', windowId: 3 });
   assert.equal(ownedWindow([1], [1, 4, 5]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');
+});
+
+test('a removal acts only on the new window that shows the requested page', () => {
+  for (const [before, after, expected] of [[[1, 2], [1, 2], { action: 'wait' }],
+    [[2, 1], [1, 3, 2, 4], { action: 'use', windowIds: [3, 4] }]])
+    assert.deepEqual(addedWindows(before, after), expected);
+  for (const [showing, expected] of [[[], { action: 'wait' }], [[7], { action: 'use', windowId: 7 }]])
+    assert.deepEqual(detailsWindow(showing), expected);
+  assert.equal(detailsWindow([7, 8]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');
 });
 
 test('keys, focus and page titles decide each install step', () => {

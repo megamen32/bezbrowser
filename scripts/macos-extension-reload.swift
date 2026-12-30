@@ -248,8 +248,45 @@ func chooseDirectory() {
     }
 }
 
-// Chrome asks for confirmation in a native dialog, outside the page.
-func dialogButtons(_ labels: [String]) -> [AXUIElement] {
+// Chrome asks for the removal in a dialog of its own, outside the page.
+func dialogButton(_ labels: [String]) -> AXUIElement? {
+    for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
+        guard let dialog = descendant(window, where: { (attr($0, "AXSubrole") as? String) == "AXApplicationAlertDialog" }) else { continue }
+        if let found = descendant(dialog, where: { el in
+            (attr(el, "AXRole") as? String) == "AXButton" && (attr(el, "AXEnabled") as? Bool) != false &&
+                containsLabel(attr(el, "AXTitle") as? String ?? "", labels)
+        }) { return found }
+    }
+    return nil
+}
+func removeExtension(_ button: AXUIElement) -> Never {
+    note("looking for an earlier dialog")
+    guard dialogButton(removeConfirmLabels) == nil else {
+        finish("unavailable", "Chrome already shows another removal dialog.")
+    }
+    note("asking for the removal")
+    // The dialog can keep this call waiting, so its appearance is the evidence, not the returned value.
+    AXUIElementPerformAction(button, kAXPressAction as CFString)
+    note("waiting for the removal dialog")
+    guard waitFor(8, { dialogButton(removeConfirmLabels) }) != nil else {
+        if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
+        finish("unavailable", "Chrome did not show its removal dialog.")
+    }
+    // Chrome ignores a press that comes right after the dialog appeared, to protect people from a slip.
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 0.7)
+        guard let confirm = dialogButton(removeConfirmLabels) else { break }
+        press(confirm, "Chrome could not confirm the removal.")
+        if waitFor(1.5, { dialogButton(removeConfirmLabels) == nil ? true : nil }) != nil { finish("removed", dispatched: true) }
+    }
+    guard dialogButton(removeConfirmLabels) == nil else {
+        finish("unknown", "Chrome's removal dialog stayed open.", dispatched: true)
+    }
+    finish("removed", dispatched: true)
+}
+
+// The store page asks in a native dialog of its own, which can be a sheet: the removal above keeps its own lookup.
+func storeDialogButtons(_ labels: [String]) -> [AXUIElement] {
     var matches = [AXUIElement]()
     for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
         guard let dialog = descendant(window, where: {
@@ -263,38 +300,17 @@ func dialogButtons(_ labels: [String]) -> [AXUIElement] {
     }
     return matches
 }
-func dialogButton(_ labels: [String]) -> AXUIElement? {
-    let matches = dialogButtons(labels)
-    return matches.count == 1 ? matches.first : nil
-}
-func confirmDialog(_ labels: [String], _ rejection: String, onTarget: () -> Bool) -> Bool {
+func confirmStoreDialog(_ labels: [String], _ rejection: String) -> Bool {
     // Chrome ignores a press right after the dialog appeared, to protect people from a slip.
     for _ in 0..<4 {
         Thread.sleep(forTimeInterval: 0.7)
-        guard onTarget() else { return false }
-        guard let confirm = dialogButton(labels) else { return false }
+        guard activePage() else { return false }
+        let matches = storeDialogButtons(labels)
+        guard matches.count == 1, let confirm = matches.first else { return false }
         press(confirm, rejection)
-        if waitFor(1.5, { dialogButtons(labels).isEmpty ? true : nil }) != nil { return true }
+        if waitFor(1.5, { storeDialogButtons(labels).isEmpty ? true : nil }) != nil { return true }
     }
     return false
-}
-func removeExtension(_ button: AXUIElement) -> Never {
-    note("looking for an earlier dialog")
-    guard dialogButtons(removeConfirmLabels).isEmpty else {
-        finish("unavailable", "Chrome already shows another removal dialog.")
-    }
-    note("asking for the removal")
-    // The dialog can keep this call waiting, so its appearance is the evidence, not the returned value.
-    AXUIElementPerformAction(button, kAXPressAction as CFString)
-    note("waiting for the removal dialog")
-    guard waitFor(8, { dialogButton(removeConfirmLabels) }) != nil else {
-        if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
-        finish("unavailable", "Chrome did not show its removal dialog.")
-    }
-    guard confirmDialog(removeConfirmLabels, "Chrome could not confirm the removal.", onTarget: {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-    }) else { finish("unknown", "Chrome's removal dialog stayed open or lost focus.", dispatched: true) }
-    finish("removed", dispatched: true)
 }
 
 func press(_ element: AXUIElement, _ message: String) {
@@ -354,14 +370,14 @@ while timeLeft() {
     }
     if mode == "store" {
         if let button = view.store.first {
-            guard activePage(), dialogButtons(confirmLabels).isEmpty else {
+            guard activePage(), storeDialogButtons(confirmLabels).isEmpty else {
                 finish("unavailable", "The store page lost focus or Chrome already shows an Add extension confirmation.")
             }
             press(button, "Chrome could not open the Add to Chrome confirmation.")
-            guard waitFor(8, { dialogButton(confirmLabels) }) != nil else {
+            guard waitFor(8, { storeDialogButtons(confirmLabels).count == 1 ? true : nil }) != nil else {
                 finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
             }
-            guard confirmDialog(confirmLabels, "Chrome could not confirm Add extension.", onTarget: activePage) else {
+            guard confirmStoreDialog(confirmLabels, "Chrome could not confirm Add extension.") else {
                 finish("unknown", "Chrome's Add extension dialog stayed open or lost focus.", dispatched: true)
             }
             // This is a dialog receipt, not an installation receipt. The worker must read the profile.

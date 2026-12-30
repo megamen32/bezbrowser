@@ -17,7 +17,7 @@ export function journalInspectionPlan(journal, ownerAlive) {
   return { action: 'return', journal: { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
     message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
     details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) ||
-      ['reloading-extension', 'installing-extension', 'adopting-existing'].includes(journal.phase),
+      ['reloading-extension', 'installing-extension', 'uninstalling-extension', 'adopting-existing'].includes(journal.phase),
     phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } } };
 }
 
