@@ -268,12 +268,18 @@ func removeExtension(_ button: AXUIElement) -> Never {
     }
     // The dialog can keep this call waiting, so its appearance is the evidence, not the returned value.
     AXUIElementPerformAction(button, kAXPressAction as CFString)
-    guard let confirm = waitFor(8, { dialogButton(removeConfirmLabels) }) else {
+    guard waitFor(8, { dialogButton(removeConfirmLabels) }) != nil else {
         if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
         finish("unavailable", "Chrome did not show its removal dialog.")
     }
-    press(confirm, "Chrome could not confirm the removal.")
-    guard waitFor(6, { dialogButton(removeConfirmLabels) == nil ? true : nil }) != nil else {
+    // Chrome ignores a press that comes right after the dialog appeared, to protect people from a slip.
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 0.7)
+        guard let confirm = dialogButton(removeConfirmLabels) else { break }
+        press(confirm, "Chrome could not confirm the removal.")
+        if waitFor(1.5, { dialogButton(removeConfirmLabels) == nil ? true : nil }) != nil { finish("removed", dispatched: true) }
+    }
+    guard dialogButton(removeConfirmLabels) == nil else {
         finish("unknown", "Chrome's removal dialog stayed open.", dispatched: true)
     }
     finish("removed", dispatched: true)
