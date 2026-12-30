@@ -224,13 +224,18 @@ export async function withMacExtensionInstall(binding, { extensionId, extensionN
   }
 }
 
-export async function confirmMacExtensionUninstall(binding, extensionId, api = native, extensionName) {
+// Chrome lets no extension remove another one without a click, so the removal goes through its own page and dialog.
+export async function withMacExtensionRemoval(binding, extensionId, beforeRemove, api = native) {
   eligible(binding, extensionId, binding.profilePath);
-  const { profileProcessState } = await import('./install-native-profile-template.mjs');
-  const state = await profileProcessState(binding.profilePath, binding.browser);
-  if (!state.processes.length) throw failure('The bound Chrome data directory has no running browser process.');
-  const capture = await api.jxa('capture', [JSON.stringify({ candidatePids: state.processes.map(process => process.pid) })]);
-  const result = await api.nativeStep('uninstall-confirm', capture, binding, extensionId, binding.profilePath,
-    undefined, extensionName);
-  return { method: 'macOS-Chrome-native-confirmation', ...result };
+  let tab;
+  try {
+    const target = 'chrome://extensions/?id=' + extensionId;
+    tab = await api.openOwnedTab(binding, 'chrome://version/#bezbrowser-' + randomUUID());
+    await api.nativeStep('profile', tab, binding, extensionId, binding.profilePath);
+    await api.navigate(tab, target);
+    await beforeRemove?.();
+    return { method, uninstallScope: 'extension', ...await api.nativeStep('remove', tab, binding, extensionId, binding.profilePath, target) };
+  } finally {
+    if (tab) await api.jxa('close', [JSON.stringify(tab), extensionId]).catch(() => {});
+  }
 }

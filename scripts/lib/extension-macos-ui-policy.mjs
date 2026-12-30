@@ -2,7 +2,7 @@
 
 export const STEP_ERROR = 'EXTENSION_RELOAD_UNAVAILABLE';
 const STEP_DONE = { profile: 'ready', probe: 'ready', developer: 'ready', press: 'reloaded',
-  install: 'installed', store: 'installed', 'uninstall-confirm': 'confirmed' };
+  install: 'installed', store: 'installed', remove: 'removed' };
 
 export const stepSucceeded = (mode, status) => status !== undefined && STEP_DONE[mode] === status;
 

@@ -33,7 +33,7 @@ async function unpacked(root, name, key, version = '1.0.0') {
 }
 
 for (const language of ['en', 'ru']) {
-  test('an extension is installed in the open Chrome, language ' + language, { skip, timeout: 300000 }, async () => {
+  test('an extension is installed in the open Chrome and removed from it, language ' + language, { skip, timeout: 300000 }, async () => {
     const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bezbrowser install-'));
     const userDataDir = path.join(root, 'user data');
     const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
@@ -69,6 +69,13 @@ for (const language of ['en', 'ru']) {
         browser: { executable }, userDataDir, profilePath: path.join(userDataDir, 'Default') };
       const reload = await withMacExtensionReload(binding, installed.extensionId, second, press => press(), undefined, 'Install fixture');
       assert.equal(reload.reloadScope, 'extension');
+      const removal = { version: 1, action: 'uninstall', extensionId: installed.extensionId, stateDir: path.join(root, 'state'),
+        profile: { id: 'fixture', expectedHost: os.hostname(), expectedUid: os.userInfo().uid, browser: 'chrome', executable, userDataDir, directory: 'Default' } };
+      const removed = await runExtensionWorker({ ...removal, requestId: 'remove' });
+      console.log(JSON.stringify({ language, requestId: 'remove', ok: removed.ok, error: removed.error, ui: removed.result?.ui }));
+      assert.equal(removed.ok, true);
+      assert.equal(removed.result.ui.nativeRegistration, 'absent');
+      assert.equal((await runExtensionWorker({ ...removal, requestId: 'remove-again' })).result.idempotentNoop, true);
       assert.equal(chrome.exitCode, null);
       const left = urls();
       assert(left.includes('kept.html'), left);

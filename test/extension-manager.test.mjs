@@ -40,9 +40,9 @@ class Bridge extends EventEmitter {
   async close() {}
 }
 function dir(t) { const path = mkdtempSync(join(tmpdir(), 'bez-native-manager-')); t.after(() => rmSync(path, { recursive: true, force: true })); return path; }
-function managerFixture(t, runWorker, profiles = [profile()], bridge = new Bridge(), options = {}) {
+function managerFixture(t, runWorker, profiles = [profile()], bridge = new Bridge(), options = {}, platform = 'linux') {
   const store = new LeaseStore(dir(t), options);
-  const manager = createExtensionManager({ profiles, store, bridge, runWorker, profileOperation: (_ids, run) => Promise.resolve().then(run) });
+  const manager = createExtensionManager({ profiles, store, bridge, runWorker, platform, profileOperation: (_ids, run) => Promise.resolve().then(run) });
   t.after(async () => { await manager.close(); store.close(); });
   return { manager, store, bridge };
 }
@@ -317,12 +317,43 @@ test('connected uninstall uses chrome.management and verifies live absence', asy
     return { uninstalled: true, extensionId };
   };
   const { manager } = managerFixture(t, async () => {
-    throw new Error('The macOS confirmation helper is not needed on Linux.');
+    throw new Error('No native step belongs to a removal on Linux.');
   }, [profile({ browserId: 'b' })], bridge);
   const result = await manager.call('uninstall', { extensionId, requestId: 'remove' });
   assert.equal(result.extensionId, extensionId);
   assert.equal(result.enabled, false);
   assert.deepEqual(operations, ['extensions.uninstall', 'extensions.get']);
+});
+
+test('a removal that Chrome refuses is reported and leaves nothing behind that could stop the server', async t => {
+  const bridge = new Bridge(['b']);
+  bridge.command = async () => { throw new Error('chrome.management.uninstall requires a user gesture.'); };
+  const unhandled = [];
+  const listen = error => unhandled.push(error);
+  process.on('unhandledRejection', listen);
+  t.after(() => process.off('unhandledRejection', listen));
+  const { manager } = managerFixture(t, async () => { throw new Error('unexpected'); }, [profile({ browserId: 'b' })], bridge);
+  await assert.rejects(manager.call('uninstall', { extensionId, requestId: 'refused' }), error =>
+    error.code === 'UNINSTALL_NEEDS_RESTART' && error.details.dispatched === false && error.details.next_action === 'lifecycle:"restart"');
+  await delay(20);
+  assert.deepEqual(unhandled, []);
+});
+
+test('on macOS an extension is removed by the native step in every profile, connected or not, beside foreign leases', async t => {
+  const bridge = new Bridge(['b0']);
+  bridge.command = async ({ operation }) => { throw new Error(operation === 'extensions.get' ? 'No extension with this ID' : 'unexpected ' + operation); };
+  const requests = [];
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'offline', browserId: 'b1', directory: 'Profile 1' })];
+  const { manager, store } = managerFixture(t, async (_profile, request) => {
+    requests.push(request);
+    return { action: 'uninstall', extensionId, enabled: false, installed: false, uninstalled: true };
+  }, profiles, bridge, {}, 'darwin');
+  store.acquire({ browserId: 'b0', tabId: 7, principal: 'bob' });
+  const result = await manager.call('uninstall', { profile: '*', extensionId, requestId: 'mac' }, { principal: 'alice' });
+  assert.deepEqual(result.profiles.map(item => [item.status, item.enabled]), [['completed', false], ['completed', false]], JSON.stringify(result));
+  assert.deepEqual(requests.map(request => [request.action, request.lifecycle]), [['uninstall', undefined], ['uninstall', undefined]]);
+  await assert.rejects(manager.call('uninstall', { profileId: 'offline', extensionId, lifecycle: 'restart', requestId: 'close' }, { principal: 'alice' }),
+    { code: 'PROFILE_IN_USE' });
 });
 
 test('connected enable, disable and uninstall use one durable request and bridge dispatch', async t => {
@@ -339,7 +370,7 @@ test('connected enable, disable and uninstall use one durable request and bridge
     return { extensionId, version: '1.0', uninstalled: true };
   };
   const { manager, store } = managerFixture(t, async () => {
-    throw new Error('The macOS confirmation helper is not needed on Linux.');
+    throw new Error('No native step belongs to a removal on Linux.');
   }, [profile({ browserId: 'b' })], bridge);
   for (const [action, expected] of [['enable', true], ['disable', false]]) {
     const args = { action, extensionId, requestId: `connected-${action}` };
