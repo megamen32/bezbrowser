@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EXTENSIONS_URL, FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, addedWindows, detailsWindow, focusVerdict, ownedWindow,
-  pageVerdict, registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
+  pageVerdict, registrationVerdict, visibleWindows } from './lib/extension-linux-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const step = fileURLToPath(new URL('./linux-extension-remove.py', import.meta.url));
@@ -199,13 +199,16 @@ export async function withLinuxExtensionRemoval({ extensionId, executable, launc
     if (opened.action !== 'use') throw fail('FAST_UNINSTALL_UNAVAILABLE', opened.message);
     const showing = await until(api.wait, async () => {
       const added = addedWindows(before, await desktop.windows(pids));
-      return added.action === 'wait' ? added : detailsWindow(await desktop.details(added.windowIds, url));
+      if (added.action === 'wait') return added;
+      // Only a visible window is focused and asked: the PID search also lists Chrome's helper windows.
+      return detailsWindow(await desktop.details(visibleWindows(added.windowIds, await desktop.visible()), url));
     }, value => value.action !== 'wait', timing.detailsMs, timing.pollMs);
     if (showing?.action !== 'use') throw fail('FAST_UNINSTALL_UNAVAILABLE',
       showing?.message ?? 'Chrome did not open the extension details page in a new window.');
-    owned = showing.windowId;
-    const page = pageVerdict({ title: await desktop.title(owned), previous: [], profileName });
+    const page = pageVerdict({ title: await desktop.title(showing.windowId), previous: [], profileName });
     if (page.action === 'fail') throw fail(page.code, page.message);
+    // A window of another profile is never owned, so it is never closed.
+    owned = showing.windowId;
     await beforeRemove();
     await desktop.remove(owned, url);
   } finally {

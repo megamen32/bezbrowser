@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, addedWindows, detailsWindow, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
-  pageVerdict, registrationVerdict } from '../scripts/lib/extension-linux-ui-policy.mjs';
+  pageVerdict, registrationVerdict, visibleWindows } from '../scripts/lib/extension-linux-ui-policy.mjs';
 import { withLinuxExtensionInstall } from '../scripts/extension-worker-linux-ui.mjs';
 
 const linux = { platform: 'linux', family: 'chrome', display: ':0', tools: { xdotool: true, xprop: true } };
@@ -28,6 +28,8 @@ test('a removal acts only on the new window that shows the requested page', () =
   for (const [before, after, expected] of [[[1, 2], [1, 2], { action: 'wait' }],
     [[2, 1], [1, 3, 2, 4], { action: 'use', windowIds: [3, 4] }]])
     assert.deepEqual(addedWindows(before, after), expected);
+  for (const [windowIds, visible, expected] of [[[3, 4], [4], [4]], [[3, 4], [], []], [[3], [3, 4], [3]]])
+    assert.deepEqual(visibleWindows(windowIds, visible), expected);
   for (const [showing, expected] of [[[], { action: 'wait' }], [[7], { action: 'use', windowId: 7 }]])
     assert.deepEqual(detailsWindow(showing), expected);
   assert.equal(detailsWindow([7, 8]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');

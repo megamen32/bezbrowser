@@ -30,6 +30,11 @@ export function addedWindows(before, after) {
   return added.length ? { action: 'use', windowIds: added } : { action: 'wait' };
 }
 
+// The PID search also lists Chrome's invisible helper windows, and only a visible window can show the requested page.
+export function visibleWindows(windowIds, visible) {
+  return windowIds.filter(id => visible.includes(id));
+}
+
 // Only a window that shows the requested document was opened for this operation, and two of them cannot be told apart.
 export function detailsWindow(showing) {
   if (!showing.length) return { action: 'wait' };
