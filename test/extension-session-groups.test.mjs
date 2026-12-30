@@ -109,7 +109,8 @@ test('concurrent creates share their own session group and disconnect releases t
   await first.dispose();
   assert.equal(env.tabRows.size, count);
   for (const tab of env.tabRows.values()) assert.equal(tab.groupId, tab.id === 1 ? 10 : -1);
-  assert.equal(env.records.size, 0);
+  assert.equal([...env.records.keys()].filter(key => key.startsWith('bezbrowser.createdTab.')).length, count - 1);
+  assert.equal([...env.records.keys()].some(key => key.startsWith('bezbrowser.leaseTab.')), false);
   const resumed = env.connect();
   await resumed.lease(one.tabId, 3, A);
   assert.ok(env.tabRows.get(one.tabId).groupId >= 0);
