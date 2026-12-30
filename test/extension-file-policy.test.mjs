@@ -34,14 +34,12 @@ test('promoted public file bytes must retain their staged fingerprint', () => {
     assert.throws(() => requirePromotedFingerprint(actual, 'same'), { code: 'PACKAGE_CHANGED' });
 });
 
-test('only a pre-0.6.0 copy whose key matches the registered ID carries its key', () => {
-  assert.deepEqual(legacyManifestKeyPlan({ version: '0.5.1', key: LEGACY_KEY }, LEGACY_ID), { carryKey: LEGACY_KEY });
-  assert.equal(legacyManifestKeyPlan({ version: '0.5', key: LEGACY_KEY }, LEGACY_ID)?.carryKey, LEGACY_KEY);
-  assert.equal(legacyManifestKeyPlan({ version: '0.5.1.1', key: LEGACY_KEY }, LEGACY_ID)?.carryKey, LEGACY_KEY);
-  for (const installed of [{ version: '0.6.0', key: LEGACY_KEY }, { version: '0.8.14', key: LEGACY_KEY },
-    { version: '1.0', key: LEGACY_KEY }, { version: 'unknown', key: LEGACY_KEY },
-    { version: '0.5.1' }, { version: '0.5.1', key: CURRENT_KEY }, { version: '0.5.1', key: 'broken key' }, {}, undefined])
+test('a copy registered under the first key keeps it in every update, no other extension keeps its key', () => {
+  for (const version of ['0.5.1', '0.6.0', '0.8.11', '0.8.14', undefined])
+    assert.deepEqual(legacyManifestKeyPlan({ version, key: LEGACY_KEY }, LEGACY_ID), { carryKey: LEGACY_KEY });
+  for (const installed of [{ version: '0.5.1' }, { key: CURRENT_KEY }, { key: 'broken key' }, {}, undefined])
     assert.equal(legacyManifestKeyPlan(installed, LEGACY_ID), undefined);
   for (const registered of [undefined, 'nope', extensionIdFromKey(CURRENT_KEY)])
     assert.equal(legacyManifestKeyPlan({ version: '0.5.1', key: LEGACY_KEY }, registered), undefined);
+  assert.equal(legacyManifestKeyPlan({ version: '0.5.1', key: CURRENT_KEY }, extensionIdFromKey(CURRENT_KEY)), undefined);
 });

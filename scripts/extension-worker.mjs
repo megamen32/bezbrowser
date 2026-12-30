@@ -664,7 +664,7 @@ async function updateFiles(request, binding, locations, journal, save, previous,
     'EXTENSION_RELOAD_UNAVAILABLE', 'A fast update requires an enabled, persistently registered unpacked extension.');
   await requireDeveloperMode(binding, request.extensionId, previous.path);
   const target = await fs.realpath(previous.path);
-  // An unpacked copy older than 0.6.0 registered the pre-0.6.0 manifest key; its update keeps that key.
+  // A copy that Chrome registered under the first manifest key keeps that key.
   const carryKey = (await import('./lib/extension-file-policy.mjs')).legacyManifestKeyPlan(
     await readJson(path.join(target, 'manifest.json'), {}), request.extensionId)?.carryKey;
   const registry = await readJson(locations.registryPath, { extensions: {} });
