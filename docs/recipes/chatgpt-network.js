@@ -5,6 +5,9 @@
 //   done         {conversationId, reason, ...}      once per answer, when it has ended
 //   stream_end   {conversationId, reason:"aborted"} the page cut its own stream; done follows
 //   error        {status} | {message}               when the request fails
+//                                                  a 429 adds {attempt, waitMs}: waitMs doubles per
+//                                                  consecutive 429 (2 s to a 60 s cap) and is how long
+//                                                  to wait before the next read attempt
 // Live ChatGPT (checked 19.12.2026) aborts its own SSE body before the answer is over and
 // announces the end of the turn as "conversation-turn-complete" on the user WebSocket it opened
 // at page load. So done comes from the first of: [DONE] / message_stream_complete / a normal end
@@ -24,6 +27,14 @@
   // One state object per watched request (an answer); `open` maps a chat to its latest open
   // answer, so a follow-up message in the same chat gets its own done.
   const open = new Map();
+  let attempts429 = 0; // consecutive 429 responses this tab saw; any other response resets it
+
+  // Pure: pause before the next read attempt after the Nth consecutive 429 — doubles from
+  // PAUSE_FIRST_MS up to PAUSE_MAX_MS. The recipe itself never retries; the reader waits.
+  const PAUSE_FIRST_MS = 2000;
+  const PAUSE_MAX_MS = 60000;
+  const pause429 = attempt => Math.min(PAUSE_FIRST_MS * 2 ** (attempt - 1), PAUSE_MAX_MS);
+  Object.defineProperty(root, '__bezbrowserChatgptNetworkPause429', { value: pause429 });
   const finish = (answer, data) => {
     if (answer.finished) return;
     answer.finished = true;
@@ -57,6 +68,12 @@
   };
 
   async function follow(response, startedAt) {
+    if (response.status === 429) {
+      attempts429 += 1;
+      bezbrowser.emit('error', { status: 429, attempt: attempts429, waitMs: pause429(attempts429) });
+      return;
+    }
+    attempts429 = 0;
     if (!response.ok) { bezbrowser.emit('error', { status: response.status }); return; }
     const reader = response.body?.getReader();
     if (!reader) return;
