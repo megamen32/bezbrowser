@@ -144,7 +144,8 @@ export function createTransport({
     try {
       const managed = await chrome.storage.managed?.get(null);
       if (managed && ((typeof managed.serverUrl === 'string' && managed.serverUrl) ||
-          (Array.isArray(managed.serverUrls) && managed.serverUrls.length))) return managed;
+          (Array.isArray(managed.serverUrls) && managed.serverUrls.length) ||
+          (Number.isSafeInteger(managed.tabLimit) && managed.tabLimit >= 1))) return managed;
     } catch { /* no managed policy */ }
     return null;
   }
@@ -165,7 +166,7 @@ export function createTransport({
         const revision = typeof document?.bootstrapRevision === 'string' && document.bootstrapRevision.trim()
           ? document.bootstrapRevision.trim() : chrome.runtime.getManifest().version;
         // Repair stale managed bindings until the user explicitly saves options.
-        for (const key of ['serverUrl', 'deviceKey', 'browserLabel']) {
+        for (const key of ['serverUrl', 'deviceKey', 'browserLabel', 'tabLimit']) {
           if (bootstrap[key]) writes[key] = bootstrap[key];
         }
         if (bootstrap.serverUrls.length) writes.serverUrls = bootstrap.serverUrls;
@@ -348,6 +349,7 @@ export function createTransport({
     }
     const previous = config;
     config = next;
+    executor.setTabLimit?.(next.tabLimit);
     const identityChanged = next.deviceKey !== previous.deviceKey || next.browserLabel !== previous.browserLabel;
     if (identityChanged) {
       closeAll(); clearAllRetries();

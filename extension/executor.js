@@ -1,5 +1,5 @@
 import { ExecutorError } from './common.js';
-import { fail, tabId, text, finite, metadata, keyDescription, snapshotResult, screenshotParams,
+import { fail, tabId, text, finite, metadata, keyDescription, snapshotResult, screenshotParams, tabCreationDecision,
   clickTargetExpression, typeTargetExpression } from './executor-pure.js';
 import { downscaleToCss } from './executor-capture.js';
 export { keyDescription };
@@ -44,6 +44,7 @@ export function createExecutor({ chrome, now = Date.now,
   projectCursor = true,
   emulateFocus = true,
   routeEpochs,
+  tabLimit,
 } = {}) {
   if (!chrome) throw new TypeError('chrome is required');
   const queues = new Map();
@@ -62,6 +63,7 @@ export function createExecutor({ chrome, now = Date.now,
   const runRegistrations = new Map();
   const executionFrames = new Map();
   let fallbackScripts = [];
+  let profileTabLimit = tabLimit;
   let latestConnection;
   let disposed = false;
   const host={chrome,cdp,evaluate,guard,now,emit,keyDescription,dispatchKey,rememberInput,releaseInput,
@@ -583,6 +585,10 @@ export function createExecutor({ chrome, now = Date.now,
         }
         break;
       case 'tabs.create': {
+        const openTabs = await chrome.tabs.query({});
+        guard(command, connection, false);
+        const decision = tabCreationDecision({ openTabs: openTabs.length, tabLimit: profileTabLimit });
+        if (!decision.allowed) fail(decision.code, decision.message, decision.details);
         const { tab, groupingError } = await createSessionTab(chrome, { ...args, active: args.active ?? false },
           command.sessionGroup, () => guard(command, connection, false), connection.epoch);
         result = { ...metadata(tab), ...(groupingError ? { groupingError } : {}) };
@@ -796,5 +802,5 @@ export function createExecutor({ chrome, now = Date.now,
     chrome.tabs.onReplaced?.removeListener(onReplaced);
   }
 
-  return { createConnection, updateLease, execute, cancel, disconnect, syncScripts, dispose };
+  return { createConnection, updateLease, execute, cancel, disconnect, syncScripts, setTabLimit: value => { profileTabLimit = value; }, dispose };
 }

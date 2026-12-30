@@ -79,10 +79,14 @@ test('normalizeConfig still throws on an invalid legacy serverUrl when serverUrl
   assert.throws(() => normalizeConfig({ serverUrl: 'garbage' }), { code: 'INVALID_CONFIG' });
 });
 
-test('normalizeConfig passes deviceKey and browserLabel through unchanged', () => {
-  const config = normalizeConfig({ serverUrls: ['wss://a.test/bridge'], deviceKey: 'k'.repeat(64), browserLabel: '  Work  ' });
+test('normalizeConfig passes deviceKey, browserLabel and a valid tab limit through unchanged', () => {
+  const config = normalizeConfig({
+    serverUrls: ['wss://a.test/bridge'], deviceKey: 'k'.repeat(64), browserLabel: '  Work  ', tabLimit: 3,
+  });
   assert.equal(config.deviceKey, 'k'.repeat(64));
   assert.equal(config.browserLabel, 'Work');
+  assert.equal(config.tabLimit, 3);
+  assert.equal(normalizeConfig({ serverUrls: [], tabLimit: 0 }).tabLimit, undefined);
 });
 
 test('planBridgeConnections computes open, keep and close sets', () => {

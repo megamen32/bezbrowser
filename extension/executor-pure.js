@@ -3,6 +3,16 @@
 import { ExecutorError } from './common.js';
 
 export function fail(code, message, details) { throw new ExecutorError(code, message, details); }
+
+export function tabCreationDecision({ openTabs, tabLimit } = {}) {
+  if (!Number.isSafeInteger(tabLimit) || tabLimit < 1 || openTabs < tabLimit) return { allowed: true };
+  return {
+    allowed: false,
+    code: 'TAB_LIMIT_REACHED',
+    message: `Tab limit ${tabLimit} reached for this Chrome profile; reuse an existing tab or close one before creating another.`,
+    details: { openTabs, tabLimit },
+  };
+}
 export function tabId(value) {
   if (!Number.isSafeInteger(value) || value < 0) fail('INVALID_ARGUMENT', 'tabId must be a nonnegative integer.');
   return value;
