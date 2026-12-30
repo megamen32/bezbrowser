@@ -402,10 +402,40 @@ test('chatgpt recipe: conversation id once, done reason, page keeps its body, sp
   assert.deepEqual(partial.emitted.at(-1), ['done', { conversationId: 'p', reason: 'message_stream_complete', status: 200 }]);
   const cut = await runRecipe(['data: {"conversation_id":"q"}\n']);
   assert.equal(cut.emitted.at(-1)[1].reason, 'stream_end');
-  assert.deepEqual((await runRecipe([], { status: 429 })).emitted, [['error', { status: 429 }]]);
+  assert.deepEqual((await runRecipe([], { status: 429 })).emitted, [['error', { status: 429, attempt: 1, waitMs: 2000 }]]);
   assert.deepEqual((await runRecipe(['data: {"conversation_id":"z"}\n'], { method: 'GET' })).emitted, []);
   assert.deepEqual((await runRecipe(['data: {"conversation_id":"z"}\n'], { url: '/backend-api/conversations' })).emitted, []);
   assert.equal((await runRecipe(['data: {"conversation_id":"z"}\n'], { url: '/backend-api/conversation' })).emitted[0][1].conversationId, 'z');
+});
+
+test('chatgpt recipe: pause429 table — 2 s doubling per consecutive 429, capped at 60 s', () => {
+  const env = recipeContext();
+  const pause = loadRecipe(env).context.__bezbrowserChatgptNetworkPause429;
+  assert.equal(typeof pause, 'function', 'the pure pause function is exposed for tests');
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 12].map(pause), [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000]);
+});
+
+test('chatgpt recipe: every repeated 429 asks for a longer pause before the next read attempt; any other response resets it', async () => {
+  const env = recipeContext();
+  const errors = [];
+  for (let attempt = 1; attempt <= 7; attempt++) {
+    const { emitted } = await runRecipe([], { status: 429, env });
+    assert.deepEqual(emitted.filter(([name]) => name !== 'error'), [], 'a 429 read emits nothing else');
+    errors.push(emitted.at(-1)[1]);
+  }
+  assert.deepEqual(errors, [
+    { status: 429, attempt: 1, waitMs: 2000 }, { status: 429, attempt: 2, waitMs: 4000 },
+    { status: 429, attempt: 3, waitMs: 8000 }, { status: 429, attempt: 4, waitMs: 16000 },
+    { status: 429, attempt: 5, waitMs: 32000 }, { status: 429, attempt: 6, waitMs: 60000 },
+    { status: 429, attempt: 7, waitMs: 60000 },
+  ], 'the pause before the next read attempt grows up to the 60 s cap');
+  await runRecipe(['data: {"conversation_id":"ok"}\n', 'data: [DONE]\n'], { env });
+  const afterSuccess = await runRecipe([], { status: 429, env });
+  assert.deepEqual(afterSuccess.emitted.at(-1), ['error', { status: 429, attempt: 1, waitMs: 2000 }], 'a non-429 response resets the pause');
+  const other = await runRecipe([], { status: 401, env });
+  assert.deepEqual(other.emitted.at(-1), ['error', { status: 401 }], 'another error keeps the plain shape');
+  const afterOther = await runRecipe([], { status: 429, env });
+  assert.deepEqual(afterOther.emitted.at(-1), ['error', { status: 429, attempt: 1, waitMs: 2000 }], 'a non-429 error also resets the pause');
 });
 
 test('service resolves script scope: tab scope pins the browser, unknown lease is refused with a clear error', async t => {
