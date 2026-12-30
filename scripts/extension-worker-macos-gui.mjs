@@ -78,6 +78,11 @@ function pathsFor(request, bindingKey) {
     output: path.join(directory, 'response.json'), error: path.join(directory, 'stderr.log'), plist: path.join(directory, 'job.plist') };
 }
 
+export async function inspectGuiReservation(request, bindingKey) {
+  try { return await fs.lstat(pathsFor(request, bindingKey).directory); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
 async function jobLoaded(jobTarget) {
   try { await execute('/bin/launchctl', ['print', jobTarget], { timeout: 5000, maxBuffer: 128 * 1024 }); return true; }
   catch (error) { if (Number.isInteger(error.code) && !error.killed) return false; throw error; }

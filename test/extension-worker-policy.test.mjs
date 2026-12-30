@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
 const identity = { id: 'p', hostname: 'host', uid: 501, userDataDir: '/profiles', directory: 'Default', path: '/profiles/Default', browserId: 'b' };
@@ -235,4 +235,19 @@ test('a removal never turns into a restart by itself', () => {
     assert.equal(plan({ ...other, request: { lifecycle: 'restart' } }), 'restart');
   }
   assert.equal(plan({ request: { updateMode: 'restart' } }), 'restart');
+});
+
+test('an absent journal is definitive only in an exclusively reserved operation slot', () => {
+  const file = { isDirectory: () => false, isFile: () => true, uid: 501, size: 0 };
+  const dir = { isDirectory: () => true };
+  for (const [entry, guiReserved, confirmNotDispatched, expected] of [
+    [null, false, false, 'unknown'],
+    [null, false, true, 'reserve-absence'],
+    [dir, false, true, 'read-journal'],
+    [null, true, true, 'unknown'],
+    [file, false, false, 'not-dispatched'],
+    [file, true, true, 'unknown'],
+    [{ ...file, uid: 1000 }, false, true, 'unknown'],
+    [{ ...file, size: 1 }, false, true, 'unknown'],
+  ]) assert.equal(missingReceiptPlan({ entry, uid: 501, guiReserved, confirmNotDispatched }), expected);
 });

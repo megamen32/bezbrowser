@@ -18,7 +18,7 @@ import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } fro
 import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
 import { restartRequested, uninstallPlan, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from './lib/extension-worker-policy.mjs';
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from './lib/extension-worker-policy.mjs';
 
 const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -60,6 +60,12 @@ async function privateDirectory(directory) {
   await fs.chmod(directory, 0o700);
 }
 
+async function syncDirectory(filename) {
+  const directory = await fs.open(filename, 'r');
+  try { await directory.sync(); } catch (error) { if (!['EINVAL', 'ENOTSUP'].includes(error.code)) throw error; }
+  finally { await directory.close(); }
+}
+
 async function writeJson(filename, value) {
   const temporary = filename + '.stage-' + randomUUID();
   const handle = await fs.open(temporary, 'wx', 0o600);
@@ -67,9 +73,7 @@ async function writeJson(filename, value) {
   finally { await handle.close(); }
   try {
     await fs.rename(temporary, filename);
-    const directory = await fs.open(path.dirname(filename), 'r');
-    try { await directory.sync(); } catch (error) { if (!['EINVAL', 'ENOTSUP'].includes(error.code)) throw error; }
-    finally { await directory.close(); }
+    await syncDirectory(path.dirname(filename));
   } finally { await fs.rm(temporary, { force: true }); }
 }
 
@@ -210,11 +214,39 @@ async function inspectJournal(journal) {
   return journalInspectionPlan(journal, alive).journal;
 }
 
+async function inspectOperationSlot(filename) {
+  try { return await fs.lstat(filename); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+async function observeMissingReceipt(request, binding, locations) {
+  const guiReserved = process.platform === 'darwin'
+    ? await (await import('./extension-worker-macos-gui.mjs')).inspectGuiReservation(request, binding.key)
+    : null;
+  const entry = await inspectOperationSlot(locations.operation);
+  return missingReceiptPlan({ entry, uid: os.userInfo().uid, guiReserved, confirmNotDispatched: request.confirmNotDispatched });
+}
+
+async function reserveMissingOperation(locations) {
+  await privateDirectory(locations.operations);
+  try { await (await fs.open(locations.operation, 'wx', 0o600)).close(); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  await syncDirectory(locations.operations);
+}
+
 async function status(request, binding) {
   const locations = stateLocations(request, binding);
-  const journal = await readJson(locations.journalPath, null);
+  let plan = await observeMissingReceipt(request, binding, locations);
+  if (plan === 'reserve-absence') {
+    // Race atomically with the mutation's mkdir. An already claimed slot
+    // (even without a receipt) may have a live worker and is never recovered.
+    await reserveMissingOperation(locations);
+    plan = await observeMissingReceipt(request, binding, locations);
+  }
+  const journal = plan === 'read-journal' ? await readJson(locations.journalPath, null) : null;
   if (!journal) return { status: 'unknown', requestId: request.requestId, profile: binding.identity,
-    error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.' } };
+    error: { code: 'REQUEST_NOT_FOUND', message: 'There is no durable receipt for this request on this browser host.',
+      ...(plan === 'not-dispatched' ? { details: { dispatched: false } } : {}) } };
   const observed = await inspectJournal(journal);
   const recoverable = observed.status === 'unknown' ||
     (observed.status === 'failed' && observed.error?.code === 'OUTCOME_UNKNOWN');
@@ -990,6 +1022,13 @@ async function confirmUpdateFiles(request, binding) {
   });
 }
 
+async function readOperationJournal(locations) {
+  const entry = await inspectOperationSlot(locations.operation);
+  if (missingReceiptPlan({ entry, uid: os.userInfo().uid }) === 'not-dispatched')
+    throw fail('REQUEST_NOT_FOUND', 'This operation was closed before native dispatch.', { dispatched: false });
+  return readJson(locations.journalPath, null);
+}
+
 async function mutate(request, binding, signal) {
   const locations = stateLocations(request, binding);
   await privateDirectory(locations.operations);
@@ -998,7 +1037,7 @@ async function mutate(request, binding, signal) {
   try { await fs.mkdir(locations.operation, { mode: 0o700 }); fresh = true; }
   catch (error) { if (error.code !== 'EEXIST') throw error; }
   if (!fresh) {
-    const old = await readJson(locations.journalPath, null);
+    const old = await readOperationJournal(locations);
     if (!old) throw fail('OPERATION_OUTCOME_UNKNOWN', 'An existing operation directory has no final receipt; it was not repeated.', { journalPath: locations.journalPath });
     assert(old.requestHash === requestHash, 'IDEMPOTENCY_CONFLICT', 'This requestId is already bound to different arguments or a different profile configuration.');
     const observed = await inspectJournal(old);
@@ -1078,7 +1117,7 @@ export async function runExtensionWorker(request, { signal } = {}) {
     const binding = await verifyProfileBinding(request.profile, plan.binding);
     if (plan.gui) {
       const { runWorkerInMacGui, cleanupMacGuiRequest } = await import('./extension-worker-macos-gui.mjs');
-      const existing = await readJson(stateLocations(request, binding).journalPath, null);
+      const existing = await readOperationJournal(stateLocations(request, binding));
       if (!existing) return await runWorkerInMacGui(request, { bindingKey: binding.key,
         workerPath: fileURLToPath(import.meta.url), signal });
       // Durable native receipts are authoritative across SSH/GUI process loss.
