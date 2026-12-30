@@ -258,8 +258,9 @@ func press(_ element: AXUIElement, _ message: String) {
 let patience = Date().addingTimeInterval(30)
 var deadline = Date().addingTimeInterval(8)
 func timeLeft() -> Bool {
-    if mode != "uninstall-confirm" && pageWasActive && textsSeen == 0 { deadline = min(patience, Date().addingTimeInterval(8)) }
-    return Date() < deadline
+    let now = Date()
+    if mode != "uninstall-confirm" && pageWasActive && textsSeen == 0 && now < patience { deadline = now.addingTimeInterval(8) }
+    return now < deadline
 }
 while timeLeft() {
     if mode == "uninstall-confirm" {
