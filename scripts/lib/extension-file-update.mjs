@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { extensionIdFromKey, extensionIdFromPath } from '../../src/extension-sources.mjs';
+import { ownExtensionId } from '../../src/own-extension.mjs';
 import { bridgeFileReloadPlan, promotedFileStagePlan, requirePromotedManifest, requirePromotedFingerprint } from './extension-file-policy.mjs';
 
 const execute = promisify(execFile);
@@ -31,8 +32,6 @@ async function exchange(a, b) {
 }
 
 const OMIT = new Set(['_metadata', '.DS_Store']);
-const bridgeManifest = JSON.parse(await fs.readFile(new URL('../../extension/manifest.json', import.meta.url), 'utf8'));
-const bridgeExtensionId = extensionIdFromKey(bridgeManifest.key);
 
 async function rejectNestedCheckout(root) {
   for (const entry of await fs.readdir(root, { withFileTypes: true })) {
@@ -104,11 +103,11 @@ function expectedId(manifest, target) {
 export async function promoteExtensionFiles({
   prepared, target, extensionId, checkWritableScope, reload, signal, journal, save, awaitBridgeReload = false,
 }) {
-  const reloadPlan = bridgeFileReloadPlan(extensionId, bridgeExtensionId, awaitBridgeReload);
+  const reloadPlan = bridgeFileReloadPlan(extensionId, ownExtensionId(extensionId), awaitBridgeReload);
   const currentManifest = JSON.parse(await fs.readFile(path.join(target, 'manifest.json'), 'utf8'));
   if (expectedId(currentManifest, target) !== extensionId || expectedId(prepared.manifest, target) !== extensionId)
     throw fail('EXTENSION_ID_MISMATCH', 'The installed and replacement manifests must produce the registered ID at its final path.');
-  const protectBootstrap = extensionId === bridgeExtensionId;
+  const protectBootstrap = extensionId === ownExtensionId(extensionId);
   const snapshot = (root, options) => packageSnapshot(root, { ...options, protectBootstrap });
   const beforeFingerprint = await snapshot(target, { signal });
   const expectedFingerprint = await snapshot(prepared.directory, { signal });
@@ -212,7 +211,7 @@ export async function promoteExtensionFiles({
 }
 
 export async function verifyPromotedExtensionFiles(journal, extensionId) {
-  const plan = promotedFileStagePlan(journal, extensionId, bridgeExtensionId);
+  const plan = promotedFileStagePlan(journal, extensionId, ownExtensionId(extensionId));
   const manifest = JSON.parse(await fs.readFile(path.join(plan.target, 'manifest.json'), 'utf8'));
   requirePromotedManifest(expectedId(manifest, plan.target), manifest.version, extensionId, plan.version);
   const fingerprint = await packageSnapshot(plan.target, { protectBootstrap: true });
