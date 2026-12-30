@@ -4,14 +4,13 @@ import fs from 'node:fs/promises';
 import { isAbsolute, join as joinPath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError, fail } from './leases.mjs';
-import { extensionIdFromKey, parseExtensionSource } from './extension-sources.mjs';
+import { parseExtensionSource } from './extension-sources.mjs';
+import { ownExtensionId } from './own-extension.mjs';
 import { profileReceipt, resolveProfileTargets } from './extension-fast.mjs';
 import { reloadOwnExtension, cleanupReloadTab } from './self-reload.mjs';
 import * as updatePolicy from './extension-manager-policy.mjs';
 import { discoveredProfileEntries } from './extension-manager-policy.mjs';
-import manifest from '../extension/manifest.json' with { type: 'json' };
 
-const bridgeExtensionId = extensionIdFromKey(manifest.key);
 function fileUpdateRequested(args) {
   if (args.updateMode !== undefined && !['files', 'restart'].includes(args.updateMode))
     fail('INVALID_UPDATE_MODE', 'Choose updateMode files or restart.', { dispatched: false });
@@ -288,7 +287,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   }
   async function refreshFileResult(profile, prior, waitMs) {
     const result = prior.result;
-    if (!updatePolicy.fileRefreshRequired(result, bridgeExtensionId) || !connected(profile.browserId)) return result;
+    if (!updatePolicy.fileRefreshRequired(result, ownExtensionId(result?.native?.extensionId)) || !connected(profile.browserId)) return result;
     const previousBootId = result.verification.previousBootId ?? updatePolicy.previousNativeBoot(prior.connectionEpoch);
     const verification = await verifyLive(profile, result.native, waitMs, previousBootId);
     if (verification.live === 'verified') {
@@ -302,7 +301,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const existing = terminalStatus(profile, current, prior.requestId);
     if (existing) return existing;
     if (!current || current.commandId !== prior.commandId) return;
-    const receiptPlan = updatePolicy.nativeReceiptPlan(prior.operation, receipt, bridgeExtensionId);
+    const receiptPlan = updatePolicy.nativeReceiptPlan(prior.operation, receipt, ownExtensionId(receipt.result?.extensionId));
     if (receiptPlan === 'unknown')
       return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId, status: 'unknown' };
     if (receiptPlan === 'error') {
@@ -312,11 +311,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         commandId: prior.commandId, requestId: prior.requestId, native: receipt.result,
         verification: await verifyLive(profile, receipt.result, 1,
           updatePolicy.previousNativeBoot(prior.connectionEpoch)), recovered: true };
-      if (updatePolicy.ownFinalizationRequired(reconciled, bridgeExtensionId)) {
+      if (updatePolicy.ownFinalizationRequired(reconciled, ownExtensionId(reconciled.native?.extensionId))) {
         const progressed = await finishOwnResult(profile, current, reconciled,
           { waitMs: updatePolicy.recoveryVerificationMs(reconciled, waitMs) });
         if (!progressed) return { profileId: profile.id, requestId: prior.requestId, commandId: prior.commandId,
-          status: updatePolicy.incompleteReloadStatus(reconciled, bridgeExtensionId), result: reconciled };
+          status: updatePolicy.incompleteReloadStatus(reconciled, ownExtensionId(reconciled.native?.extensionId)), result: reconciled };
         reconciled = progressed;
       }
       store.commandReconcile(prior.commandId, prior.principal, reconciled);
@@ -390,7 +389,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     } }).catch(() => {});
   }
   async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
-    const plan = updatePolicy.liveVerificationPlan(profile, native, bridgeExtensionId, previousBootId);
+    const plan = updatePolicy.liveVerificationPlan(profile, native,
+      ownExtensionId(native.extensionId ?? native.extension?.id ?? native.extension?.extensionId), previousBootId);
     if (plan.action === 'return') return plan.result;
     const deadline = Date.now() + timeoutMs;
     let lastError;
@@ -431,7 +431,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     return updatePolicy.pendingLiveResult(plan, previousBootId, lastError, connected(profile.browserId));
   }
   async function finishOwnResult(profile, prior, input, { start = false, waitMs = 30000 } = {}) {
-    const key = prior.commandId;
+    const key = prior.commandId, bridgeExtensionId = ownExtensionId(input.native?.extensionId);
     if (selfFinalizations.has(key)) return selfFinalizations.get(key);
     const finish = (async () => {
       // Re-read the last durable checkpoint. Status and a late worker receipt
@@ -598,7 +598,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           lastError = undefined;
           break;
         }
-        if (updatePolicy.blocksNativeReplay(prior, bridgeExtensionId)) {
+        if (updatePolicy.blocksNativeReplay(prior, ownExtensionId(args.extensionId))) {
           profiles.push({ profileId: profile.id, status: 'unknown', attempts: attempt + 1, requestId: request,
             error: prior.error ?? { code: 'OUTCOME_UNKNOWN', message: 'The native operation has no terminal receipt.', details: { outcomeUnknown: true } } });
           lastError = undefined;
@@ -680,7 +680,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     if (action !== 'install' && !args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
     const fromFiles = !connectedMutation && action === 'update' && fileUpdateRequested(args);
     const payload = connectedMutation?.payload ?? requestFor(profile, fromFiles ? 'update_files' : action, namespace(principal, requestId), {
-      ...updatePolicy.nativeFilePayload(fromFiles, context.fileScope ?? [profile.directory], args.extensionId, profile.browserId, bridgeExtensionId),
+      ...updatePolicy.nativeFilePayload(fromFiles, context.fileScope ?? [profile.directory], args.extensionId, profile.browserId, ownExtensionId(args.extensionId)),
       ...(args.source !== undefined ? { source: args.source } : {}),
       ...(args.extensionId ? { extensionId: args.extensionId } : {}),
       ...(args.confirmRestart !== undefined ? { confirmRestart: args.confirmRestart === true } : {}),
@@ -706,7 +706,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           verificationTimeoutMs: args.verificationTimeoutMs });
       if (status.status === 'completed') return compactReceipt
         ? compactStoredResult(profile, status.result, prior?.createdAt) : status.result;
-      if (updatePolicy.canContinueOwnReload(status, bridgeExtensionId)) {
+      if (updatePolicy.canContinueOwnReload(status, ownExtensionId(status.result?.native?.extensionId))) {
         const resumed = await finishOwnResult(profile, prior, status.result, { start: true, waitMs: args.verificationTimeoutMs ?? 30000 });
         if (resumed) {
           store.commandReconcile(prior.commandId, principal, resumed); releaseHold(prior);
@@ -748,7 +748,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       if (!decision.allow) fail(decision.code, 'This browser has leases owned by another agent. Wait, coordinate, or explicitly use force:true for this extension operation.', decision.details);
       const commandId = randomUUID();
       gate.commandId = commandId;
-      const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, bridgeExtensionId)
+      const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, ownExtensionId(args.extensionId))
         ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
         operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
@@ -766,7 +766,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           return result;
         }
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
-        const resultPlan = updatePolicy.nativeUpdateResultPlan(fromFiles, native, args.extensionId, bridgeExtensionId);
+        const resultPlan = updatePolicy.nativeUpdateResultPlan(fromFiles, native, args.extensionId, ownExtensionId(native.extensionId));
         let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native };
         if (resultPlan === 'finalize-own') {
           store.commandCheckpointNative(commandId, principal, result);
@@ -779,7 +779,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       } catch (error) {
         const partial = store.commandFind(requestId, principal)?.result;
         const failure = workerError(error);
-        const wrapped = updatePolicy.acceptedOwnError(partial, failure, outcomeUnknown(failure), bridgeExtensionId);
+        const wrapped = updatePolicy.acceptedOwnError(partial, failure, outcomeUnknown(failure), ownExtensionId(partial?.native?.extensionId));
         wrapped.details = { ...wrapped.details, commandId, requestId, profileId: profile.id };
         store.commandFinish(commandId, partial, wrapped);
         if (outcomeUnknown(wrapped)) {

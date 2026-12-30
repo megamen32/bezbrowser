@@ -1,11 +1,9 @@
 import { extensionIdFromKey } from '../../src/extension-sources.mjs';
+import { FIRST_EXTENSION_ID } from '../../src/own-extension.mjs';
 
 const fail = (code, message) => { throw Object.assign(new Error(message), { code, details: undefined }); };
 
-// BezBrowser's extension was given another manifest key in 0.6.0. A copy that Chrome registered under the first
-// one keeps that key in every update, so that Chrome still sees the same extension and not a second one.
-const FIRST_EXTENSION_ID = 'gobhoocjlpfamhhjpnckaclmedbidoha';
-
+// Chrome must still see the same extension after an update, and not a second one.
 export function legacyManifestKeyPlan(installedManifest, registeredId) {
   const key = installedManifest?.key;
   if (registeredId !== FIRST_EXTENSION_ID || typeof key !== 'string') return undefined;
