@@ -69,6 +69,9 @@ test('file reload selects only a connected own bridge or native Mac Chrome', () 
   for (const altered of [{ browserConnected: false }, { extensionId: 'b'.repeat(32) }, { profile: {} }])
     assert.throws(() => fileReloadPlan({ request: { ...request, bridgeReload: true, browserConnected: true, ...altered }, bridgeExtensionId: id }), { code: 'SELF_RELOAD_REQUIRED' });
   assert.throws(() => fileReloadPlan({ request, bridgeExtensionId: id, platform: 'linux', family: 'chrome' }), { code: 'EXTENSION_RELOAD_UNAVAILABLE' });
+  const closed = { ...request, bridgeReload: true, browserConnected: false };
+  assert.equal(fileReloadPlan({ request: closed, bridgeExtensionId: id, platform: 'darwin', family: 'chrome' }), 'native');
+  assert.throws(() => fileReloadPlan({ request: closed, bridgeExtensionId: id, platform: 'linux', family: 'chrome' }), { code: 'SELF_RELOAD_REQUIRED' });
 });
 
 test('an update goes on unless Developer mode is known to be off, and only Mac Chrome may turn it on, once', () => {

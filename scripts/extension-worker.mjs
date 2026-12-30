@@ -13,8 +13,7 @@ import { browserCandidates, resolveProfile, restoreProfileOrder, gracefullyClose
   launchProfiles, canRecoverAfterLaunchFailure } from './install-extension.mjs';
 import { profileProcessState, inspectProfile, installTemplate, templateAppliesTo, usesDefaultDataDir } from './install-native-profile-template.mjs';
 import { createNativeProfileTemplate, parseBrowserVersion } from './create-native-profile-template.mjs';
-import { extensionIdFromKey } from '../src/extension-sources.mjs';
-import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
+import { bridgeExtensionId, ownExtensionId } from '../src/own-extension.mjs';
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
 import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
 import { restartRequested, uninstallPlan, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
@@ -25,7 +24,6 @@ const execute = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 const idPattern = /^[a-p]{32}$/;
-const bridgeExtensionId = extensionIdFromKey(bridgeManifest.key);
 const mutationActions = new Set(['install', 'update', 'update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'adopt_existing']);
 const actions = new Set(['probe', 'resolve', 'install', 'update', 'update_files', 'confirm_update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'status', 'adoption_probe', 'adopt_existing']);
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
@@ -546,7 +544,7 @@ async function adoptExisting(request, binding, locations, journal, save, signal)
 }
 
 async function adoptedOwner(target, binding, locations, extensionId, remembered) {
-  const input = { target, identity: binding.identity, extensionId, bridgeExtensionId, remembered };
+  const input = { target, identity: binding.identity, extensionId, bridgeExtensionId: ownExtensionId(extensionId), remembered };
   const plan = adoptedOwnerPlan(input);
   if (plan.action === 'refuse') return false;
   const receipt = await readJson(path.join(locations.operations, hash(plan.requestId), 'receipt.json'), null);
@@ -592,11 +590,12 @@ async function prepare(request, binding, destinationRoot, signal, carryKey) {
 
 async function packagedOwner(target, binding, extensionId) {
   if (path.basename(target) !== 'extension') return false;
-  const parent = path.dirname(target);
+  const parent = path.dirname(target), own = extensionId === ownExtensionId(extensionId);
   const canonicalReceipt = async (prefix, release) => {
     const receipt = await readJson(path.join(release, 'install.json'), {});
     const { MANAGED_MARKER } = await import('./lib/install-utils.mjs');
-    return receipt.managedBy === MANAGED_MARKER && receipt.format === 1 && receipt.extensionId === extensionId
+    return receipt.managedBy === MANAGED_MARKER && receipt.format === 1
+      && (receipt.extensionId === extensionId || (own && receipt.extensionId === bridgeExtensionId))
       && receipt.prefix === prefix && receipt.release === release && typeof receipt.releaseId === 'string'
       && path.join(prefix, 'releases', receipt.releaseId) === release ? receipt : undefined;
   };
@@ -608,10 +607,13 @@ async function packagedOwner(target, binding, extensionId) {
   // binding establish their provenance even when an old extensions.json points elsewhere.
   const nested = path.basename(path.dirname(parent)) === 'releases';
   const home = nested ? path.dirname(path.dirname(parent)) : parent;
-  if (path.basename(home) !== binding.identity.id || path.basename(path.dirname(home)) !== 'profiles') return false;
+  // Two profiles may load BezBrowser's extension from one folder; proveFileScope asks for both of them.
+  if ((!own && path.basename(home) !== binding.identity.id) || path.basename(path.dirname(home)) !== 'profiles') return false;
   const prefix = path.dirname(path.dirname(home));
-  const reference = nested ? path.join(prefix, 'releases', path.basename(parent)) :
-    await fs.realpath(path.join(prefix, 'current')).catch(() => undefined);
+  const current = () => fs.realpath(path.join(prefix, 'current')).catch(() => undefined);
+  // The release a copy was made from may be cleaned away while the copy is still in use.
+  const origin = nested ? path.join(prefix, 'releases', path.basename(parent)) : undefined;
+  const reference = origin && (!own || existsSync(origin)) ? origin : await current();
   if (!reference) return false;
   const receipt = await canonicalReceipt(prefix, reference);
   if (!receipt || !path.isAbsolute(receipt.configPath ?? '')) return false;
@@ -654,7 +656,7 @@ export async function proveFileScope(request, binding, locations, target, rememb
 }
 
 async function updateFiles(request, binding, locations, journal, save, previous, signal) {
-  const reloadPlan = fileReloadPlan({ request, bridgeExtensionId, platform: process.platform, family: binding.browser.family });
+  const reloadPlan = fileReloadPlan({ request, bridgeExtensionId: ownExtensionId(request.extensionId), platform: process.platform, family: binding.browser.family });
   const bridgeReload = reloadPlan === 'bridge';
   if (reloadPlan === 'native') {
     const { checkMacConsoleSession } = await import('./extension-worker-macos-reload.mjs');
@@ -675,7 +677,9 @@ async function updateFiles(request, binding, locations, journal, save, previous,
   assert(parseExtensionSource(source).kind === 'path', 'LOCAL_SOURCE_REQUIRED',
     'Fast file update accepts a local unpacked directory, ZIP or CRX on the physical browser host.');
   journal.phase = 'preparing-source'; journal.extensionId = request.extensionId; await save();
-  const prepared = await prepare({ source }, binding, path.join(locations.operation, 'packages'), signal, carryKey);
+  // The key is carried only for a named extension; without one, a package with no key keeps its path ID.
+  const prepared = await prepare({ source, ...(carryKey ? { extensionId: request.extensionId } : {}) }, binding,
+    path.join(locations.operation, 'packages'), signal, carryKey);
   const { promoteExtensionFiles } = await import('./lib/extension-file-update.mjs');
   const promote = reload => promoteExtensionFiles({ prepared, target, extensionId: request.extensionId,
     checkWritableScope: () => proveFileScope(request, binding, locations, target, remembered),
@@ -736,7 +740,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   const directory = await fs.realpath(prepared.directory);
   const existing = existingInstallPlan({ previous, version: prepared.manifest.version, managed: prepared.managed,
     samePath: Boolean(previous?.path) && await fs.realpath(previous.path).catch(() => previous.path) === directory,
-    own: prepared.extensionId === bridgeExtensionId });
+    own: prepared.extensionId === ownExtensionId(prepared.extensionId) });
   if (existing.action === 'keep')
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
       extensionId: previous.extensionId, version: previous.version, loadedVersion: previous.loadedVersion ?? null, enabled: previous.enabled, path: previous.path,
@@ -958,7 +962,7 @@ async function performMutation(request, binding, locations, journal, save, signa
 async function confirmUpdateFiles(request, binding) {
   const locations = stateLocations(request, binding);
   const completed = await readJson(locations.journalPath);
-  const base = { request, profileId: binding.identity.id, bridgeExtensionId };
+  const base = { request, profileId: binding.identity.id, bridgeExtensionId: ownExtensionId(request.extensionId) };
   const prior = fileConfirmationPlan({ ...base, stage: 'identity', journal: completed });
   if (prior.action === 'return') {
     await releaseLock(locations, completed);

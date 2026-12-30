@@ -54,12 +54,14 @@ export function adoptedOwnerPlan({ target, identity, extensionId, bridgeExtensio
 }
 
 export function fileReloadPlan({ request, bridgeExtensionId, platform, family }) {
-  if (request.bridgeReload === true) {
+  // A closed profile has no bridge to reload through; on macOS the browser's own Reload control does it.
+  const nativeReload = platform === 'darwin' && family === 'chrome';
+  if (request.bridgeReload === true && !(nativeReload && request.browserConnected !== true)) {
     require(request.extensionId === bridgeExtensionId && request.browserConnected === true && validString(request.profile.browserId),
       'SELF_RELOAD_REQUIRED', 'A portable file stage requires the bound, connected own bridge extension.');
     return 'bridge';
   }
-  require(platform === 'darwin' && family === 'chrome', 'EXTENSION_RELOAD_UNAVAILABLE',
+  require(nativeReload, 'EXTENSION_RELOAD_UNAVAILABLE',
     'Fast file update requires a running macOS Chrome profile or the connected own bridge extension.');
   return 'native';
 }

@@ -1,3 +1,4 @@
+import { FIRST_EXTENSION_ID, bridgeExtensionId } from '../src/own-extension.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -510,6 +511,8 @@ test('real Mac GUI worker finishes after caller loss and status removes its tran
   complete = true;
 });
 
+const FIRST_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyr2JIZXTsCWbeS5lOM+mkDXo4PANgbcyLYcy8DEDiiCrE84Ln5mgH8eSYy/cZDiRsz376vYQPWiLgcQOX0PQciTFe3GAplfRTktTP3fZhtLuKIc8UszWSjGreMDTtZhbHthvMq1A8/e8wk0VDEbpfEfeQTDSbCeBgHUAn327t0ZhAv2jAXuVx6Stmu0+4iD65VOISExD41D+CBjZ1aRzmGxRUCXQnXus2eT+q3t8i5jcua+7fclUqf2r+IzxtfOBR95n1WB8Z8vk3RrrFb5EeC77XKFjMclZmgCLhgPtdi1VwtNhOocUZg75/SxkG4tWmGw7Z79YlOpzhrAw1W5nQIDAQAB';
+
 async function fileUpdateFixture(t, key) {
   const f = await fixture();
   t.after(() => fs.rm(f.root, { recursive: true, force: true }));
@@ -565,7 +568,7 @@ test('undispatched reload errors restore the previous package; an uncertain clic
 });
 
 test('a 0.5.1 unpacked copy updates to the current release under its previous manifest key', async t => {
-  const legacyKey = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyr2JIZXTsCWbeS5lOM+mkDXo4PANgbcyLYcy8DEDiiCrE84Ln5mgH8eSYy/cZDiRsz376vYQPWiLgcQOX0PQciTFe3GAplfRTktTP3fZhtLuKIc8UszWSjGreMDTtZhbHthvMq1A8/e8wk0VDEbpfEfeQTDSbCeBgHUAn327t0ZhAv2jAXuVx6Stmu0+4iD65VOISExD41D+CBjZ1aRzmGxRUCXQnXus2eT+q3t8i5jcua+7fclUqf2r+IzxtfOBR95n1WB8Z8vk3RrrFb5EeC77XKFjMclZmgCLhgPtdi1VwtNhOocUZg75/SxkG4tWmGw7Z79YlOpzhrAw1W5nQIDAQAB';
+  const legacyKey = FIRST_KEY;
   const currentKey = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuutl0oKcM9XYc9IQivK20cah017cInClqsANx0TMsNfwyrQwb2T2/26GLqKGOAkWr9XxnXexeJ5jLwsVT4LRpYhc0S1d7NnehTCA1IGTMkUuSdPow9NQOFfO511QZZoh4hffMzdWP5S/W+GWc4dFxFVd7X6+1KNw2SoYesVkbcqaxojX1AbIeKRzPTvQvTt5bXzFo/6bv+agGYaUqf/Ryu26IJqDOxTh+NMI74KrKK76uvA+AdtzgOLDpX3SsZKXNSHtYqGDd8Xy7vt7PiuwOwV8Z0R8Zuik6+ZsYXGGyCP07QVvpVvnSpMNIYsyjBozO/ZhPDlX4XQKaaSmFcZV6wIDAQAB';
   const f = await fileUpdateFixture(t, legacyKey);
   assert.equal(f.extensionId, extensionIdFromKey(legacyKey));
@@ -638,6 +641,44 @@ test('profile-owned packaged copies qualify only under their configured ID and a
     await proveFileScope(request, binding, locations, target, { managed: true, path: '/stale/path' });
     await fs.writeFile(path.join(target, 'bootstrap.json'), JSON.stringify({ deviceKey: 'b'.repeat(64) }));
     await assert.rejects(proveFileScope(request, binding, locations, target, undefined), { code: 'UNMANAGED_EXTENSION_DIRECTORY' });
+  }
+});
+
+test('a copy under the first manifest key is BezBrowser\'s own: bootstrap kept, ownership proven by the current release', async t => {
+  const f = await fileUpdateFixture(t, FIRST_KEY);
+  assert.equal(f.extensionId, FIRST_EXTENSION_ID);
+  await f.run();
+  assert.equal(await fs.readFile(path.join(f.target, 'bootstrap.json'), 'utf8'), '{"profile":"mine"}');
+
+  const prefix = path.join(f.root, 'bezbrowser'), releaseId = '0.8.16-fixture', release = path.join(prefix, 'releases', releaseId);
+  const configPath = path.join(prefix, 'config.json'), deviceKey = 'a'.repeat(64);
+  await fs.mkdir(release, { recursive: true });
+  await fs.symlink(release, path.join(prefix, 'current'));
+  await fs.writeFile(configPath, JSON.stringify({ deviceKey }));
+  await fs.writeFile(path.join(release, 'install.json'), JSON.stringify({ managedBy: 'Managed by bezbrowser-server-mcp',
+    format: 1, extensionId: bridgeExtensionId, release, prefix, releaseId, configPath }));
+  const binding = await verifyProfileBinding(f.profile), locations = { profileRoot: path.join(f.root, 'state') };
+  // The second folder is another profile's copy of a release that is no longer there.
+  for (const home of [path.join(prefix, 'profiles', f.profile.id), path.join(prefix, 'profiles', 'another', 'releases', '0.3.1-gone')]) {
+    const target = path.join(home, 'extension');
+    await fs.mkdir(target, { recursive: true });
+    await fs.writeFile(path.join(target, 'manifest.json'), JSON.stringify({ name: 'Own', manifest_version: 3, version: '1', key: FIRST_KEY }));
+    await fs.writeFile(path.join(target, 'bootstrap.json'), JSON.stringify({ deviceKey }));
+    await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { settings: {
+      [FIRST_EXTENSION_ID]: { location: 4, creation_flags: 38, path: target } } } }));
+    await proveFileScope(f.request, binding, locations, target, undefined);
+    // The whole worker, given the package as it is published: under the current key and without a bootstrap.
+    const source = path.join(f.root, 'published.zip');
+    await fs.writeFile(source, storedZip({ 'manifest.json': JSON.stringify({ name: 'Own', manifest_version: 3, version: '2',
+      key: JSON.parse(await fs.readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8')).key }) }));
+    const updated = await runExtensionWorker({ ...f.request, action: 'update_files', requestId: 'first-key:' + home, source,
+      stateDir: path.join(f.root, 'state-' + path.basename(home)), profile: { ...f.profile, browserId: 'bound' }, bridgeReload: true, browserConnected: true });
+    assert.equal(updated.error, undefined, JSON.stringify(updated.error));
+    const installed = JSON.parse(await fs.readFile(path.join(target, 'manifest.json'), 'utf8'));
+    assert.deepEqual([installed.version, installed.key], ['2', FIRST_KEY]);
+    assert.equal(JSON.parse(await fs.readFile(path.join(target, 'bootstrap.json'), 'utf8')).deviceKey, deviceKey);
+    await fs.writeFile(path.join(target, 'bootstrap.json'), JSON.stringify({ deviceKey: 'b'.repeat(64) }));
+    await assert.rejects(proveFileScope(f.request, binding, locations, target, undefined), { code: 'UNMANAGED_EXTENSION_DIRECTORY' });
   }
 });
 

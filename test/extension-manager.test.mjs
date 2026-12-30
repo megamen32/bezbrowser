@@ -1,3 +1,4 @@
+import { FIRST_EXTENSION_ID } from '../src/own-extension.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -674,16 +675,16 @@ test('a locked macOS session stops native file dispatch for its remaining profil
 
 const selfId = 'mhomnhlegnokooemahgpeambkjdcjcni';
 const selfVersion = '0.4.3';
-const selfNative = (action = 'update_files') => ({ ...fileReceipt(selfId), action, version: selfVersion });
+const selfNative = (action = 'update_files', id = selfId) => ({ ...fileReceipt(id), action, version: selfVersion });
 const inboxProof = { schemaVersion: 1, queueId: 'queue-fixture', revision: 3, pending: 0, total: 0, requests: [] };
-function runtimeBridge({ version = selfVersion, inbox = inboxProof, switchEpoch = false } = {}) {
+function runtimeBridge({ version = selfVersion, inbox = inboxProof, switchEpoch = false, id = selfId } = {}) {
   const bridge = new Bridge(['b1']);
   bridge.connections.set('b1', { browserId: 'b1', bootId: 'old', epoch: 'old-epoch' });
   bridge.calls = [];
   bridge.command = async request => {
     bridge.calls.push(request);
-    if (request.operation === 'extensions.get') return { id: selfId, version: selfVersion, enabled: true };
-    if (request.operation === 'status') return { extensionId: selfId, runtimeCodeVersion: version,
+    if (request.operation === 'extensions.get') return { id: id, version: selfVersion, enabled: true };
+    if (request.operation === 'status') return { extensionId: id, runtimeCodeVersion: version,
       extensionVersion: selfVersion, epoch: bridge.resolve('b1').epoch, protocol: 1 };
     if (request.operation === 'chat.inbox') {
       trustedInbox(request.args);
@@ -760,13 +761,13 @@ test('restart fleets cannot claim completion without a bound live runtime proof'
   assert.equal(other.complete, false);
 });
 
-function reloadBridge({ lost = false } = {}) {
-  const bridge = runtimeBridge({ version: '0.2.0' });
+function reloadBridge({ lost = false, id = selfId } = {}) {
+  const bridge = runtimeBridge({ version: '0.2.0', id });
   const base = bridge.command;
   bridge.reloads = bridge.creates = bridge.closes = 0;
   bridge.runtimeVersion = '0.2.0';
   bridge.command = async request => {
-    if (request.operation === 'status') return { extensionId: selfId, runtimeCodeVersion: bridge.runtimeVersion,
+    if (request.operation === 'status') return { extensionId: id, runtimeCodeVersion: bridge.runtimeVersion,
       extensionVersion: selfVersion, epoch: bridge.resolve('b1').epoch, protocol: 1 };
     if (request.operation === 'tabs.create') {
       bridge.creates++; bridge.ownTab = { tabId: 42, url: request.args.url };
@@ -821,9 +822,9 @@ test('unknown self reload retains its gate and status recovers by proof without 
   assert.deepEqual([bridge.creates, bridge.reloads, bridge.closes], [1, 1, 1]);
 });
 
-test('portable self update preserves native identity and confirms the stage only after runtime proof', async t => {
-  const bridge = reloadBridge(), calls = [];
-  const staged = { ...selfNative(), requiresBridgeReload: true, reloadEvidence: undefined };
+for (const id of [selfId, FIRST_EXTENSION_ID]) test(`portable self update of ${id} preserves native identity and confirms the stage only after runtime proof`, async t => {
+  const bridge = reloadBridge({ id }), calls = [];
+  const staged = { ...selfNative('update_files', id), requiresBridgeReload: true, reloadEvidence: undefined };
   const configured = profile({ id: 'm1-chrome-default', nativeId: 'chrome-default', browserId: 'b1' });
   const { manager, store } = managerFixture(t, async (_, request) => {
     calls.push(request);
@@ -833,13 +834,13 @@ test('portable self update preserves native identity and confirms the stage only
       assert.equal(request.runtimeProof.runtimeCodeVersion, selfVersion);
       assert.equal(request.runtimeProof.bootId, 'reloaded');
       assert.equal(store.commandFind('portable-runtime', 'owner').result.runtimeReload.phase, 'dispatched');
-      return { ...selfNative(), requiresBridgeReload: false };
+      return { ...selfNative('update_files', id), requiresBridgeReload: false };
     }
     assert.equal(request.bridgeReload, true);
     return staged;
   }, [configured], bridge);
   bridge.store = store; bridge.checkpoint = () => store.commandFind('portable-runtime', 'owner').result;
-  const result = await manager.call('update', { profileId: configured.id, extensionId: selfId,
+  const result = await manager.call('update', { profileId: configured.id, extensionId: id,
     source: '/local-host/release/extension', requestId: 'portable-runtime', verificationTimeoutMs: 1 });
   assert.equal(result.profileId, 'm1-chrome-default');
   assert.equal(result.verification.live, 'verified');
