@@ -263,11 +263,14 @@ func dialogButton(_ labels: [String]) -> AXUIElement? {
     return nil
 }
 func removeExtension(_ button: AXUIElement) -> Never {
+    note("looking for an earlier dialog")
     guard dialogButton(removeConfirmLabels) == nil else {
         finish("unavailable", "Chrome already shows another removal dialog.")
     }
+    note("asking for the removal")
     // The dialog can keep this call waiting, so its appearance is the evidence, not the returned value.
     AXUIElementPerformAction(button, kAXPressAction as CFString)
+    note("waiting for the removal dialog")
     guard waitFor(8, { dialogButton(removeConfirmLabels) }) != nil else {
         if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
         finish("unavailable", "Chrome did not show its removal dialog.")
@@ -302,11 +305,13 @@ func timeLeft() -> Bool {
     if pageWasActive && textsSeen == 0 && now < patience { deadline = now.addingTimeInterval(8) }
     return now < deadline
 }
+note("waiting for the page")
 while timeLeft() {
     guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
     let view = collect()
     if mode == "remove" {
         if view.remove.count == 1 && activePage() { removeExtension(view.remove[0]) }
+        note("no Remove control yet, \(textsSeen) texts seen")
         lastSeen = " (Remove controls: \(view.remove.count))"
         Thread.sleep(forTimeInterval: 0.10)
         continue
