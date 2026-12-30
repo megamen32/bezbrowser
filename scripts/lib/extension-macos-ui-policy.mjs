@@ -2,9 +2,17 @@
 
 export const STEP_ERROR = 'EXTENSION_RELOAD_UNAVAILABLE';
 const STEP_DONE = { profile: 'ready', probe: 'ready', developer: 'ready', press: 'reloaded',
-  install: 'installed', store: 'installed', remove: 'removed' };
+  install: 'installed', store: 'confirmed', remove: 'removed' };
 
 export const stepSucceeded = (mode, status) => status !== undefined && STEP_DONE[mode] === status;
+
+// A native dialog receipt is not evidence that the store wrote to the bound profile.
+export function storeRegistration(entries, extensionId) {
+  const entry = entries.find(value => value.extensionId === extensionId);
+  if (!entry) return undefined;
+  const { enabled, version, persistent, installType, preferenceStore } = entry;
+  return { enabled, version, persistent, installType, installed: true, preferenceStore };
+}
 
 const details = (dispatched, outcomeUnknown = dispatched) => ({ dispatched, outcomeUnknown, actionMayHaveOccurred: dispatched });
 

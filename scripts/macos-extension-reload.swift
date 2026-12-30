@@ -74,7 +74,6 @@ struct Evidence {
     var developerOn = false
     var load = [AXUIElement]()
     var store = [AXUIElement]()
-    var confirm = [AXUIElement]()
     var remove = [AXUIElement]()
     var succeeded = false
     var failed = false
@@ -133,8 +132,6 @@ func collect() -> Evidence {
                     (attr(el, "AXEnabled") as? Bool) != false { e.load.append(el) }
                 if role == "AXButton" && target && text.contains(where: { containsLabel($0, storeLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
-                if role == "AXButton" && target && text.contains(where: { containsLabel($0, confirmLabels) }) &&
-                    (attr(el, "AXEnabled") as? Bool) != false { e.confirm.append(el) }
                 // The row has the same name in every language; the control in it is a link.
                 if mode == "remove" && dom == "remove-extension",
                    let control = descendant(el, where: { ["AXLink", "AXButton"].contains(attr($0, "AXRole") as? String ?? "") }) { e.remove.append(control) }
@@ -251,20 +248,39 @@ func chooseDirectory() {
     }
 }
 
-// Chrome asks for the removal in a dialog of its own, outside the page.
-func dialogButton(_ labels: [String]) -> AXUIElement? {
+// Chrome asks for confirmation in a native dialog, outside the page.
+func dialogButtons(_ labels: [String]) -> [AXUIElement] {
+    var matches = [AXUIElement]()
     for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
-        guard let dialog = descendant(window, where: { (attr($0, "AXSubrole") as? String) == "AXApplicationAlertDialog" }) else { continue }
+        guard let dialog = descendant(window, where: {
+            (attr($0, "AXSubrole") as? String) == "AXApplicationAlertDialog" ||
+            ["AXDialog", "AXSheet"].contains(attr($0, "AXRole") as? String ?? "")
+        }) else { continue }
         if let found = descendant(dialog, where: { el in
             (attr(el, "AXRole") as? String) == "AXButton" && (attr(el, "AXEnabled") as? Bool) != false &&
                 containsLabel(attr(el, "AXTitle") as? String ?? "", labels)
-        }) { return found }
+        }) { matches.append(found) }
     }
-    return nil
+    return matches
+}
+func dialogButton(_ labels: [String]) -> AXUIElement? {
+    let matches = dialogButtons(labels)
+    return matches.count == 1 ? matches.first : nil
+}
+func confirmDialog(_ labels: [String], _ rejection: String, onTarget: () -> Bool) -> Bool {
+    // Chrome ignores a press right after the dialog appeared, to protect people from a slip.
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 0.7)
+        guard onTarget() else { return false }
+        guard let confirm = dialogButton(labels) else { return false }
+        press(confirm, rejection)
+        if waitFor(1.5, { dialogButtons(labels).isEmpty ? true : nil }) != nil { return true }
+    }
+    return false
 }
 func removeExtension(_ button: AXUIElement) -> Never {
     note("looking for an earlier dialog")
-    guard dialogButton(removeConfirmLabels) == nil else {
+    guard dialogButtons(removeConfirmLabels).isEmpty else {
         finish("unavailable", "Chrome already shows another removal dialog.")
     }
     note("asking for the removal")
@@ -275,16 +291,9 @@ func removeExtension(_ button: AXUIElement) -> Never {
         if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
         finish("unavailable", "Chrome did not show its removal dialog.")
     }
-    // Chrome ignores a press that comes right after the dialog appeared, to protect people from a slip.
-    for _ in 0..<4 {
-        Thread.sleep(forTimeInterval: 0.7)
-        guard let confirm = dialogButton(removeConfirmLabels) else { break }
-        press(confirm, "Chrome could not confirm the removal.")
-        if waitFor(1.5, { dialogButton(removeConfirmLabels) == nil ? true : nil }) != nil { finish("removed", dispatched: true) }
-    }
-    guard dialogButton(removeConfirmLabels) == nil else {
-        finish("unknown", "Chrome's removal dialog stayed open.", dispatched: true)
-    }
+    guard confirmDialog(removeConfirmLabels, "Chrome could not confirm the removal.", onTarget: {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }) else { finish("unknown", "Chrome's removal dialog stayed open or lost focus.", dispatched: true) }
     finish("removed", dispatched: true)
 }
 
@@ -345,13 +354,18 @@ while timeLeft() {
     }
     if mode == "store" {
         if let button = view.store.first {
-            press(button, "Chrome could not open the Add to Chrome confirmation.")
-            let confirmation = Date().addingTimeInterval(4)
-            while Date() < confirmation {
-                if let confirm = collect().confirm.first { press(confirm, "Chrome could not confirm Add extension."); finish("installed", dispatched: true) }
-                Thread.sleep(forTimeInterval: 0.08)
+            guard activePage(), dialogButtons(confirmLabels).isEmpty else {
+                finish("unavailable", "The store page lost focus or Chrome already shows an Add extension confirmation.")
             }
-            finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
+            press(button, "Chrome could not open the Add to Chrome confirmation.")
+            guard waitFor(8, { dialogButton(confirmLabels) }) != nil else {
+                finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
+            }
+            guard confirmDialog(confirmLabels, "Chrome could not confirm Add extension.", onTarget: activePage) else {
+                finish("unknown", "Chrome's Add extension dialog stayed open or lost focus.", dispatched: true)
+            }
+            // This is a dialog receipt, not an installation receipt. The worker must read the profile.
+            finish("confirmed", dispatched: true)
         }
         Thread.sleep(forTimeInterval: 0.10)
         continue

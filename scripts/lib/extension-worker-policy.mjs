@@ -130,7 +130,8 @@ export const restartRequested = request => request.lifecycle === 'restart' || re
 export function uninstallPlan({ platform, family, request, installed }) {
   if (restartRequested(request)) return { action: 'restart' };
   if (!installed) return { action: 'absent' };
-  if (platform === 'darwin' && family === 'chrome') return { action: 'ui' };
+  if (family === 'chrome' && platform === 'darwin') return { action: 'mac-ui' };
+  if (family === 'chrome' && platform === 'linux') return { action: 'linux-ui' };
   return { action: 'stop', code: 'UNINSTALL_NEEDS_RESTART', next_action: 'lifecycle:"restart"',
     message: 'This browser removes an extension only with a restart, so nothing was removed. '
       + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this browser.' };

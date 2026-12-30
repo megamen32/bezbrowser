@@ -2,6 +2,7 @@
 // by window state. Chrome keeps running with its other windows and tabs.
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EXTENSIONS_URL, FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, focusVerdict, ownedWindow, pageVerdict,
   registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
@@ -55,6 +56,19 @@ export function createLinuxDesktop({ run = execute, wait = delay, env = process.
     },
     key: (windowId, key) => desktop.enter(windowId, ['key', '--clearmodifiers', key]),
     type: (windowId, text) => desktop.enter(windowId, ['type', '--clearmodifiers', '--delay', '20', text]),
+    async remove(windowId, url) {
+      if (focusVerdict({ ...await desktop.focus(windowId), wanted: windowId }) !== 'ready')
+        throw fail('WINDOW_NOT_FOCUSED', 'Chrome did not focus the extension-management window.');
+      const { stdout } = await xdo(['getwindowpid', String(windowId)]);
+      const step = fileURLToPath(new URL('./linux-extension-remove.py', import.meta.url));
+      try {
+        await run('/usr/bin/python3', [step, stdout.trim(), String(windowId), url], { ...options, timeout: 50000 });
+      } catch (error) {
+        const dispatched = error.stderr?.includes('Remove confirmation dispatch');
+        const message = error.stderr?.trim().split('\n').at(-1) || 'The Chrome accessibility step did not finish.';
+        throw dispatched ? uncertain('OPERATION_OUTCOME_UNKNOWN', message) : fail('FAST_UNINSTALL_UNAVAILABLE', message);
+      }
+    },
     // New modal dialog windows of the owned window. Windows of other applications are ignored.
     async dialogs(owned, known) {
       const added = (await desktop.visible()).filter(windowId => !known.includes(windowId));
@@ -151,4 +165,33 @@ export async function withLinuxExtensionInstall({ extensionId, directory, previo
     }
   }
   return cleanupWarning ? { ...result, uiCleanupWarning: cleanupWarning } : result;
+}
+
+// Address controls by accessible role and document URI, not by screen coordinates or tab order.
+export async function withLinuxExtensionRemoval({ extensionId, executable, launch, profileName, beforeRemove }, api) {
+  const support = await api.support();
+  if (!support.ok) throw fail('FAST_UNINSTALL_UNAVAILABLE', support.message.replaceAll('install', 'uninstall'));
+  const desktop = api.desktop();
+  const pids = (await api.processes()).map(({ pid }) => pid);
+  const visible = await desktop.visible();
+  const others = (await desktop.windows(pids)).filter(id => visible.includes(id));
+  if (!others.length) throw fail('FAST_UNINSTALL_UNAVAILABLE', 'No open X11 window for the bound Chrome data directory.');
+  const url = EXTENSIONS_URL + '?id=' + extensionId;
+  const plan = await desktop.open(pids, others, executable, [...launch, url]);
+  if (plan.action !== 'use') throw fail('FAST_UNINSTALL_UNAVAILABLE', plan.message);
+  const owned = plan.windowId;
+  let uiCleanupWarning;
+  try {
+    const page = pageVerdict({ title: await desktop.title(owned), previous: [], profileName });
+    if (page.action === 'fail') throw fail(page.code, page.message);
+    await beforeRemove();
+    await desktop.remove(owned, url);
+  } finally {
+    const otherWindow = (await Promise.all(others.map(id => desktop.exists(id)))).some(Boolean);
+    if (otherWindow) await desktop.key(owned, 'ctrl+w').catch(() => {});
+    const timing = { ...TIMING, ...api.timing };
+    if (await until(api.wait, () => desktop.exists(owned), value => value === false, timing.closeMs, timing.pollMs) === undefined)
+      uiCleanupWarning = 'The temporary extension-management window was left open.';
+  }
+  return { method: LINUX_UI_METHOD, uninstallScope: 'extension', ...(uiCleanupWarning ? { uiCleanupWarning } : {}) };
 }
