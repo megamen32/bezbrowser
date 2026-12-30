@@ -373,6 +373,17 @@ function identity(manifest, directory, signingKey) {
   return key ? { extensionId: extensionIdFromKey(key), kind: signingKey ? 'crx-key' : 'manifest-key', pathBound: false } :
     { extensionId: extensionIdFromPath(directory), kind: 'path', pathBound: true };
 }
+// A copy older than 0.6.0 registered a different manifest key; its update keeps that key so
+// Chrome still sees the same extension. shortcut: an unpacked directory source is never
+// rewritten and still requires an exact ID match.
+export function carriedPreparedKey(preparedKey, carryKey, expectedExtensionId) {
+  if (typeof carryKey !== 'string' || typeof expectedExtensionId !== 'string') return preparedKey;
+  try {
+    if (extensionIdFromKey(carryKey) !== expectedExtensionId) return preparedKey;
+    if (preparedKey == null || extensionIdFromKey(preparedKey) !== expectedExtensionId) return carryKey;
+    return preparedKey;
+  } catch { return preparedKey; }
+}
 function assertIdentity(actual, expected) {
   if (expected && actual !== expected) fail('EXTENSION_ID_MISMATCH', 'The extension ID differs from the requested extension.', { expected, actual });
 }
@@ -410,7 +421,7 @@ async function directoryMatches(directory, expected) {
   } catch { return false; }
 }
 
-export async function prepareExtensionSource({ source, expectedExtensionId, destinationRoot, browserVersion = '157.0.0.0', signal, limits: customLimits } = {}) {
+export async function prepareExtensionSource({ source, expectedExtensionId, destinationRoot, browserVersion = '157.0.0.0', signal, limits: customLimits, carryKey } = {}) {
   const limits = limitsFor(customLimits); const expected = expectedId(expectedExtensionId); checkAbort(signal);
   let parsed = parseExtensionSource(source);
   if (parsed.kind === 'query') {
@@ -442,7 +453,10 @@ export async function prepareExtensionSource({ source, expectedExtensionId, dest
   }
   checkAbort(signal);
   if (!destinationRoot || !isAbsolute(destinationRoot)) fail('INVALID_DESTINATION', 'Package preparation requires an absolute destinationRoot.');
-  const signed = bytes.subarray(0, 4).toString('ascii') === 'Cr24' ? verifyCrx(bytes, { expectedExtensionId: expected || parsed.extensionId, limits }) : undefined;
+  // A CRX of the 0.6.0+ release key legitimately signs a different ID than a pre-0.6.0
+  // registered copy; the carry keeps the registered key and the signature stays verified.
+  const carryApplies = carriedPreparedKey(null, carryKey, expected || parsed.extensionId) === carryKey;
+  const signed = bytes.subarray(0, 4).toString('ascii') === 'Cr24' ? verifyCrx(bytes, { expectedExtensionId: carryApplies ? undefined : (expected || parsed.extensionId), limits }) : undefined;
   if (parsed.kind === 'store' && !signed) fail('INVALID_CRX', 'The Web Store returned a package without a verified CRX signature.');
   const entries = unpackZip(signed ? signed.archive : bytes, { limits });
   let manifestEntry = entries.find(x => x.name === 'manifest.json' && !x.directory);
@@ -463,7 +477,9 @@ export async function prepareExtensionSource({ source, expectedExtensionId, dest
   const root = await fs.realpath(destinationRoot);
   const archiveHash = sha256(bytes);
   const directory = join(root, (signed?.extensionId || 'package') + '-' + archiveHash.slice(0, 32));
-  const id = identity(manifest, directory, signed?.publicKey); assertIdentity(id.extensionId, expected || parsed.extensionId);
+  const keyBeforeCarry = manifest.key;
+  manifest.key = carriedPreparedKey(manifest.key, carryKey, expected || parsed.extensionId);
+  const id = identity(manifest, directory, manifest.key === keyBeforeCarry ? signed?.publicKey : undefined); assertIdentity(id.extensionId, expected || parsed.extensionId);
   const stage = await fs.mkdtemp(join(root, '.prepare-')); const expectedFiles = new Map(); const omittedPaths = [];
   try {
     for (const entry of entries) {

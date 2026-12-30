@@ -577,10 +577,10 @@ function publicPrepared(prepared) {
     name: prepared.manifest.name, managed: prepared.managed, identity: prepared.identity, provenance: prepared.provenance };
 }
 
-async function prepare(request, binding, destinationRoot, signal) {
+async function prepare(request, binding, destinationRoot, signal, carryKey) {
   const { prepareExtensionSource } = await import('../src/extension-sources.mjs');
   return prepareExtensionSource({ source: request.source, expectedExtensionId: request.extensionId,
-    destinationRoot, browserVersion: binding.identity.browserVersion, signal });
+    destinationRoot, browserVersion: binding.identity.browserVersion, signal, carryKey });
 }
 
 async function packagedOwner(target, binding, extensionId) {
@@ -657,6 +657,9 @@ async function updateFiles(request, binding, locations, journal, save, previous,
     'EXTENSION_RELOAD_UNAVAILABLE', 'A fast update requires an enabled, persistently registered unpacked extension.');
   await requireDeveloperMode(binding, request.extensionId, previous.path);
   const target = await fs.realpath(previous.path);
+  // An unpacked copy older than 0.6.0 registered the pre-0.6.0 manifest key; its update keeps that key.
+  const carryKey = (await import('./lib/extension-file-policy.mjs')).legacyManifestKeyPlan(
+    await readJson(path.join(target, 'manifest.json'), {}), request.extensionId)?.carryKey;
   const registry = await readJson(locations.registryPath, { extensions: {} });
   const remembered = registry.extensions[request.extensionId];
   const { parseExtensionSource } = await import('../src/extension-sources.mjs');
@@ -665,7 +668,7 @@ async function updateFiles(request, binding, locations, journal, save, previous,
   assert(parseExtensionSource(source).kind === 'path', 'LOCAL_SOURCE_REQUIRED',
     'Fast file update accepts a local unpacked directory, ZIP or CRX on the physical browser host.');
   journal.phase = 'preparing-source'; journal.extensionId = request.extensionId; await save();
-  const prepared = await prepare({ source }, binding, path.join(locations.operation, 'packages'), signal);
+  const prepared = await prepare({ source }, binding, path.join(locations.operation, 'packages'), signal, carryKey);
   const { promoteExtensionFiles } = await import('./lib/extension-file-update.mjs');
   const promote = reload => promoteExtensionFiles({ prepared, target, extensionId: request.extensionId,
     checkWritableScope: () => proveFileScope(request, binding, locations, target, remembered),

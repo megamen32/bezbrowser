@@ -559,6 +559,28 @@ test('undispatched reload errors restore the previous package; an uncertain clic
   assert.equal(await fs.readFile(path.join(journal.fileUpdate.backupPath, 'worker.js'), 'utf8'), 'const generation = 1;');
 });
 
+test('a 0.5.1 unpacked copy updates to the current release under its previous manifest key', async t => {
+  const legacyKey = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoyr2JIZXTsCWbeS5lOM+mkDXo4PANgbcyLYcy8DEDiiCrE84Ln5mgH8eSYy/cZDiRsz376vYQPWiLgcQOX0PQciTFe3GAplfRTktTP3fZhtLuKIc8UszWSjGreMDTtZhbHthvMq1A8/e8wk0VDEbpfEfeQTDSbCeBgHUAn327t0ZhAv2jAXuVx6Stmu0+4iD65VOISExD41D+CBjZ1aRzmGxRUCXQnXus2eT+q3t8i5jcua+7fclUqf2r+IzxtfOBR95n1WB8Z8vk3RrrFb5EeC77XKFjMclZmgCLhgPtdi1VwtNhOocUZg75/SxkG4tWmGw7Z79YlOpzhrAw1W5nQIDAQAB';
+  const currentKey = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuutl0oKcM9XYc9IQivK20cah017cInClqsANx0TMsNfwyrQwb2T2/26GLqKGOAkWr9XxnXexeJ5jLwsVT4LRpYhc0S1d7NnehTCA1IGTMkUuSdPow9NQOFfO511QZZoh4hffMzdWP5S/W+GWc4dFxFVd7X6+1KNw2SoYesVkbcqaxojX1AbIeKRzPTvQvTt5bXzFo/6bv+agGYaUqf/Ryu26IJqDOxTh+NMI74KrKK76uvA+AdtzgOLDpX3SsZKXNSHtYqGDd8Xy7vt7PiuwOwV8Z0R8Zuik6+ZsYXGGyCP07QVvpVvnSpMNIYsyjBozO/ZhPDlX4XQKaaSmFcZV6wIDAQAB';
+  const f = await fileUpdateFixture(t, legacyKey);
+  assert.equal(f.extensionId, extensionIdFromKey(legacyKey));
+  const current = { name: 'Same version', manifest_version: 3, version: '0.8.14',
+    background: { service_worker: 'worker.js' }, key: currentKey };
+  const source = path.join(f.root, 'current.zip');
+  await fs.writeFile(source, storedZip({ 'manifest.json': JSON.stringify(current), 'worker.js': 'const generation = 2;' }));
+  await assert.rejects(prepareExtensionSource({ source, expectedExtensionId: f.extensionId, destinationRoot: path.join(f.root, 'staged') }),
+    { code: 'EXTENSION_ID_MISMATCH' });
+  const prepared = await prepareExtensionSource({ source, expectedExtensionId: f.extensionId,
+    destinationRoot: path.join(f.root, 'staged'), carryKey: legacyKey });
+  assert.equal(prepared.manifest.key, legacyKey);
+  const result = await f.run({ prepared });
+  assert.equal(result.changed, true);
+  const installed = JSON.parse(await fs.readFile(path.join(f.target, 'manifest.json'), 'utf8'));
+  assert.equal(installed.version, '0.8.14');
+  assert.equal(installed.key, legacyKey);
+  assert.equal(extensionIdFromKey(installed.key), f.extensionId);
+});
+
 test('fast file ownership requires a managed target and the scope of all physical registrations', async t => {
   const f = await fileUpdateFixture(t);
   const binding = await verifyProfileBinding(f.profile);
