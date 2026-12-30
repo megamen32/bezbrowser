@@ -205,7 +205,7 @@ export function nativeRequestPlan(request, { platform, guiChild, actions, mutati
     verifyExecutable: !['bootstrap', 'confirm_update_files', 'adoption_probe', 'adopt_existing'].includes(request.action) &&
       !(request.action === 'update_files' && (platform === 'darwin' || request.bridgeReload === true)) },
   gui: platform === 'darwin' && mutationActions.includes(request.action) && request.action !== 'adopt_existing' &&
-    !(request.action === 'update_files' && request.bridgeReload === true) && guiChild !== '1' };
+    !(request.action === 'update_files' && request.bridgeReload === true && request.browserConnected === true) && guiChild !== '1' };
 }
 
 // Chrome runs one process per user-data directory. Closing that process closes the

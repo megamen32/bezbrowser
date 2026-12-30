@@ -186,12 +186,15 @@ test('adoption receipt write failure keeps a non-durable unknown result', () => 
 test('native request plan isolates GUI and executable effects from validated actions', () => {
   const context = { platform: 'darwin', actions: ['update_files', 'adopt_existing', 'confirm_update_files', 'probe'],
     mutationActions: ['update_files', 'adopt_existing'] };
-  for (const [input, gui, verifyExecutable] of [[request, true, false], [{ ...request, bridgeReload: true }, false, false],
+  for (const [input, gui, verifyExecutable] of [[request, true, false], [{ ...request, bridgeReload: true, browserConnected: true }, false, false],
     [{ ...request, action: 'adopt_existing' }, false, false], [{ ...request, action: 'confirm_update_files' }, false, false],
     [{ version: 1, action: 'probe' }, false, true]]) {
     const result = nativeRequestPlan(input, context); assert.equal(result.gui, gui); assert.equal(result.binding.verifyExecutable, verifyExecutable);
   }
   assert.equal(nativeRequestPlan(request, { ...context, guiChild: '1' }).gui, false);
+  // A closed profile is reloaded in the open Chrome, which only the signed-in user's session may do.
+  for (const [browserConnected, gui] of [[true, false], [false, true]])
+    assert.equal(nativeRequestPlan({ ...request, action: 'update_files', bridgeReload: true, browserConnected }, context).gui, gui);
   assert.equal(nativeRequestPlan(request, { ...context, platform: 'linux' }).binding.verifyExecutable, true);
   for (const [input, code] of [[null, 'INVALID_REQUEST'], [{ ...request, extensionId: 'bad' }, 'INVALID_EXTENSION_ID'],
     [{ ...request, extensionId: undefined }, 'EXTENSION_ID_REQUIRED'], [{ ...request, requestId: '' }, 'REQUEST_ID_REQUIRED'],
