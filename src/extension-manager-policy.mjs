@@ -150,13 +150,6 @@ export const fleetManagementComplete = profiles => profiles.every(item =>
   item.status === 'completed' && (!item.verification || item.verification.live === 'verified'));
 export const fleetUpdateComplete = (profiles, selectedCount) => profiles.length === selectedCount &&
   profiles.every(profile => profile.status === 'completed' && profile.result?.verification?.live === 'verified');
-// Outside macOS the removal is asked of Chrome by the BezBrowser extension, and Chrome accepts it only after a click.
-export function uninstallRefusal(action, error) {
-  if (action !== 'uninstall' || !/requires a user gesture/i.test(error?.message ?? '')) return error;
-  return new BrowserError('UNINSTALL_NEEDS_RESTART', 'Chrome refuses a removal asked for by another extension, so nothing was removed. '
-    + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this Chrome.',
-  { dispatched: false, outcomeUnknown: false, next_action: 'lifecycle:"restart"' });
-}
 // An install or removal through the open Chrome uses a tab of its own and leaves every leased tab as it is.
 export function leaseGuardDecision({ action, restart = false, affectedBrowserIds, foreignLeases, force }) {
   if (action === 'connect' || (['install', 'uninstall'].includes(action) && !restart) || force || !foreignLeases.length) return { allow: true };

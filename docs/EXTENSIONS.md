@@ -82,7 +82,7 @@ with `status` and the same `requestId`.
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
 | browser_command_status | MCP ledger | Inspect a receipt by commandId |
 
-All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Chrome refuses a removal that one extension asks for another without a click, so on macOS the native executor presses Remove on the extension's own page and confirms Chrome's dialog, with the browser left open and in profiles without the BezBrowser extension too. On Linux and Windows such a request answers `UNINSTALL_NEEDS_RESTART` and removes nothing.
+All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Chrome refuses a removal that one extension asks for another without a click, so on macOS the native executor presses Remove on the extension's own page and confirms Chrome's dialog, with the browser left open and in profiles without the BezBrowser extension too. The machine that runs the browser decides: elsewhere such a request answers `UNINSTALL_NEEDS_RESTART` and removes nothing.
 
 ## Agent workflow
 

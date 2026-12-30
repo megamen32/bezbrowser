@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { restartRequested } from '../../src/extension-lifecycle.mjs';
 
 const fail = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) });
 const require = (condition, code, message) => { if (!condition) throw fail(code, message); };
@@ -122,6 +121,19 @@ export function confirmedFileJournal(journal, proof, finishedAt) {
       previousBootId: proof.previousBootId, bootId: proof.bootId, epoch: proof.epoch,
       chatInbox: { schemaVersion: 1, queueId: proof.chatInbox.queueId, revision: proof.chatInbox.revision, pending: proof.chatInbox.pending },
     } }, status: 'completed', phase: 'completed', finishedAt };
+}
+
+export const restartRequested = request => request.lifecycle === 'restart' || request.updateMode === 'restart';
+
+// Chrome lets no extension remove another one without a click. Only the machine that runs the browser can say
+// whether its open Chrome can be asked instead, and a restart is never chosen for the caller.
+export function uninstallPlan({ platform, family, request, installed }) {
+  if (restartRequested(request)) return { action: 'restart' };
+  if (!installed) return { action: 'absent' };
+  if (platform === 'darwin' && family === 'chrome') return { action: 'ui' };
+  return { action: 'stop', code: 'UNINSTALL_NEEDS_RESTART', next_action: 'lifecycle:"restart"',
+    message: 'This browser removes an extension only with a restart, so nothing was removed. '
+      + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this browser.' };
 }
 
 // Loading a folder whose extension is already registered from another folder moves the registration there

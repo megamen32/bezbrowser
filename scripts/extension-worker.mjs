@@ -17,8 +17,7 @@ import { extensionIdFromKey } from '../src/extension-sources.mjs';
 import bridgeManifest from '../extension/manifest.json' with { type: 'json' };
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
 import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
-import { restartRequested, uninstallThroughUi } from '../src/extension-lifecycle.mjs';
-import { existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
+import { restartRequested, uninstallPlan, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from './lib/extension-worker-policy.mjs';
 
@@ -755,20 +754,27 @@ async function installFast(request, binding, locations, journal, save, previous,
   return result;
 }
 
+async function forgetExtension(locations, extensionId) {
+  const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
+  if (!Object.hasOwn(registry.extensions, extensionId)) return;
+  delete registry.extensions[extensionId];
+  await writeJson(locations.registryPath, registry);
+}
+
 async function uninstallFast(request, binding, locations, journal, save, previous) {
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: request.extensionId, enabled: false, installed: false, uninstalled: true, journalPath: locations.journalPath };
-  if (!previous) return { ...result, idempotentNoop: true };
+  if (!previous) {
+    await forgetExtension(locations, request.extensionId);
+    return { ...result, idempotentNoop: true };
+  }
   const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionRemoval } = await import('./extension-worker-macos-reload.mjs');
   await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility();
   journal.extensionId = request.extensionId; journal.previous = previous; journal.phase = 'opening-extension-ui'; await save();
   if (!(await currentProcesses(binding)).processes.length) await connectProfile(binding, journal, save);
   const ui = await withMacExtensionRemoval(binding, request.extensionId, async () => { journal.phase = 'uninstalling'; await save(); });
   Object.assign(ui, await observeRemoval(binding, request.extensionId));
-  const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
-  if (Object.hasOwn(registry.extensions, request.extensionId)) {
-    delete registry.extensions[request.extensionId]; await writeJson(locations.registryPath, registry);
-  }
+  await forgetExtension(locations, request.extensionId);
   return { ...result, version: previous.version, previousInstallType: previous.installType, ui };
 }
 
@@ -783,8 +789,11 @@ async function performMutation(request, binding, locations, journal, save, signa
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
     return updateFiles(request, binding, locations, journal, save, previous, signal);
   }
-  if (request.action === 'uninstall' && uninstallThroughUi({ platform: process.platform, family: binding.browser.family, request }))
-    return uninstallFast(request, binding, locations, journal, save, previous);
+  if (request.action === 'uninstall') {
+    const plan = uninstallPlan({ platform: process.platform, family: binding.browser.family, request, installed: Boolean(previous) });
+    if (plan.action === 'stop') throw fail(plan.code, plan.message, { extensionId: request.extensionId, next_action: plan.next_action, dispatched: false });
+    if (plan.action !== 'restart') return uninstallFast(request, binding, locations, journal, save, previous);
+  }
   if (request.action === 'bootstrap') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
     return syncBootstrap(request, binding, previous, locations, journal, save);
@@ -915,10 +924,7 @@ async function performMutation(request, binding, locations, journal, save, signa
     journal.registrationCommitted = true; await save();
     assert(!(await readNativeExtensions(binding)).some(value => value.extensionId === request.extensionId),
       'NATIVE_UNINSTALL_NOT_OBSERVED', 'The extension remains in native preferences after unregistration.');
-    const registry = await readJson(locations.registryPath, { version: 1, extensions: {} });
-    if (Object.hasOwn(registry.extensions, request.extensionId)) {
-      delete registry.extensions[request.extensionId]; await writeJson(locations.registryPath, registry);
-    }
+    await forgetExtension(locations, request.extensionId);
   } else assert(closedEntry, 'EXTENSION_NOT_INSTALLED', 'The extension disappeared while the browser was closing.');
   journal.phase = 'starting-browser'; await save();
   await startBrowser(binding, journal, save);
