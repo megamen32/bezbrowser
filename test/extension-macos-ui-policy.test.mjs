@@ -7,7 +7,7 @@ const outcome = (mode, receipt, stderr) => nativeStepOutcome({ mode, stdout: rec
 
 test('every native step has exactly one successful status', () => {
   for (const [mode, status] of [['profile', 'ready'], ['probe', 'ready'], ['developer', 'ready'], ['press', 'reloaded'],
-    ['install', 'installed'], ['store', 'installed'], ['uninstall-confirm', 'confirmed']]) {
+    ['install', 'installed'], ['store', 'installed'], ['remove', 'removed']]) {
     assert.equal(stepSucceeded(mode, status), true, mode);
     assert.equal(outcome(mode, { status }).ok, true, mode);
     assert.equal(stepSucceeded(mode, 'unknown'), false, mode);

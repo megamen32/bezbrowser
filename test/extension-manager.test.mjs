@@ -308,38 +308,46 @@ test('real service gates unbound native profiles sharing one Chrome data directo
   await assert.rejects(service.callTool('browser_extensions', { action: 'list', profileId: 'fixture' }), { code: 'BROWSER_NOT_BOUND' });
 });
 
-test('connected uninstall uses chrome.management and verifies live absence', async t => {
-  const bridge = new Bridge(['b']);
-  const operations = [];
+test('a removal goes to the native executor in every profile, connected or not, beside foreign leases', async t => {
+  const bridge = new Bridge(['b0']);
   bridge.command = async ({ operation }) => {
-    operations.push(operation);
-    if (operation === 'extensions.get') throw new Error('No extension with this ID');
-    return { uninstalled: true, extensionId };
+    assert.equal(operation, 'extensions.list');
+    return { extensions: [] };
   };
-  const { manager } = managerFixture(t, async () => {
-    throw new Error('The macOS confirmation helper is not needed on Linux.');
-  }, [profile({ browserId: 'b' })], bridge);
-  const result = await manager.call('uninstall', { extensionId, requestId: 'remove' });
-  assert.equal(result.extensionId, extensionId);
-  assert.equal(result.enabled, false);
-  assert.deepEqual(operations, ['extensions.uninstall', 'extensions.get']);
+  const requests = [];
+  const profiles = [profile({ browserId: 'b0' }), profile({ id: 'offline', browserId: 'b1', directory: 'Profile 1' })];
+  const { manager, store } = managerFixture(t, async (_profile, request) => {
+    requests.push(request);
+    return { action: 'uninstall', extensionId, enabled: false, installed: false, uninstalled: true };
+  }, profiles, bridge);
+  store.acquire({ browserId: 'b0', tabId: 7, principal: 'bob' });
+  const result = await manager.call('uninstall', { profile: '*', extensionId, requestId: 'mac', verificationTimeoutMs: 1 }, { principal: 'alice' });
+  assert.deepEqual(result.profiles.map(item => [item.status, item.enabled]), [['completed', false], ['completed', false]], JSON.stringify(result));
+  assert.deepEqual(requests.map(request => [request.action, request.lifecycle]), [['uninstall', undefined], ['uninstall', undefined]]);
+  await assert.rejects(manager.call('uninstall', { profileId: 'offline', extensionId, lifecycle: 'restart', requestId: 'close' }, { principal: 'alice' }),
+    { code: 'PROFILE_IN_USE' });
 });
 
-test('connected enable, disable and uninstall use one durable request and bridge dispatch', async t => {
+test('an executor that could remove only with a restart is not restarted unasked', async t => {
+  const bridge = new Bridge(['b']);
+  bridge.command = async () => { throw new Error('unexpected'); };
+  const { manager } = managerFixture(t, async () => {
+    throw Object.assign(new Error('needs a restart'), { code: 'UNINSTALL_NEEDS_RESTART', details: { dispatched: false } });
+  }, [profile({ browserId: 'b' })], bridge);
+  await assert.rejects(manager.call('uninstall', { extensionId, requestId: 'refused' }), error =>
+    error.code === 'UNINSTALL_NEEDS_RESTART' && error.details.dispatched === false);
+});
+
+test('connected enable and disable use one durable request and bridge dispatch', async t => {
   const bridge = new Bridge(['b']);
   const operations = [];
   bridge.command = async ({ operation, args }) => {
     operations.push({ operation, args });
-    if (operation === 'extensions.get') {
-      if (args.extensionId === extensionId && operations.some(item => item.operation === 'extensions.uninstall'))
-        throw new Error('No extension with this ID');
-      return { extension: { id: extensionId, version: '1.0', enabled: true } };
-    }
-    if (operation === 'extensions.enable') return { extensionId, version: '1.0', enabled: args.enabled };
-    return { extensionId, version: '1.0', uninstalled: true };
+    if (operation === 'extensions.get') return { extension: { id: extensionId, version: '1.0', enabled: true } };
+    return { extensionId, version: '1.0', enabled: args.enabled };
   };
   const { manager, store } = managerFixture(t, async () => {
-    throw new Error('The macOS confirmation helper is not needed on Linux.');
+    throw new Error('No native step belongs to these actions.');
   }, [profile({ browserId: 'b' })], bridge);
   for (const [action, expected] of [['enable', true], ['disable', false]]) {
     const args = { action, extensionId, requestId: `connected-${action}` };
@@ -350,16 +358,8 @@ test('connected enable, disable and uninstall use one durable request and bridge
     const replay = await manager.call(action, args, { principal: 'alice' });
     assert.deepEqual(replay, first);
   }
-  const uninstallArgs = { extensionId, requestId: 'connected-uninstall' };
-  const [removed, replayed] = await Promise.all([
-    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
-    manager.call('uninstall', uninstallArgs, { principal: 'alice' }),
-  ]);
-  assert.deepEqual(removed, replayed);
-  assert.equal(operations.filter(item => item.operation === 'extensions.uninstall').length, 1);
   assert.equal(store.commandFind('connected-enable', 'alice').status, 'completed');
   assert.equal(store.commandFind('connected-disable', 'alice').status, 'completed');
-  assert.equal(store.commandFind('connected-uninstall', 'alice').status, 'completed');
 });
 
 test('a compact multi-profile retry reshapes a previously full stored result', async t => {

@@ -18,7 +18,7 @@ func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -
 }
 
 let args = CommandLine.arguments
-guard args.count == 12, ["profile", "probe", "press", "developer", "install", "store", "uninstall-confirm"].contains(args[1]),
+guard args.count == 12, ["profile", "probe", "press", "developer", "install", "store", "remove"].contains(args[1]),
       let pid = Int32(args[2]), let wid = Int(args[3]), let tid = Int(args[4]),
       args[7].range(of: "^[a-p]{32}$", options: .regularExpression) != nil,
       args[8].range(of: "^chrome://version/#bezbrowser-[a-f0-9-]+$", options: .regularExpression) != nil
@@ -75,6 +75,7 @@ struct Evidence {
     var load = [AXUIElement]()
     var store = [AXUIElement]()
     var confirm = [AXUIElement]()
+    var remove = [AXUIElement]()
     var succeeded = false
     var failed = false
 }
@@ -85,7 +86,9 @@ let failures = Set(["Failed to load extension", "Ошибка загрузки",
 let developerLabels = ["developer mode", "режим разработчика"]
 let loadLabels = ["load unpacked", "загрузить распакованное", "загрузить распакованное расширение", "распаковать"]
 let storeLabels = ["add to chrome", "добавить в chrome"]
-let confirmLabels = ["add extension", "добавить расширение", "remove", "удалить", "uninstall", "удалить расширение"]
+let confirmLabels = ["add extension", "добавить расширение"]
+let removeConfirmLabels = ["remove", "удалить"]
+let cancelLabels = ["cancel", "отмена"]
 let skip = Set(["AXTabGroup", "AXToolbar", "AXMenuBar", "AXMenu", "AXTab", "AXPopUpButton"])
 let absPath = mode == "profile" ? profile : directory
 let pathForms = [absPath, (absPath as NSString).abbreviatingWithTildeInPath]
@@ -107,7 +110,7 @@ func collect() -> Evidence {
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
         var target = insideTarget
-        if web || mode == "uninstall-confirm" || mode == "store" {
+        if web || mode == "store" {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             target = target || text.contains(where: isTarget)
@@ -132,6 +135,9 @@ func collect() -> Evidence {
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
                 if role == "AXButton" && target && text.contains(where: { containsLabel($0, confirmLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.confirm.append(el) }
+                // The row has the same name in every language; the control in it is a link.
+                if mode == "remove" && dom == "remove-extension",
+                   let control = descendant(el, where: { ["AXLink", "AXButton"].contains(attr($0, "AXRole") as? String ?? "") }) { e.remove.append(control) }
                 if text.contains(where: completed.contains) { e.succeeded = true }
                 if text.contains(where: failures.contains) { e.failed = true }
             }
@@ -245,6 +251,43 @@ func chooseDirectory() {
     }
 }
 
+// Chrome asks for the removal in a dialog of its own, outside the page.
+func dialogButton(_ labels: [String]) -> AXUIElement? {
+    for window in attr(root, "AXWindows") as? [AXUIElement] ?? [] {
+        guard let dialog = descendant(window, where: { (attr($0, "AXSubrole") as? String) == "AXApplicationAlertDialog" }) else { continue }
+        if let found = descendant(dialog, where: { el in
+            (attr(el, "AXRole") as? String) == "AXButton" && (attr(el, "AXEnabled") as? Bool) != false &&
+                containsLabel(attr(el, "AXTitle") as? String ?? "", labels)
+        }) { return found }
+    }
+    return nil
+}
+func removeExtension(_ button: AXUIElement) -> Never {
+    note("looking for an earlier dialog")
+    guard dialogButton(removeConfirmLabels) == nil else {
+        finish("unavailable", "Chrome already shows another removal dialog.")
+    }
+    note("asking for the removal")
+    // The dialog can keep this call waiting, so its appearance is the evidence, not the returned value.
+    AXUIElementPerformAction(button, kAXPressAction as CFString)
+    note("waiting for the removal dialog")
+    guard waitFor(8, { dialogButton(removeConfirmLabels) }) != nil else {
+        if let cancel = dialogButton(cancelLabels) { AXUIElementPerformAction(cancel, kAXPressAction as CFString) }
+        finish("unavailable", "Chrome did not show its removal dialog.")
+    }
+    // Chrome ignores a press that comes right after the dialog appeared, to protect people from a slip.
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 0.7)
+        guard let confirm = dialogButton(removeConfirmLabels) else { break }
+        press(confirm, "Chrome could not confirm the removal.")
+        if waitFor(1.5, { dialogButton(removeConfirmLabels) == nil ? true : nil }) != nil { finish("removed", dispatched: true) }
+    }
+    guard dialogButton(removeConfirmLabels) == nil else {
+        finish("unknown", "Chrome's removal dialog stayed open.", dispatched: true)
+    }
+    finish("removed", dispatched: true)
+}
+
 func press(_ element: AXUIElement, _ message: String) {
     FileHandle.standardError.write(Data("AXPress dispatch\n".utf8))
     guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
@@ -252,25 +295,27 @@ func press(_ element: AXUIElement, _ message: String) {
     }
 }
 
-// Chrome builds the accessibility tree of a page only after it is first asked for.
-let deadline = Date().addingTimeInterval(8)
-while Date() < deadline {
-    if mode == "uninstall-confirm" {
-        let view = collect()
-        if let button = view.confirm.first {
-            press(button, "Chrome could not confirm the uninstall action.")
-            let completion = Date().addingTimeInterval(3)
-            while Date() < completion {
-                if collect().confirm.isEmpty { finish("confirmed", dispatched: true) }
-                Thread.sleep(forTimeInterval: 0.08)
-            }
-            finish("confirmed", dispatched: true)
-        }
+// Chrome builds the accessibility tree of a page only after it is first asked for, and in a browser
+// with many tabs the first answer takes longer than the search in it. So the time for the search
+// starts with the first text of the page.
+let patience = Date().addingTimeInterval(30)
+var deadline = Date().addingTimeInterval(8)
+func timeLeft() -> Bool {
+    let now = Date()
+    if pageWasActive && textsSeen == 0 && now < patience { deadline = now.addingTimeInterval(8) }
+    return now < deadline
+}
+note("waiting for the page")
+while timeLeft() {
+    guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
+    let view = collect()
+    if mode == "remove" {
+        if view.remove.count == 1 && activePage() { removeExtension(view.remove[0]) }
+        note("no Remove control yet, \(textsSeen) texts seen")
+        lastSeen = " (Remove controls: \(view.remove.count))"
         Thread.sleep(forTimeInterval: 0.10)
         continue
     }
-    guard activePage() else { Thread.sleep(forTimeInterval: 0.10); continue }
-    let view = collect()
     if mode == "developer" || mode == "install" {
         var dispatched = false
         if !view.developerOn, let toggle = view.developer.first {

@@ -375,14 +375,19 @@ test('real isolated browser install, disabled update, storage preservation, relo
   assert.deepEqual(replay.result.persistenceEvidence.browserPids, before);
   const completed = await runExtensionWorker({ ...f.request, action: 'status', requestId: 'reload-v2' });
   assert.equal(completed.result.status, 'completed'); assert.equal(completed.result.result.extensionId, extensionId);
-  const removed = await runExtensionWorker({ ...f.request, action: 'uninstall', requestId: 'uninstall-v2', extensionId });
+  if (process.platform !== 'darwin') {
+    const refused = await runExtensionWorker({ ...f.request, action: 'uninstall', requestId: 'uninstall-open', extensionId });
+    assert.equal(refused.error.code, 'UNINSTALL_NEEDS_RESTART');
+    assert.equal(refused.error.details.dispatched, false);
+  }
+  const removed = await runExtensionWorker({ ...f.request, action: 'uninstall', lifecycle: 'restart', requestId: 'uninstall-v2', extensionId });
   assert.equal(removed.ok, true, JSON.stringify(removed));
   assert.equal(removed.result.installed, false); assert.equal(removed.result.enabled, false);
   assert.equal(removed.result.uninstallScope, 'profile');
   cdp = await connectBrowser(f.profile.userDataDir);
   assert.equal((await cdp.call('Extensions.getExtensions')).extensions.some(value => value.id === extensionId), false);
   cdp.socket.close();
-  const removedAgain = await runExtensionWorker({ ...f.request, action: 'uninstall', requestId: 'uninstall-v2', extensionId });
+  const removedAgain = await runExtensionWorker({ ...f.request, action: 'uninstall', lifecycle: 'restart', requestId: 'uninstall-v2', extensionId });
   assert.equal(removedAgain.ok, true); assert.equal(removedAgain.result.idempotentReplay, true);
   assert.deepEqual(removedAgain.result.persistenceEvidence.browserPids, removed.result.persistenceEvidence.browserPids);
 });

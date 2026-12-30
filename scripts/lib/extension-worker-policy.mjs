@@ -125,6 +125,17 @@ export function confirmedFileJournal(journal, proof, finishedAt) {
 
 export const restartRequested = request => request.lifecycle === 'restart' || request.updateMode === 'restart';
 
+// Chrome lets no extension remove another one without a click. Only the machine that runs the browser can say
+// whether its open Chrome can be asked instead, and a restart is never chosen for the caller.
+export function uninstallPlan({ platform, family, request, installed }) {
+  if (restartRequested(request)) return { action: 'restart' };
+  if (!installed) return { action: 'absent' };
+  if (platform === 'darwin' && family === 'chrome') return { action: 'ui' };
+  return { action: 'stop', code: 'UNINSTALL_NEEDS_RESTART', next_action: 'lifecycle:"restart"',
+    message: 'This browser removes an extension only with a restart, so nothing was removed. '
+      + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this browser.' };
+}
+
 // Loading a folder whose extension is already registered from another folder moves the registration there
 // and keeps the extension's data. A package file is unpacked into a new folder each time, so for it the
 // version decides.
@@ -147,6 +158,7 @@ export function mutationRequestIdentity(request, binding) {
     ...(request.action === 'adopt_existing' ? { expectedPath: request.expectedPath,
       expectedVersion: request.expectedVersion, expectedFingerprint: request.expectedFingerprint } : {}),
     ...(request.action === 'install' && restartRequested(request) ? { installLifecycle: 'restart' } : {}),
+    ...(request.action === 'uninstall' && restartRequested(request) ? { uninstallLifecycle: 'restart' } : {}),
     ...(request.action === 'update_files' ? { fileScope: [...new Set(request.fileScope ?? [binding.identity.directory])].sort(),
       ...(request.bridgeReload === true ? { bridgeReload: true, bridgeBrowserId: request.profile.browserId } : {}) } : {}),
     binding: { ...binding.identity, browserVersion: undefined }, launchArgs: binding.launchArgs, env: binding.env, lifecycle: binding.lifecycle };
@@ -179,7 +191,7 @@ export function nativeRequestPlan(request, { platform, guiChild, actions, mutati
   require(request !== null && typeof request === 'object' && !Array.isArray(request) && request.version === 1 && actions.includes(request.action),
     'INVALID_REQUEST', 'Expected worker protocol version 1 and a supported action.');
   if (request.extensionId !== undefined) require(/^[a-p]{32}$/.test(request.extensionId), 'INVALID_EXTENSION_ID', 'extensionId must contain 32 letters a-p.');
-  if (['update', 'update_files', 'confirm_update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'confirm_uninstall', 'adoption_probe', 'adopt_existing'].includes(request.action))
+  if (['update', 'update_files', 'confirm_update_files', 'reload', 'connect', 'bootstrap', 'uninstall', 'adoption_probe', 'adopt_existing'].includes(request.action))
     require(/^[a-p]{32}$/.test(request.extensionId || ''), 'EXTENSION_ID_REQUIRED', 'An installed extensionId is required.');
   if (mutationActions.includes(request.action) || ['status', 'confirm_update_files'].includes(request.action))
     require(typeof request.requestId === 'string' && request.requestId.length > 0 && request.requestId.length <= 256,

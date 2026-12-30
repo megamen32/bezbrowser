@@ -150,9 +150,9 @@ export const fleetManagementComplete = profiles => profiles.every(item =>
   item.status === 'completed' && (!item.verification || item.verification.live === 'verified'));
 export const fleetUpdateComplete = (profiles, selectedCount) => profiles.length === selectedCount &&
   profiles.every(profile => profile.status === 'completed' && profile.result?.verification?.live === 'verified');
-// An install through the open Chrome uses a tab of its own and leaves every leased tab as it is.
+// An install or removal through the open Chrome uses a tab of its own and leaves every leased tab as it is.
 export function leaseGuardDecision({ action, restart = false, affectedBrowserIds, foreignLeases, force }) {
-  if (action === 'connect' || (action === 'install' && !restart) || force || !foreignLeases.length) return { allow: true };
+  if (action === 'connect' || (['install', 'uninstall'].includes(action) && !restart) || force || !foreignLeases.length) return { allow: true };
   return { allow: false, code: 'PROFILE_IN_USE', details: { affectedBrowserIds,
     leaseCount: foreignLeases.length, expiresAt: Math.max(...foreignLeases.map(lease => lease.expiresAt)), dispatched: false } };
 }

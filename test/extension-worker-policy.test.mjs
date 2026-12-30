@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
-  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
+  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
@@ -217,4 +217,16 @@ test('confirmRestart binds the durable mutation identity', () => {
   const base = { version: 1, action: 'reload', requestId: 'r', extensionId: id, profile: identity };
   assert.deepEqual(mutationRequestIdentity(base, binding), mutationRequestIdentity({ ...base }, binding));
   assert.notDeepEqual(mutationRequestIdentity({ ...base, confirmRestart: true }, binding), mutationRequestIdentity(base, binding));
+});
+
+test('a removal never turns into a restart by itself', () => {
+  const plan = change => uninstallPlan({ platform: 'darwin', family: 'chrome', request: {}, installed: true, ...change }).action;
+  assert.equal(plan(), 'ui');
+  assert.equal(plan({ request: { lifecycle: 'ui' } }), 'ui');
+  for (const other of [{ platform: 'linux' }, { platform: 'win32' }, { family: 'chromium' }]) {
+    assert.equal(plan(other), 'stop');
+    assert.equal(plan({ ...other, installed: false }), 'absent');
+    assert.equal(plan({ ...other, request: { lifecycle: 'restart' } }), 'restart');
+  }
+  assert.equal(plan({ request: { updateMode: 'restart' } }), 'restart');
 });

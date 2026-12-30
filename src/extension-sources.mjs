@@ -373,7 +373,7 @@ function identity(manifest, directory, signingKey) {
   return key ? { extensionId: extensionIdFromKey(key), kind: signingKey ? 'crx-key' : 'manifest-key', pathBound: false } :
     { extensionId: extensionIdFromPath(directory), kind: 'path', pathBound: true };
 }
-// A copy older than 0.6.0 registered a different manifest key; its update keeps that key so
+// A copy registered under BezBrowser's first manifest key keeps it in every update, so that
 // Chrome still sees the same extension. shortcut: an unpacked directory source is never
 // rewritten and still requires an exact ID match.
 export function carriedPreparedKey(preparedKey, carryKey, expectedExtensionId) {

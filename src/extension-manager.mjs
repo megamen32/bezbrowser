@@ -473,33 +473,10 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const startedAt = Date.now();
     const requestId = args.requestId ?? context.requestId ?? randomUUID();
     const connection = await ensureConnected(profile, args.extensionId, context, requestId);
-    const operation = action === 'uninstall' ? 'extensions.uninstall' : 'extensions.enable';
-    const command = bridge.command({ browserId: connection.browserId, operation,
-      args: { extensionId: args.extensionId, ...(operation === 'extensions.enable' ? { enabled: action === 'enable' } : {}) },
+    const result = await bridge.command({ browserId: connection.browserId, operation: 'extensions.enable',
+      args: { extensionId: args.extensionId, enabled: action === 'enable' },
       principal: context.principal || 'owner', requestId, requestHash, recordReceipt: false, timeoutMs: args.timeoutMs });
-    let confirmationError;
-    if (action === 'uninstall' && process.platform === 'darwin') {
-      await delay(50);
-      try {
-        const request = requestFor(profile, 'confirm_uninstall', namespace(context.principal || 'owner', requestId), { extensionId: args.extensionId });
-        await runWorker(profile, request, { mutation: true, timeoutMs: Math.min(args.timeoutMs ?? 15000, 15000) });
-      } catch (error) { confirmationError = error; }
-    }
-    let result;
-    try { result = await command; }
-    catch (error) {
-      if (confirmationError) throw confirmationError;
-      throw error;
-    }
-    let remaining = false;
-    if (action === 'uninstall') {
-      remaining = await bridge.command({ browserId: connection.browserId, operation: 'extensions.get',
-        args: { extensionId: args.extensionId }, principal: context.principal || 'owner', requestId: requestId + ':verify', recordReceipt: false, timeoutMs: args.timeoutMs })
-        .then(() => true, error => /not found|does not exist|No extension/i.test(error?.message ?? '') ? false : true);
-      if (remaining) fail('EXTENSION_VERIFY_MISMATCH', 'Chrome still reports the extension after uninstall.', { extensionId: args.extensionId });
-    }
-    if (confirmationError && action === 'uninstall' && remaining) throw confirmationError;
-    return profileReceipt(profile, action === 'uninstall' ? { ...result, uninstalled: true, extensionId: args.extensionId } : result, startedAt);
+    return profileReceipt(profile, result, startedAt);
   }
   async function connectedReadback(action, args, profile, prior, principal) {
     const connection = connected(profile.browserId);
@@ -507,16 +484,6 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const requestId = `${prior.requestId}:readback`;
     const requestHash = digest({ browserId: connection.browserId, action: 'readback', extensionId: args.extensionId });
     try {
-      if (action === 'uninstall') {
-        const listed = await bridge.command({ browserId: connection.browserId, operation: 'extensions.list', args: {},
-          principal: 'native-verifier', requestId, requestHash, recordReceipt: false, timeoutMs: 10000 });
-        const extensions = Array.isArray(listed) ? listed : listed.extensions ?? listed.value;
-        if (!Array.isArray(extensions)) return { status: 'unknown' };
-        if (extensions.some(extension => extension.id === args.extensionId)) return { status: 'unknown' };
-        const result = profileReceipt(profile, { extensionId: args.extensionId, uninstalled: true }, Date.now());
-        store.commandReconcile(prior.commandId, principal, result);
-        return terminalStatus(profile, store.commandFind(prior.requestId, principal), prior.requestId);
-      }
       const current = await bridge.command({ browserId: connection.browserId, operation: 'extensions.get',
         args: { extensionId: args.extensionId }, principal: 'native-verifier', requestId, requestHash, recordReceipt: false, timeoutMs: 10000 });
       const extension = current.extension ?? current;
@@ -694,8 +661,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       return { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), ...result };
     }
     let connectedMutation;
-    if (['enable', 'disable'].includes(action) ||
-        (action === 'uninstall' && args.lifecycle !== 'restart' && args.updateMode !== 'restart')) {
+    if (['enable', 'disable'].includes(action)) {
       if (!args.extensionId) fail('EXTENSION_REQUIRED', action + ' requires an extensionId.', { dispatched: false });
       if (!profile.browserId) fail('BROWSER_NOT_BOUND', 'This native profile has no browserId binding.', { dispatched: false });
       if (!connected(profile.browserId)) {
@@ -703,8 +669,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           requestId: (args.requestId ?? randomUUID()) + ':connect', verificationTimeoutMs: 15000 }, context);
       }
       const connectedPayload = requestFor(profile, action, namespace(principal, requestId), {
-        extensionId: args.extensionId,
-        ...(action === 'enable' || action === 'disable' ? { enabled: action === 'enable' } : {}),
+        extensionId: args.extensionId, enabled: action === 'enable',
       });
       connectedMutation = { requestHash: digest({ payload: connectedPayload, executor: profile.executor, force: args.force === true }),
         payload: connectedPayload };
