@@ -14,7 +14,7 @@ import {createUserInterfaceBridge,CHAT_OPERATIONS} from './user-interface.js';
 import { createForeignFrames } from './foreign-frames.js';
 import {createAccountTransfer,ACCOUNT_OPERATIONS} from './account-transfer.js';
 import { applyGroupLease, cleanupClosedEpoch, cleanupOtherEpochs, createSessionTab,
-  rememberNativeChild, removeLeaseTab, waitForLeaseGroups } from './session-groups.js';
+  rememberNativeChild, removeLeaseTab, waitForLeaseGroups, listCreatedOpenTabs, forgetCreatedTab } from './session-groups.js';
 
 // This literal belongs to the executing worker, never the mutable manifest on disk.
 export const RUNTIME_CODE_VERSION = '0.8.14';
@@ -63,7 +63,7 @@ export function createExecutor({ chrome, now = Date.now,
   const runRegistrations = new Map();
   const executionFrames = new Map();
   let fallbackScripts = [];
-  let profileTabLimit = tabLimit;
+  let profileTabLimit = Number.isSafeInteger(tabLimit) && tabLimit >= 1 ? tabLimit : 20;
   let latestConnection;
   let disposed = false;
   const host={chrome,cdp,evaluate,guard,now,emit,keyDescription,dispatchKey,rememberInput,releaseInput,
@@ -139,6 +139,7 @@ export function createExecutor({ chrome, now = Date.now,
     clearTimeout(leaseTimers.get(id));leaseTimers.delete(id);
     void policy.forgetTab(id).catch(()=>{});
     groupUpdate(removeLeaseTab(chrome, id));
+    void forgetCreatedTab(chrome, id).catch(() => {});
     emit('tab.closed', { tabId: id, ...info });
   };
   const onReplaced = (addedTabId, removedTabId) => {
@@ -586,8 +587,9 @@ export function createExecutor({ chrome, now = Date.now,
         break;
       case 'tabs.create': {
         const openTabs = await chrome.tabs.query({});
+        const reusableTabIds = await listCreatedOpenTabs(chrome, openTabs);
         guard(command, connection, false);
-        const decision = tabCreationDecision({ openTabs: openTabs.length, tabLimit: profileTabLimit });
+        const decision = tabCreationDecision({ openTabs: reusableTabIds.length, tabLimit: profileTabLimit, reusableTabIds });
         if (!decision.allowed) fail(decision.code, decision.message, decision.details);
         const { tab, groupingError } = await createSessionTab(chrome, { ...args, active: args.active ?? false },
           command.sessionGroup, () => guard(command, connection, false), connection.epoch);
@@ -802,5 +804,5 @@ export function createExecutor({ chrome, now = Date.now,
     chrome.tabs.onReplaced?.removeListener(onReplaced);
   }
 
-  return { createConnection, updateLease, execute, cancel, disconnect, syncScripts, setTabLimit: value => { profileTabLimit = value; }, dispose };
+  return { createConnection, updateLease, execute, cancel, disconnect, syncScripts, setTabLimit: value => { profileTabLimit = Number.isSafeInteger(value) && value >= 1 ? value : 20; }, dispose };
 }

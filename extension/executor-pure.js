@@ -4,13 +4,13 @@ import { ExecutorError } from './common.js';
 
 export function fail(code, message, details) { throw new ExecutorError(code, message, details); }
 
-export function tabCreationDecision({ openTabs, tabLimit } = {}) {
+export function tabCreationDecision({ openTabs, tabLimit, reusableTabIds = [] } = {}) {
   if (!Number.isSafeInteger(tabLimit) || tabLimit < 1 || openTabs < tabLimit) return { allowed: true };
   return {
     allowed: false,
     code: 'TAB_LIMIT_REACHED',
-    message: `Tab limit ${tabLimit} reached for this Chrome profile; reuse an existing tab or close one before creating another.`,
-    details: { openTabs, tabLimit },
+    message: `Tab limit ${tabLimit} reached for BezBrowser tabs in this Chrome profile; reuse or close one of your tabs: ${reusableTabIds.join(', ') || 'none'}.`,
+    details: { openTabs, tabLimit, reusableTabIds },
   };
 }
 export function tabId(value) {
