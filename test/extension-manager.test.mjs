@@ -341,7 +341,10 @@ test('a removal that Chrome refuses is reported and leaves nothing behind that c
 
 test('on macOS an extension is removed by the native step in every profile, connected or not, beside foreign leases', async t => {
   const bridge = new Bridge(['b0']);
-  bridge.command = async ({ operation }) => { throw new Error(operation === 'extensions.get' ? 'No extension with this ID' : 'unexpected ' + operation); };
+  bridge.command = async ({ operation }) => {
+    assert.equal(operation, 'extensions.list');
+    return { extensions: [] };
+  };
   const requests = [];
   const profiles = [profile({ browserId: 'b0' }), profile({ id: 'offline', browserId: 'b1', directory: 'Profile 1' })];
   const { manager, store } = managerFixture(t, async (_profile, request) => {
@@ -349,7 +352,7 @@ test('on macOS an extension is removed by the native step in every profile, conn
     return { action: 'uninstall', extensionId, enabled: false, installed: false, uninstalled: true };
   }, profiles, bridge, {}, 'darwin');
   store.acquire({ browserId: 'b0', tabId: 7, principal: 'bob' });
-  const result = await manager.call('uninstall', { profile: '*', extensionId, requestId: 'mac' }, { principal: 'alice' });
+  const result = await manager.call('uninstall', { profile: '*', extensionId, requestId: 'mac', verificationTimeoutMs: 1 }, { principal: 'alice' });
   assert.deepEqual(result.profiles.map(item => [item.status, item.enabled]), [['completed', false], ['completed', false]], JSON.stringify(result));
   assert.deepEqual(requests.map(request => [request.action, request.lifecycle]), [['uninstall', undefined], ['uninstall', undefined]]);
   await assert.rejects(manager.call('uninstall', { profileId: 'offline', extensionId, lifecycle: 'restart', requestId: 'close' }, { principal: 'alice' }),
