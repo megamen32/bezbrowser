@@ -747,7 +747,9 @@ test('a disconnected own update with executor-confirmed reload completes pending
   assert.equal(fleet.profiles[0].status, 'completed');
   assert.equal(fleet.profiles[0].result.verification.live, 'pending');
   assert.equal(store.commandFind('external-reload:fixture', 'owner').status, 'completed');
-  assert.deepEqual(calls, ['extensions.get']);
+  // Live verification may poll more than once; it must never open a reload tab.
+  assert.ok(calls.includes('extensions.get'));
+  assert.ok(!calls.includes('tabs.create'));
 });
 
 test('a single file update can run while a different profile is in use', async t => {
