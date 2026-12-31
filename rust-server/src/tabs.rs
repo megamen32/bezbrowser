@@ -1,13 +1,10 @@
 use crate::{App, catalog::Route, protocol::NAME};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub type Leases = HashMap<(String, u64), Lease>;
-#[derive(Clone)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct Lease {
     client: String,
     epoch: String,
@@ -26,8 +23,14 @@ fn transition(
     now: u64,
     fresh: String,
 ) -> Result<Lease, Value> {
-    let active =
-        old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
+    let active = old.filter(|l| {
+        l.epoch == epoch
+            && (l.wire["expiresAt"].as_u64().unwrap_or(0) > now
+                || (!claim
+                    && l.wire["expiresAt"] == 0
+                    && l.client == client
+                    && args["leaseId"] == l.wire["leaseId"]))
+    });
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
     let takeover = |l: &&Lease| l.implicit && args["owner"].is_string();
@@ -105,22 +108,7 @@ async fn dispatch(
     };
     refuse_guarded(args)?;
     if name == "browser_status" {
-        let leases: Vec<_> = app
-            .leases
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|l| {
-                l.client == client
-                    && l.wire["expiresAt"].as_u64().unwrap() > now()
-                    && browsers.iter().any(|b| b["epoch"] == l.epoch)
-            })
-            .map(|l| {
-                let mut v = l.wire.clone();
-                v.as_object_mut().unwrap().remove("leaseId");
-                v
-            })
-            .collect();
+        let leases = visible_leases(app.leases.all()?, client, &browsers, now());
         return Ok(
             json!({"service":NAME,"protocol":1,"runtimeCodeVersion":app.catalog["version"],"runtimeVerification":1,"browsers":browsers,"leases":leases,"pendingCommands":0,"profileGates":[]}),
         );
@@ -137,18 +125,14 @@ async fn dispatch(
         let mut command = tab_command(args, epoch)?;
         let create = command["operation"] == "tabs.create";
         if !create {
-            let key = (browser.to_owned(), args["tabId"].as_u64().unwrap());
-            let mut leases = app.leases.lock().unwrap();
-            let lease = for_action(
-                leases.get(&key),
-                client,
-                epoch,
-                args,
-                now(),
-                Uuid::new_v4().to_string(),
-            )?;
-            command["lease"] = lease.wire.clone();
-            leases.insert(key, lease);
+            let tab = args["tabId"].as_u64().unwrap();
+            let at = now();
+            let fresh = Uuid::new_v4().to_string();
+            command["lease"] = app.leases.update(browser, tab, |old| {
+                let lease = for_action(old, client, epoch, args, at, fresh)?;
+                let wire = lease.wire.clone();
+                Ok((lease, wire))
+            })?;
         }
         let result = app
             .receipts
@@ -160,40 +144,44 @@ async fn dispatch(
         let tab = result["tabId"]
             .as_u64()
             .ok_or_else(|| json!({"code":"OUTCOME_UNKNOWN","message":"Missing created tab ID"}))?;
-        let key = (browser.to_owned(), tab);
-        let mut leases = app.leases.lock().unwrap();
-        let lease = for_action(
-            leases.get(&key),
-            client,
-            epoch,
-            &json!({"browserId":browser,"tabId":tab}),
-            now(),
-            Uuid::new_v4().to_string(),
-        )?;
-        let output = json!({"browserId":browser,"tab":result,"lease":lease.wire});
-        leases.insert(key, lease);
-        return Ok(output);
+        let at = now();
+        let fresh = Uuid::new_v4().to_string();
+        return app.leases.update(browser, tab, |old| {
+            let lease = for_action(
+                old,
+                client,
+                epoch,
+                &json!({"browserId":browser,"tabId":tab}),
+                at,
+                fresh,
+            )?;
+            let output = json!({"browserId":browser,"tab":result,"lease":lease.wire});
+            Ok((lease, output))
+        });
     }
     if extension_tool {
         let tab = args["tabId"]
             .as_u64()
             .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
-        let command = {
-            let key = (browser.to_string(), tab);
-            let mut leases = app.leases.lock().unwrap();
-            let lease = for_action(
-                leases.get(&key),
-                client,
-                epoch,
-                args,
-                now(),
-                Uuid::new_v4().to_string(),
-            )?;
-            let command = tool_call(name, args, tab, &lease, epoch);
-            leases.insert(key, lease);
-            command
-        };
-        return app.receipts.run(&app.bridge, client, command).await;
+        let at = now();
+        let fresh = Uuid::new_v4().to_string();
+        let mut command = app.leases.update(browser, tab, |old| {
+            let lease = for_action(old, client, epoch, args, at, fresh)?;
+            let command = if dynamic {
+                json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tool.call","args":{"name":name,"tabId":tab,"arguments":args},"lease":lease.wire})
+            } else {
+                action(name, args, &lease, epoch)?
+            };
+            Ok((lease, command))
+        })?;
+        if dynamic {
+            return app.receipts.run(&app.bridge, client, command).await;
+        }
+        if let Some(focus) = focus_step(&mut command)? {
+            app.bridge.command(focus).await?;
+        }
+        let result = app.bridge.command(command).await?;
+        return normalize(name, args, result);
     }
     if name != "browser_tab_release" {
         let tabs=app.bridge.command(json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tabs.list","args":{}})).await?;
@@ -210,26 +198,45 @@ async fn dispatch(
     let tab = args["tabId"]
         .as_u64()
         .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
-    let key = (browser.to_string(), tab);
-    let mut leases = app.leases.lock().unwrap();
     let claim = name == "browser_tab_claim";
-    let next = transition(
-        leases.get(&key),
-        client,
-        epoch,
-        args,
-        claim,
-        now(),
-        Uuid::new_v4().to_string(),
-    )?;
-    app.bridge.set_lease(browser, epoch, next.wire.clone())?;
-    let output = if claim {
-        next.wire.clone()
+    let at = now();
+    let fresh = Uuid::new_v4().to_string();
+    app.leases.update_then(
+        browser,
+        tab,
+        |old| {
+            let next = transition(old, client, epoch, args, claim, at, fresh)?;
+            let wire = next.wire.clone();
+            Ok((next, wire))
+        },
+        |wire| {
+            app.bridge.set_lease(browser, epoch, wire.clone())?;
+            Ok(lease_reply(claim, wire))
+        },
+    )
+}
+
+fn lease_reply(claim: bool, wire: Value) -> Value {
+    if claim {
+        wire
     } else {
-        json!({"released":true,"browserId":browser,"tabId":tab,"fence":next.wire["fence"]})
-    };
-    leases.insert(key, next);
-    Ok(output)
+        json!({"released":true,"browserId":wire["browserId"],"tabId":wire["tabId"],"fence":wire["fence"]})
+    }
+}
+
+fn visible_leases(leases: Vec<Lease>, client: &str, browsers: &[Value], now: u64) -> Vec<Value> {
+    leases
+        .into_iter()
+        .filter(|l| {
+            l.client == client
+                && l.wire["expiresAt"].as_u64().unwrap() > now
+                && browsers.iter().any(|b| b["epoch"] == l.epoch)
+        })
+        .map(|mut l| {
+            l.wire.as_object_mut().unwrap().remove("leaseId");
+            l.wire
+        })
+        .collect()
 }
 
 // One authenticated credential in this preview. Keep the extension's current fence across agent changes.
@@ -373,6 +380,42 @@ mod tests {
         }
     }
     #[test]
+    fn persisted_lease_visibility_is_bound_to_client_epoch_and_expiry() {
+        let args = json!({"browserId":"browser","tabId":7,"ttlMs":1000});
+        let lease = transition(None, "alice", "first", &args, true, 0, "token".into()).unwrap();
+        let lease: Lease = serde_json::from_str(&serde_json::to_string(&lease).unwrap()).unwrap();
+        for (client, peers, time, visible) in [
+            ("alice", json!([{"epoch":"first"}]), 999, true),
+            ("alice", json!([{"epoch":"next"}]), 999, false),
+            ("bob", json!([{"epoch":"first"}]), 999, false),
+            ("alice", json!([{"epoch":"first"}]), 1000, false),
+            ("alice", json!([]), 999, false),
+        ] {
+            let leases =
+                visible_leases(vec![lease.clone()], client, peers.as_array().unwrap(), time);
+            assert_eq!(leases.len(), usize::from(visible));
+            if visible {
+                assert_eq!(leases[0]["fence"], 1);
+                assert!(leases[0].get("leaseId").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn claim_and_release_keep_their_public_shapes() {
+        let wire = json!({"browserId":"browser","tabId":7,"fence":2,"leaseId":"token"});
+        for (claim, expected) in [
+            (true, wire.clone()),
+            (
+                false,
+                json!({"released":true,"browserId":"browser","tabId":7,"fence":2}),
+            ),
+        ] {
+            assert_eq!(lease_reply(claim, wire.clone()), expected);
+        }
+    }
+
+    #[test]
     fn lease_fences() {
         let old = transition(
             None,
@@ -424,6 +467,56 @@ mod tests {
         assert_eq!(forced.wire["fence"], 2);
         assert_eq!(forced.wire["leaseId"], "new");
     }
+    #[test]
+    fn pending_release_retry_republishes_same_fence_until_superseded() {
+        let args = json!({"browserId":"browser","tabId":7,"ttlMs":1000});
+        let claimed = transition(None, "alice", "epoch", &args, true, 0, "token".into()).unwrap();
+        let released = transition(
+            Some(&claimed),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            1,
+            "unused".into(),
+        )
+        .unwrap();
+        let retry = transition(
+            Some(&released),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            2,
+            "unused-again".into(),
+        )
+        .unwrap();
+        assert_eq!(retry.wire["fence"], released.wire["fence"]);
+        assert_eq!(retry.wire["leaseId"], released.wire["leaseId"]);
+        let next = transition(
+            Some(&released),
+            "alice",
+            "epoch",
+            &json!({"ttlMs":1000}),
+            true,
+            3,
+            "new-token".into(),
+        )
+        .unwrap();
+        assert!(
+            transition(
+                Some(&next),
+                "alice",
+                "epoch",
+                &json!({"leaseId":"token"}),
+                false,
+                4,
+                "ignored".into(),
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn implicit_lease_is_short_and_taken_over_by_an_explicit_claim() {
         let Ok(implicit) = for_action(None, "diag", "e", &json!({"tabId":1}), 0, "imp".into())
