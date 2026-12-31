@@ -245,7 +245,7 @@ test('an absent journal is definitive only in an exclusively reserved operation 
     [dir, false, true, 'read-journal'],
     [null, true, true, 'unknown'],
     [file, false, false, 'not-dispatched'],
-    [file, true, true, 'unknown'],
+    [file, true, true, 'not-dispatched'],
     [{ ...file, uid: 1000 }, false, true, 'unknown'],
     [{ ...file, size: 1 }, false, true, 'unknown'],
   ]) assert.equal(missingReceiptPlan({ entry, uid: 501, guiReserved, confirmNotDispatched }), expected);
