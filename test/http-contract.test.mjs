@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,mkdir,writeFile,rm,cp,appendFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,cp,appendFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {hostname,tmpdir,userInfo} from 'node:os';
@@ -215,4 +215,75 @@ test('native profile probe uses the existing one-shot extension worker',async()=
   };
   await exercise(undefined,false,{configure,verify});
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,false,{configure,verify});
+});
+
+test('native extension receipts survive a daemon change without restarting Chrome',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bez-native-receipts-'));
+  try {
+    const userDataDir=join(dir,'browser-data'),directory='Default';
+    const executable=join(dir,'fixture-browser');
+    const stateDir=join(dir,'worker-state');
+    const extensionId='a'.repeat(32);
+    await mkdir(join(userDataDir,directory),{recursive:true});
+    await writeFile(executable,'#!/bin/sh\n[ "$1" = "--version" ] || exit 1\nprintf "Google Chrome 140.0.0.0\\n"\n',{mode:0o700});
+    const profile={id:'fixture',userDataDir,directory,executable,stateDir,expectedHost:hostname(),expectedUid:userInfo().uid,
+      executor:{command:process.execPath,args:[fileURLToPath(new URL('../scripts/extension-worker.mjs',import.meta.url))]}};
+    const configure=()=>({extensionProfiles:[profile,
+      {...profile,id:'wrong-host',expectedHost:hostname()+'-wrong'},
+      {...profile,id:'unsupported-browser',browser:'chromium'},
+    ]});
+    let journal;
+    const run=async(binary,requestId,previousRequestId)=>exercise(binary,false,{configure,verify:async rpc=>{
+      const call=async(args,client='contract')=>{
+        const reply=await rpc('tools/call',{name:'browser_extensions',arguments:args},true,client);
+        assert.ok(reply.result?.structuredContent,JSON.stringify(reply));
+        return reply.result;
+      };
+      const selection={profileId:'fixture'};
+      const receipt=async(id,client)=>call({action:'status',...selection,requestId:id},client);
+      if(previousRequestId){
+        const crossDaemon=await receipt(previousRequestId);
+        assert.equal(crossDaemon.structuredContent.status,'completed');
+        assert.equal((crossDaemon.structuredContent.result.native??crossDaemon.structuredContent.result).extensionId,extensionId);
+      }
+      const uninstall={action:'uninstall',...selection,requestId,extensionId};
+      const first=await call(uninstall);
+      assert.equal(first.isError,undefined,JSON.stringify(first));
+      assert.equal(first.structuredContent.native.idempotentNoop,true);
+      assert.equal(first.structuredContent.native.uninstalled,true);
+      const journalPath=first.structuredContent.native.journalPath;
+      const before=await readFile(journalPath,'utf8');
+      if(!binary)journal={path:journalPath,bytes:before};
+
+      assert.equal((await receipt(requestId)).structuredContent.status,'completed');
+      const foreign=await receipt(requestId,'another-client');
+      assert.equal(foreign.structuredContent.status,'unknown');
+      assert.equal(foreign.structuredContent.error.code,'REQUEST_NOT_FOUND');
+      const duplicate=await call(uninstall);
+      assert.equal(duplicate.structuredContent.native.uninstalled,true);
+
+      const conflict=await call({...uninstall,extensionId:'b'.repeat(32)});
+      assert.equal(conflict.isError,true);
+      assert.equal(conflict.structuredContent.error.code,'IDEMPOTENCY_CONFLICT');
+      assert.equal(await readFile(journalPath,'utf8'),before);
+
+      const unbound=await call({action:'install',profileId:'wrong-host',requestId:'host-rejected',source:join(dir,'package')});
+      assert.equal(unbound.isError,true);
+      assert.equal(unbound.structuredContent.error.code,'HOST_MISMATCH');
+
+      const installId=requestId+'-install';
+      const rejected=await call({action:'install',profileId:'unsupported-browser',requestId:installId,source:join(dir,'package')});
+      assert.equal(rejected.isError,true);
+      assert.equal(rejected.structuredContent.error.code,'FAST_INSTALL_UNAVAILABLE');
+      const failed=await call({action:'status',profileId:'unsupported-browser',requestId:installId});
+      assert.equal(failed.structuredContent.status,'failed');
+      assert.equal(failed.structuredContent.error.code,'FAST_INSTALL_UNAVAILABLE');
+    }});
+    await run(undefined,'node-receipt');
+    if(process.env.BEZ_RUST_BIN){
+      await run(process.env.BEZ_RUST_BIN,'rust-receipt','node-receipt');
+      assert.equal(await readFile(journal.path,'utf8'),journal.bytes);
+      await run(process.env.BEZ_RUST_BIN,'new-rust-receipt','rust-receipt');
+    }
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });
