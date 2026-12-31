@@ -210,6 +210,14 @@ test('own finalization uses the durable reload checkpoint and confirms only a ve
     assert.throws(() => policy.validateNativeConfirmation(receipt, staged, ownId), error => error.code === 'OUTCOME_UNKNOWN' && error.details.outcomeUnknown);
 });
 
+test('confirmed external self reload is not duplicated and scoped durable holds stay scoped', () => {
+  const confirmed = { native: { ...native, reloadEvidence: { method: 'chrome-success-notification' } }, verification: { live: 'pending' } };
+  assert.equal(policy.shouldStartOwnReload(true, confirmed, true, ownId), false);
+  assert.deepEqual(policy.ownCompletionPlan(confirmed, ownId), { action: 'complete', confirm: false, cleanup: false });
+  assert.deepEqual(policy.holdFileScope({ result: { native: { fileScope: ['Default'] } } }), ['Default']);
+  assert.equal(policy.holdFileScope({ result: { native: {} } }), undefined);
+});
+
 test('accepted own errors and fleet completeness retain unknown gates until runtime proof', () => {
   const error = { code: 'PACKAGE_CHANGED' }, partial = { native: staged };
   const unknown = policy.acceptedOwnError(partial, error, false, ownId);

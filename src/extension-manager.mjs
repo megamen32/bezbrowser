@@ -771,7 +771,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, ownExtensionId(args.extensionId))
         ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
-        operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
+        operation: 'extensions.native.' + payload.action, taskId: context.taskId, fileScope: payload.fileScope,
+        connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
       gate.since = store.commandFind(requestId, principal).createdAt;
       let lateReceipt;
       const onTerminal = receipt => {
@@ -791,7 +792,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         };
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onSpawn, onTerminal });
         const resultPlan = updatePolicy.nativeUpdateResultPlan(fromFiles, native, args.extensionId, ownExtensionId(native.extensionId));
-        let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native };
+        let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId,
+          ...(payload.fileScope ? { fileScope: payload.fileScope } : {}), native };
         if (resultPlan === 'finalize-own') {
           store.commandCheckpointNative(commandId, principal, result);
           result = await finishOwnResult(profile, store.commandFind(requestId, principal), result,

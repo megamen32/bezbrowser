@@ -145,10 +145,13 @@ export function ownFinalizationPlan(prior, current, input, { start, waitMs }, br
     verificationWaitMs: start && canResumeReload(result, bridgeExtensionId) ? 1 : waitMs };
 }
 export const shouldStartOwnReload = (start, result, connected, bridgeExtensionId) =>
-  start && canResumeReload(result, bridgeExtensionId) && connected && result.verification.live !== 'verified';
+  start && canResumeReload(result, bridgeExtensionId) && connected && result.verification.live !== 'verified' &&
+  !(result.native?.reloadEvidence && !result.verification?.previousBootId);
+export const holdFileScope = prior => prior?.result?.fileScope ?? prior?.result?.native?.fileScope ?? prior?.fileScope;
 export function ownCompletionPlan(result, bridgeExtensionId) {
   if (!ownFinalizationRequired(result, bridgeExtensionId)) return { action: 'complete', confirm: false, cleanup: false };
-  if (result.verification.live !== 'verified') return { action: 'await' };
+  if (result.verification.live !== 'verified' &&
+      !(result.native?.reloadEvidence && !result.verification?.previousBootId)) return { action: 'await' };
   return { action: 'complete', confirm: Boolean(stagedFileReceipt(result.native, bridgeExtensionId)), cleanup: true };
 }
 export function validateNativeConfirmation(confirmed, native, bridgeExtensionId) {

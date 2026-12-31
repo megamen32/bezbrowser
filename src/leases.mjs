@@ -205,12 +205,12 @@ export class LeaseStore {
     return row && row.principal === principal && row.expires_at > this.now() ? this.publicLease(row) : null;
   }
 
-  commandStart({ id, requestId, requestHash, principal = 'owner', browserId, tabId, operation, taskId, connectionEpoch }) {
+  commandStart({ id, requestId, requestHash, principal = 'owner', browserId, tabId, operation, taskId, connectionEpoch, fileScope }) {
     this.db.prepare(`INSERT INTO commands
       (id,request_id,request_hash,principal,browser_id,tab_id,operation,task_id,status,created_at,updated_at,result_json,error_json,connection_epoch)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id, requestId ?? null, requestHash ?? null, principal, browserId, tabId ?? null,
-      operation, taskId ?? null, 'sent', this.now(), this.now(), null, null, connectionEpoch ?? null);
+      operation, taskId ?? null, 'sent', this.now(), this.now(), fileScope ? JSON.stringify({ fileScope }) : null, null, connectionEpoch ?? null);
   }
 
   commandFinish(id, result, error) {
