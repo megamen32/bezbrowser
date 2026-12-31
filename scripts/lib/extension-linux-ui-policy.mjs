@@ -23,9 +23,34 @@ export function ownedWindow(before, after) {
     message: 'Chrome opened more than one window for the selected profile.' };
 }
 
+export function removalLaunch(nonce) {
+  const marker = 'BezBrowser removal ' + nonce;
+  return { marker, url: 'data:text/html,' + encodeURIComponent('<title>' + marker + '</title>') };
+}
+
+// A new window on the same details page doesn't prove ownership. Only this launch knows the marker,
+// which Chrome puts at the beginning of the temporary window's title.
+export function removalWindow({ before, windows, marker, profileName }) {
+  const matches = windows.filter(({ id, title }) => !before.includes(id) &&
+    (title === marker || title.startsWith(marker + ' - ')));
+  if (!matches.length) return { action: 'wait' };
+  if (matches.length !== 1) return { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED',
+    message: 'More than one Chrome window shows the removal launch marker.' };
+  const [{ id, title }] = matches;
+  const page = pageVerdict({ title, previous: [], profileName });
+  return page.action === 'fail' ? page : { action: 'use', windowId: id };
+}
+
 export function focusVerdict({ active, focus, wanted }) {
   return wanted !== undefined && active === wanted && focus === wanted ? 'ready' : 'unfocused';
 }
+
+export function removalStepFailure(stderr = '') {
+  const dispatched = stderr.split('\n').includes('Remove page dispatch');
+  return { dispatched, message: stderr.trim().split('\n').at(-1) || 'The Chrome accessibility step did not finish.' };
+}
+
+export const removalNeedsProfileCheck = failure => !failure || failure.details?.dispatched === true;
 
 // A Web Search title means the address bar received other characters, for example from a non-Latin layout.
 export function pageVerdict({ title, previous, profileName }) {
