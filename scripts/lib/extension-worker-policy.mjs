@@ -139,6 +139,9 @@ export function uninstallPlan({ platform, family, request, installed }) {
       + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this browser.' };
 }
 
+// After a removal Chrome keeps a record under the same ID until it quits: empty, or with ping dates only.
+export const describesExtension = record => record.path !== undefined || record.manifest !== undefined || record.location !== undefined;
+
 // Loading a folder whose extension is already registered from another folder moves the registration there
 // and keeps the extension's data. A package file is unpacked into a new folder each time, so for it the
 // version decides.
