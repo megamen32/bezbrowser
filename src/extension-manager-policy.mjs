@@ -147,7 +147,7 @@ export function ownFinalizationPlan(prior, current, input, { start, waitMs }, br
 export const shouldStartOwnReload = (start, result, connected, bridgeExtensionId) =>
   start && canResumeReload(result, bridgeExtensionId) && connected && result.verification.live !== 'verified' &&
   !(result.native?.reloadEvidence && !result.verification?.previousBootId);
-export const holdFileScope = prior => prior?.result?.fileScope ?? prior?.result?.native?.fileScope ?? prior?.fileScope;
+export const holdFileScope = prior => prior.fileScope ?? prior.result?.fileScope ?? prior.result?.native?.fileScope;
 export function ownCompletionPlan(result, bridgeExtensionId) {
   if (!ownFinalizationRequired(result, bridgeExtensionId)) return { action: 'complete', confirm: false, cleanup: false };
   if (result.verification.live !== 'verified' &&

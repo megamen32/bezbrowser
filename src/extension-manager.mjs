@@ -402,7 +402,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const profile = configured.find(item => prior.browserId === (item.browserId ?? 'profile:' + item.id));
     if (!profile) continue;
     const hold = retainHold(profile, prior, { startup: true });
-    void profileOperation([...affected(profile, prior.fileScope), 'native:' + hold.group], () => hold.promise, { gate: hold.gate }).catch(() => {});
+    void profileOperation([...affected(profile, updatePolicy.holdFileScope(prior)), 'native:' + hold.group], () => hold.promise, { gate: hold.gate }).catch(() => {});
   }
   async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
     const plan = updatePolicy.liveVerificationPlan(profile, native,
@@ -792,8 +792,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
         };
         const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onSpawn, onTerminal });
         const resultPlan = updatePolicy.nativeUpdateResultPlan(fromFiles, native, args.extensionId, ownExtensionId(native.extensionId));
-        let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId,
-          ...(payload.fileScope ? { fileScope: payload.fileScope } : {}), native };
+        let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native };
         if (resultPlan === 'finalize-own') {
           store.commandCheckpointNative(commandId, principal, result);
           result = await finishOwnResult(profile, store.commandFind(requestId, principal), result,

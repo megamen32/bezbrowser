@@ -37,13 +37,16 @@ export class LeaseStore {
         id TEXT PRIMARY KEY, request_id TEXT, request_hash TEXT, principal TEXT NOT NULL,
         browser_id TEXT NOT NULL, tab_id INTEGER, operation TEXT NOT NULL,
         task_id TEXT, status TEXT NOT NULL, created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL, result_json TEXT, error_json TEXT, connection_epoch TEXT);
+        updated_at INTEGER NOT NULL, result_json TEXT, error_json TEXT, connection_epoch TEXT, file_scope_json TEXT);
       CREATE UNIQUE INDEX IF NOT EXISTS command_request ON commands(principal,request_id)
         WHERE request_id IS NOT NULL;
       CREATE TABLE IF NOT EXISTS tab_routes (browser_id TEXT NOT NULL, window_id INTEGER NOT NULL, tab_id INTEGER NOT NULL,
         epoch TEXT NOT NULL, origin TEXT NOT NULL, principal TEXT NOT NULL, route_key TEXT NOT NULL, PRIMARY KEY(browser_id,tab_id));`);
-    if (!this.db.prepare('PRAGMA table_info(commands)').all().some(column => column.name === 'connection_epoch'))
+    const commandColumns = this.db.prepare('PRAGMA table_info(commands)').all();
+    if (!commandColumns.some(column => column.name === 'connection_epoch'))
       this.db.exec('ALTER TABLE commands ADD COLUMN connection_epoch TEXT');
+    if (!commandColumns.some(column => column.name === 'file_scope_json'))
+      this.db.exec('ALTER TABLE commands ADD COLUMN file_scope_json TEXT');
     if (!this.db.prepare('PRAGMA table_info(leases)').all().some(column => column.name === 'origin'))
       this.db.exec('ALTER TABLE leases ADD COLUMN origin TEXT');
     const error = JSON.stringify({ code: 'OUTCOME_UNKNOWN', message: 'Server restarted after dispatch; inspect the browser before retrying.', details: { outcomeUnknown: true } });
@@ -207,10 +210,10 @@ export class LeaseStore {
 
   commandStart({ id, requestId, requestHash, principal = 'owner', browserId, tabId, operation, taskId, connectionEpoch, fileScope }) {
     this.db.prepare(`INSERT INTO commands
-      (id,request_id,request_hash,principal,browser_id,tab_id,operation,task_id,status,created_at,updated_at,result_json,error_json,connection_epoch)
+      (id,request_id,request_hash,principal,browser_id,tab_id,operation,task_id,status,created_at,updated_at,file_scope_json,error_json,connection_epoch)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id, requestId ?? null, requestHash ?? null, principal, browserId, tabId ?? null,
-      operation, taskId ?? null, 'sent', this.now(), this.now(), fileScope ? JSON.stringify({ fileScope }) : null, null, connectionEpoch ?? null);
+      operation, taskId ?? null, 'sent', this.now(), this.now(), fileScope ? JSON.stringify(fileScope) : null, null, connectionEpoch ?? null);
   }
 
   commandFinish(id, result, error) {
@@ -256,6 +259,7 @@ export class LeaseStore {
     return row && { commandId: row.id, requestId: row.request_id, requestHash: row.request_hash, principal: row.principal,
       browserId: row.browser_id, tabId: row.tab_id, operation: row.operation, taskId: row.task_id,
       connectionEpoch: row.connection_epoch,
+      ...(row.file_scope_json ? { fileScope: JSON.parse(row.file_scope_json) } : {}),
       status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
       result: row.result_json ? JSON.parse(row.result_json) : undefined,
       error: row.error_json ? JSON.parse(row.error_json) : undefined };
