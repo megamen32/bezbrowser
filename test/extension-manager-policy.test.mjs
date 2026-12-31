@@ -228,3 +228,29 @@ test('accepted own errors and fleet completeness retain unknown gates until runt
     [[{ status: 'unknown', result: { verification: { live: 'verified' } } }], 1, false],
   ]) assert.equal(policy.fleetUpdateComplete(profiles, count), complete);
 });
+
+test('only explicit matching no-dispatch evidence can close an outstanding native request', () => {
+  const prior = { status: 'unknown', operation: 'extensions.native.install' };
+  const missing = { status: 'unknown', requestId: 'worker-id', error: { code: 'REQUEST_NOT_FOUND' } };
+  const proof = { ...missing, error: { ...missing.error, details: { dispatched: false } } };
+  for (const [command, observed, live, expected] of [
+    [prior, missing, false, 'confirm'],
+    [prior, proof, false, 'close'],
+    [{ ...prior, status: 'sent' }, proof, false, 'close'],
+    [prior, proof, true, 'ignore'],
+    [prior, { ...proof, requestId: 'other-id' }, false, 'ignore'],
+    [prior, { ...proof, status: 'running' }, false, 'ignore'],
+    [{ ...prior, status: 'completed' }, proof, false, 'ignore'],
+    [{ ...prior, operation: 'extensions.native.disable' }, proof, false, 'ignore'],
+    [{ ...prior, result: {} }, proof, false, 'ignore'],
+    [undefined, proof, false, 'ignore'],
+  ]) assert.equal(policy.missingNativeStatusPlan(command, observed, 'worker-id', live), expected);
+});
+
+test('native admission reports the first uncertain request for this browser group', () => {
+  const gate = { requestId: 'first', commandId: 'row-1' };
+  const holds = [{ group: 'other', gate: { requestId: 'elsewhere' } },
+    { group: 'browser', gate }, { group: 'browser', gate: { requestId: 'second' } }];
+  for (const [group, expected] of [['browser', gate], ['missing', undefined]])
+    assert.deepEqual(policy.nativeHoldBlocker(holds, group), expected);
+});
