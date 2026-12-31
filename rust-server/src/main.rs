@@ -4,6 +4,7 @@ mod receipts;
 mod tabs;
 
 mod extension_worker;
+mod native_extensions;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -117,6 +118,13 @@ async fn rpc(
     if let Some(probe) = extension_worker::plan(&app.extension_profiles, &request) {
         let outcome = match probe {
             Ok(probe) => extension_worker::run_probe(probe).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
+    if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
+        let outcome = match call {
+            Ok(call) => native_extensions::run(call).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
