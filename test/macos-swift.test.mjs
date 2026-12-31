@@ -16,3 +16,13 @@ test('the native Chrome step starts and answers with a receipt', { skip }, () =>
   assert.equal(receipt.status, 'unavailable');
   assert.equal(receipt.dispatched, false);
 });
+
+test('the native Chrome step finds its own arguments after those of the Swift interpreter', { skip }, () => {
+  const own = ['profile', '1', '2', '3', '/profile', '/package', 'a'.repeat(32), 'chrome://version/#bezbrowser-0a',
+    'chrome://version/#bezbrowser-0a', '-', '/Google Chrome'];
+  for (const interpreter of [[], ['-interpret', script, '--']]) {
+    const receipt = JSON.parse(execFileSync('/usr/bin/swift', [script, ...interpreter, ...own], { encoding: 'utf8' }));
+    assert.doesNotMatch(receipt.reason, /invalid arguments/);
+    assert.equal(receipt.dispatched, false);
+  }
+});
