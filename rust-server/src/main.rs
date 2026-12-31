@@ -1,21 +1,22 @@
 mod catalog;
+mod lease_store;
 mod protocol;
 mod receipts;
 mod tabs;
 
 mod extension_worker;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use axum::{
-    Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use subtle::ConstantTimeEq;
 
@@ -53,7 +54,7 @@ struct App {
     extension_profiles: Vec<extension_worker::Profile>,
     receipts: receipts::Store,
     bridge: bezbrowser_bridge::Bridge,
-    leases: std::sync::Mutex<tabs::Leases>,
+    leases: lease_store::Store,
     port: u16,
     auth: String,
     catalog: Value,
@@ -164,7 +165,7 @@ async fn main() -> Result<()> {
         extension_profiles: config.extension_profiles,
         receipts: receipts::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
-        leases: Default::default(),
+        leases: lease_store::Store::open(std::path::Path::new(&config.state_dir))?,
         port,
         auth: format!("Bearer {}", config.bearer_token),
         catalog: serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json")))?,
