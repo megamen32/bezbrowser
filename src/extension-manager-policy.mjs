@@ -49,7 +49,7 @@ const workerMutations = new Set(['install', 'uninstall', 'update', 'update_files
 export function missingNativeStatusPlan(prior, result, nativeRequestId, workerLive) {
   if (!prior || !['sent', 'unknown'].includes(prior.status) || !workerMutations.has(prior.operation)
       || (prior.result !== undefined && (typeof prior.result !== 'object' || prior.result === null ||
-        Object.keys(prior.result).some(key => key !== 'fileScope'))) || workerLive || result?.requestId !== nativeRequestId
+        Object.keys(prior.result).length === 0 || Object.keys(prior.result).some(key => key !== 'fileScope'))) || workerLive || result?.requestId !== nativeRequestId
       || result.status !== 'unknown' || result.error?.code !== 'REQUEST_NOT_FOUND') return 'ignore';
   return result.error.details?.dispatched === false ? 'close' : 'confirm';
 }
