@@ -1,8 +1,8 @@
 //! Read-only native profile probe. Mutations need a durable ledger and a
 //! profile gate before they can use the worker; never give them this lifecycle.
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;

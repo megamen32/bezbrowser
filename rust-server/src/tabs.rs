@@ -1,6 +1,6 @@
-use crate::{App, catalog::Route, protocol::NAME};
+use crate::{catalog::Route, protocol::NAME, App};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -503,18 +503,16 @@ mod tests {
             "new-token".into(),
         )
         .unwrap();
-        assert!(
-            transition(
-                Some(&next),
-                "alice",
-                "epoch",
-                &json!({"leaseId":"token"}),
-                false,
-                4,
-                "ignored".into(),
-            )
-            .is_err()
-        );
+        assert!(transition(
+            Some(&next),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            4,
+            "ignored".into(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -538,29 +536,25 @@ mod tests {
         };
         assert_eq!(claimed.wire["fence"], 2);
         assert!(!claimed.implicit);
-        assert!(
-            transition(
-                Some(&implicit),
-                "runner",
-                "e",
-                &json!({}),
-                true,
-                10,
-                "x".into()
-            )
-            .is_err()
-        );
-        assert!(
-            transition(
-                Some(&claimed),
-                "diag",
-                "e",
-                &json!({"owner":"diag"}),
-                true,
-                20,
-                "y".into()
-            )
-            .is_err()
-        );
+        assert!(transition(
+            Some(&implicit),
+            "runner",
+            "e",
+            &json!({}),
+            true,
+            10,
+            "x".into()
+        )
+        .is_err());
+        assert!(transition(
+            Some(&claimed),
+            "diag",
+            "e",
+            &json!({"owner":"diag"}),
+            true,
+            20,
+            "y".into()
+        )
+        .is_err());
     }
 }

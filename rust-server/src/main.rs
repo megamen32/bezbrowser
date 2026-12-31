@@ -5,18 +5,18 @@ mod receipts;
 mod tabs;
 
 mod extension_worker;
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use axum::{
-    Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Json, Router,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use subtle::ConstantTimeEq;
 
