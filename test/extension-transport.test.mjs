@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, webcrypto } from 'node:crypto';
-import { createTransport } from '../extension/transport.js';
+import { createTransport, heartbeatExpired } from '../extension/transport.js';
 import { normalizeServerUrl, hmacProof } from '../extension/common.js';
 import { FakeSocket, fakeTimers, mockChrome, deferred, until } from './extension-fixtures.mjs';
 
@@ -30,6 +30,32 @@ async function authenticate(socket, epoch = 'epoch-1') {
     proof: sign(`bezbrowser:v1:welcome:${NONCE}:${hello.browserId}:${hello.bootId}:${epoch}`) });
   return hello;
 }
+
+test('heartbeat expiry uses wall time, including suspend and clock rollback', () => {
+  for (const [received, now, expired] of [
+    [100, 100, false],
+    [100, 45100, false],
+    [100, 45101, true],
+    [100, 99, true],
+  ]) assert.equal(heartbeatExpired(received, now), expired);
+});
+
+test('a failed cached page-script restore does not block the bridge or recovery alarm', async t => {
+  FakeSocket.instances = [];
+  const { chrome, calls } = mockChrome({ stored: {
+    serverUrl: 'wss://bezbrowser.test/bridge', deviceKey: DEVICE_KEY,
+  } });
+  const get = chrome.storage.local.get;
+  chrome.storage.local.get = keys => keys === 'pageScripts'
+    ? Promise.reject(new Error('Could not read the page-script cache')) : get(keys);
+  const transport = createTransport({ chrome, crypto: webcrypto, WebSocket: FakeSocket,
+    fetch: async () => ({ ok: false }), ...fakeTimers() });
+  t.after(() => transport.dispose());
+  await transport.start();
+  assert.ok(calls.some(call => call.api === 'alarms.create'));
+  await authenticate(FakeSocket.instances.at(-1));
+  await until(() => transport.getStatus().state === 'connected');
+});
 
 test('literal UTF-8 device key authenticates both directions and heartbeat is application data', async t => {
   const s = await setup(t);
