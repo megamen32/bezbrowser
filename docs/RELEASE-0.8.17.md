@@ -6,3 +6,5 @@
   `EXTENSION_ALREADY_INSTALLED`.
 - `bootstrap` from a package without connection settings, such as the published one, answers `INVALID_BOOTSTRAP` instead
   of a bare `ENOENT`. Pass the extension folder of the installed release.
+- On a Mac with Swift 6.2 every install, update and removal in the open Chrome stopped with `The native Chrome step
+  received invalid arguments`: that Swift gives a script its interpreter's own arguments as well. They are now skipped.
