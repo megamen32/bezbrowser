@@ -1,0 +1,490 @@
+//! Read-only native profile probe. Mutations need a durable ledger and a
+//! profile gate before they can use the worker; never give them this lifecycle.
+use anyhow::{Result, ensure};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+const MAX_REQUEST: usize = 1024 * 1024;
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    id: String,
+    native_id: Option<String>,
+    browser_id: Option<String>,
+    state_dir: Option<String>,
+    executor: Executor,
+    // These are protected config values, interpreted by the unchanged worker.
+    #[serde(flatten)]
+    binding: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Executor {
+    command: String,
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+}
+
+fn absolute(path: &str) -> bool {
+    !path.contains('\0') && Path::new(path).is_absolute()
+}
+
+pub fn validate_profiles(profiles: &[Profile]) -> Result<()> {
+    let (mut ids, mut browsers) = (HashSet::new(), HashSet::new());
+    for profile in profiles {
+        ensure!(
+            valid_id(&profile.id) && ids.insert(&profile.id),
+            "invalid or duplicate native profile ID"
+        );
+        ensure!(
+            profile.native_id.as_deref().is_none_or(valid_id),
+            "invalid native binding ID"
+        );
+        if let Some(browser) = &profile.browser_id {
+            ensure!(
+                valid_id(browser) && browsers.insert(browser),
+                "invalid or duplicate native browser ID"
+            );
+        }
+        let binding = &profile.binding;
+        ensure!(
+            binding
+                .get("expectedHost")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && !s.contains('\0'))
+                && binding
+                    .get("expectedUid")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|uid| uid <= MAX_SAFE_INTEGER),
+            "native profile requires expectedHost and expectedUid"
+        );
+        ensure!(
+            binding
+                .get("userDataDir")
+                .and_then(Value::as_str)
+                .is_some_and(absolute)
+                && binding
+                    .get("directory")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()
+                        && s != "."
+                        && s != ".."
+                        && !s.contains(['/', '\\', '\0']))
+                && profile.state_dir.as_deref().is_none_or(absolute),
+            "invalid native profile path"
+        );
+        let exe = &profile.executor;
+        ensure!(
+            absolute(&exe.command)
+                && exe.args.iter().all(|s| !s.contains('\0'))
+                && exe.env.iter().all(|(k, v)| {
+                    k.as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && !v.contains('\0')
+                })
+                && exe
+                    .timeout_ms
+                    .is_none_or(|ms| (1000..=MAX_SAFE_INTEGER).contains(&ms)),
+            "invalid native executor configuration"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct Probe<'a> {
+    profile: &'a Profile,
+    input: Vec<u8>,
+    deadline: Duration,
+}
+
+fn fail(code: &str, message: &str) -> Value {
+    json!({"code":code,"message":message,"details":{"dispatched":false}})
+}
+
+/// Only the MCP probe action can dispatch here. The executable, args, env and
+/// profile binding come exclusively from the private server config.
+pub fn plan<'a>(profiles: &'a [Profile], request: &Value) -> Option<Result<Probe<'a>, Value>> {
+    let args = &request["params"]["arguments"];
+    (request["jsonrpc"] == "2.0"
+        && request["method"] == "tools/call"
+        && request["params"]["name"] == "browser_profiles"
+        && args["action"] == "probe")
+        .then(|| build_probe(profiles, args))
+}
+
+fn build_probe<'a>(profiles: &'a [Profile], args: &Value) -> Result<Probe<'a>, Value> {
+    for key in args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key.as_str())
+    {
+        if !matches!(key, "action" | "profileId" | "browserId" | "timeoutMs") {
+            return Err(fail(
+                "INVALID_ARGUMENT",
+                "Unexpected native probe argument.",
+            ));
+        }
+    }
+    let missing = || {
+        let mut error = fail(
+            "NATIVE_PROFILE_REQUIRED",
+            "Choose a configured profile by its exact profileId or browserId.",
+        );
+        error["details"]["profileIds"] = json!(profiles.iter().map(|p| &p.id).collect::<Vec<_>>());
+        error
+    };
+    let profile = if let Some(id) = args.get("profileId") {
+        profiles.iter().find(|p| id == p.id.as_str())
+    } else if let Some(id) = args.get("browserId") {
+        profiles
+            .iter()
+            .find(|p| p.browser_id.as_deref().is_some_and(|browser| id == browser))
+    } else {
+        match profiles {
+            [one] => Some(one),
+            [] => {
+                return Err(fail(
+                    "NATIVE_EXECUTOR_UNAVAILABLE",
+                    "No native executor is configured.",
+                ));
+            }
+            _ => None,
+        }
+    }
+    .ok_or_else(missing)?;
+    if args
+        .get("browserId")
+        .is_some_and(|id| id.as_str().is_none() || id.as_str() != profile.browser_id.as_deref())
+    {
+        return Err(fail(
+            "PROFILE_IDENTITY_MISMATCH",
+            "browserId and profileId identify different profiles.",
+        ));
+    }
+    let ms = match args.get("timeoutMs") {
+        None => profile.executor.timeout_ms.unwrap_or(60_000),
+        Some(ms) => ms
+            .as_u64()
+            .filter(|ms| (1..=MAX_SAFE_INTEGER).contains(ms))
+            .ok_or_else(|| fail("INVALID_TIMEOUT", "timeoutMs must be a positive integer."))?,
+    };
+    let mut binding = profile.binding.clone();
+    binding.insert(
+        "id".into(),
+        json!(profile.native_id.as_ref().unwrap_or(&profile.id)),
+    );
+    if let Some(browser) = &profile.browser_id {
+        binding.insert("browserId".into(), json!(browser));
+    }
+    let mut request = json!({"version":1,"action":"probe","profile":binding});
+    if let Some(state) = &profile.state_dir {
+        request["stateDir"] = json!(state);
+    }
+    let input = serde_json::to_vec(&request).expect("JSON value serializes");
+    if input.len() > MAX_REQUEST {
+        return Err(fail(
+            "REQUEST_TOO_LARGE",
+            "The worker request exceeds one MiB.",
+        ));
+    }
+    Ok(Probe {
+        profile,
+        input,
+        deadline: Duration::from_millis(ms),
+    })
+}
+
+#[derive(Debug)]
+enum Observation {
+    SpawnFailed,
+    IoFailed,
+    TimedOut,
+    OutputLimit,
+    Exited { success: bool, output: Vec<u8> },
+}
+
+fn receipt(profile: &Profile, observed: Observation) -> Result<Value, Value> {
+    let (success, output) = match observed {
+        Observation::SpawnFailed => {
+            return Err(fail(
+                "EXECUTOR_UNAVAILABLE",
+                "Could not start the native executor.",
+            ));
+        }
+        Observation::IoFailed => {
+            return Err(fail(
+                "EXECUTOR_UNAVAILABLE",
+                "Could not communicate with the native executor.",
+            ));
+        }
+        Observation::TimedOut => {
+            return Err(fail(
+                "EXECUTOR_TIMEOUT",
+                "Native execution did not finish before its deadline.",
+            ));
+        }
+        Observation::OutputLimit => {
+            return Err(fail(
+                "EXECUTOR_OUTPUT_LIMIT",
+                "Native response exceeded the output budget.",
+            ));
+        }
+        Observation::Exited { success, output } => (success, output),
+    };
+    let invalid = || {
+        fail(
+            "EXECUTOR_RESPONSE_INVALID",
+            "Expected one complete native probe receipt.",
+        )
+    };
+    let body: Value = serde_json::from_slice(&output).map_err(|_| invalid())?;
+    match body["ok"].as_bool() {
+        Some(false)
+            if body["error"]["code"].is_string() && body["error"]["message"].is_string() =>
+        {
+            Err(body["error"].clone())
+        }
+        Some(true) if success && body["result"].is_object() => {
+            let mut result = body["result"].clone();
+            result["profileId"] = json!(profile.id);
+            if let Some(browser) = &profile.browser_id {
+                result["browserId"] = json!(browser);
+            }
+            Ok(result)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+pub async fn run_probe(probe: Probe<'_>) -> Result<Value, Value> {
+    receipt(probe.profile, observe_probe(&probe).await)
+}
+
+async fn observe_probe(probe: &Probe<'_>) -> Observation {
+    let executor = &probe.profile.executor;
+    let Ok(mut child) = Command::new(&executor.command)
+        .args(&executor.args)
+        .envs(&executor.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Safe only for read-only probes, never an accepted mutation.
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return Observation::SpawnFailed;
+    };
+    let mut input = child.stdin.take().expect("piped stdin");
+    let mut output = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(MAX_OUTPUT as u64 + 1);
+    let response = tokio::time::timeout(probe.deadline, async {
+        tokio::try_join!(
+            async move {
+                let written = input.write_all(&probe.input).await;
+                // The worker waits for EOF before writing its receipt.
+                drop(input);
+                written.map_err(|_| Observation::IoFailed)
+            },
+            async move {
+                let mut bytes = Vec::new();
+                output
+                    .read_to_end(&mut bytes)
+                    .await
+                    .map_err(|_| Observation::IoFailed)?;
+                if bytes.len() > MAX_OUTPUT {
+                    return Err(Observation::OutputLimit);
+                }
+                Ok(bytes)
+            },
+            async { child.wait().await.map_err(|_| Observation::IoFailed) },
+        )
+    })
+    .await;
+    match response {
+        Ok(Ok(((), output, status))) => Observation::Exited {
+            success: status.success(),
+            output,
+        },
+        Ok(Err(failure)) => {
+            let _ = child.kill().await;
+            failure
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            Observation::TimedOut
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Value {
+        json!({"id":"fixture","nativeId":"physical","browserId":"browser","expectedHost":"fixture",
+            "expectedUid":1000,"userDataDir":"/fixture","directory":"Default","stateDir":"/worker-state",
+            "executor":{"command":"/executor","args":["worker.mjs"],"timeoutMs":2345}})
+    }
+
+    #[test]
+    fn protected_configuration() {
+        for (field, invalid) in [
+            ("id", json!("..")),
+            ("nativeId", json!("")),
+            ("browserId", json!("has whitespace")),
+            ("expectedHost", json!("")),
+            ("expectedUid", json!(-1)),
+            ("userDataDir", json!("relative")),
+            ("directory", json!("../elsewhere")),
+            ("stateDir", json!("relative")),
+            ("executor", json!({"command":"node","args":[]})),
+            (
+                "executor",
+                json!({"command":"/executor","args":[],"env":{"bad=key":"value"}}),
+            ),
+            (
+                "executor",
+                json!({"command":"/executor","args":[],"timeoutMs":999}),
+            ),
+        ] {
+            let mut raw = profile();
+            raw[field] = invalid;
+            let profiles = serde_json::from_value::<Vec<Profile>>(json!([raw]));
+            assert!(
+                profiles.is_ok_and(|p| validate_profiles(&p).is_err()),
+                "{field}"
+            );
+        }
+        assert!(validate_profiles(&[serde_json::from_value(profile()).unwrap()]).is_ok());
+        let duplicate: Vec<Profile> =
+            serde_json::from_value(json!([profile(), profile()])).unwrap();
+        assert!(validate_profiles(&duplicate).is_err());
+    }
+
+    #[test]
+    fn only_a_probe_builds_a_worker_request_from_config() {
+        let profiles = [serde_json::from_value(profile()).unwrap()];
+        let rpc = |name, args| json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":args}});
+        for (name, args) in [
+            ("browser_profiles", json!({"action":"list"})),
+            ("browser_extensions", json!({"action":"install"})),
+            ("browser_extensions", json!({"action":"probe"})),
+        ] {
+            assert!(plan(&profiles, &rpc(name, args)).is_none());
+        }
+        for (args, ms) in [
+            (json!({"action":"probe"}), 2345),
+            (json!({"action":"probe","browserId":"browser"}), 2345),
+            (
+                json!({"action":"probe","profileId":"fixture","timeoutMs":10}),
+                10,
+            ),
+        ] {
+            let probe = plan(&profiles, &rpc("browser_profiles", args))
+                .unwrap()
+                .unwrap();
+            assert_eq!(probe.deadline, Duration::from_millis(ms));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&probe.input).unwrap(),
+                json!({"version":1,"action":"probe","stateDir":"/worker-state",
+                    "profile":{"id":"physical","browserId":"browser","expectedHost":"fixture","expectedUid":1000,
+                        "userDataDir":"/fixture","directory":"Default"}})
+            );
+        }
+        for (configured, args, code) in [
+            (
+                profiles.as_slice(),
+                json!({"action":"probe","profileId":"missing"}),
+                "NATIVE_PROFILE_REQUIRED",
+            ),
+            (
+                &[],
+                json!({"action":"probe"}),
+                "NATIVE_EXECUTOR_UNAVAILABLE",
+            ),
+            (
+                &profiles,
+                json!({"action":"probe","profileId":"fixture","browserId":"other"}),
+                "PROFILE_IDENTITY_MISMATCH",
+            ),
+            (
+                &profiles,
+                json!({"action":"probe","executor":{"command":"/other"}}),
+                "INVALID_ARGUMENT",
+            ),
+            (
+                &profiles,
+                json!({"action":"probe","timeoutMs":0}),
+                "INVALID_TIMEOUT",
+            ),
+        ] {
+            let outcome = plan(configured, &rpc("browser_profiles", args)).unwrap();
+            assert_eq!(outcome.unwrap_err()["code"], code);
+        }
+    }
+
+    #[test]
+    fn only_complete_receipts_are_returned() {
+        let profile = serde_json::from_value(profile()).unwrap();
+        let exited = |success, output: &str| Observation::Exited {
+            success,
+            output: output.as_bytes().to_vec(),
+        };
+        for (observed, code) in [
+            (Observation::SpawnFailed, "EXECUTOR_UNAVAILABLE"),
+            (Observation::IoFailed, "EXECUTOR_UNAVAILABLE"),
+            (Observation::TimedOut, "EXECUTOR_TIMEOUT"),
+            (Observation::OutputLimit, "EXECUTOR_OUTPUT_LIMIT"),
+            (exited(true, "log then JSON"), "EXECUTOR_RESPONSE_INVALID"),
+            (exited(true, r#"{"ok":true}"#), "EXECUTOR_RESPONSE_INVALID"),
+            (
+                exited(false, r#"{"ok":true,"result":{}}"#),
+                "EXECUTOR_RESPONSE_INVALID",
+            ),
+            (
+                exited(
+                    false,
+                    r#"{"ok":false,"error":{"code":"HOST_MISMATCH","message":"wrong host"}}"#,
+                ),
+                "HOST_MISMATCH",
+            ),
+        ] {
+            assert_eq!(receipt(&profile, observed).unwrap_err()["code"], code);
+        }
+        assert_eq!(
+            receipt(
+                &profile,
+                exited(true, r#"{"ok":true,"result":{"closed":true}}"#)
+            )
+            .unwrap(),
+            json!({"profileId":"fixture","browserId":"browser","closed":true})
+        );
+    }
+}
