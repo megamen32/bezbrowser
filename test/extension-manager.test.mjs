@@ -715,24 +715,6 @@ test('a restarted service restores an unknown native lock only across its file s
   const manager = createExtensionManager({ profiles: scopedProfiles, store, bridge: new Bridge(), runWorker: async () => ({ status: 'unknown' }),
     profileOperation: ids => { reserved = ids; return Promise.resolve(); } });
   t.after(() => manager.close());
-  console.log('DEBUG RESERVED', reserved, store.commandOutstandingNative());
-  assert.ok(reserved.includes('b1'));
-  assert.equal(reserved.includes('b2'), false);
-});
-
-test('a restarted service restores an unknown native lock only across its file scope', async t => {
-  const store = new LeaseStore(dir(t));
-  t.after(() => store.close());
-  store.commandStart({ id: 'command-scoped', requestId: 'scoped-unknown', requestHash: 'hash', principal: 'owner',
-    browserId: 'b1', operation: 'extensions.native.update_files', fileScope: ['Default'] });
-  store.commandFinish('command-scoped', { fileScope: ['Default'] },
-    new BrowserError('OUTCOME_UNKNOWN', 'native result lost', { outcomeUnknown: true }));
-  const scopedProfiles = [profile({ browserId: 'b1' }), profile({ id: 'other', directory: 'Profile 1', browserId: 'b2' })];
-  let reserved;
-  const manager = createExtensionManager({ profiles: scopedProfiles, store, bridge: new Bridge(), runWorker: async () => ({ status: 'unknown' }),
-    profileOperation: ids => { reserved = ids; return Promise.resolve(); } });
-  t.after(() => manager.close());
-  console.log('DEBUG RESERVED', reserved, store.commandOutstandingNative());
   assert.ok(reserved.includes('b1'));
   assert.equal(reserved.includes('b2'), false);
 });
