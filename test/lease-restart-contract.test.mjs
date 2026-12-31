@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 
 const browserId = 'restart-fixture';
 const tabId = 7;
+const protocolVersion = '2026-07-28';
 
 async function withDaemon(binary, config, run) {
   const cmd = binary ? [binary] : [process.execPath, fileURLToPath(new URL('../src/cli.mjs', import.meta.url))];
@@ -63,20 +64,30 @@ async function withBrowser(address, deviceKey, run) {
 }
 
 async function call(address, bearerToken, client, name, args = {}) {
-  const response = await fetch(`http://${address}/mcp`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json',
-      accept: 'application/json, text/event-stream', 'x-bezbrowser-client-id': client,
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-      params: { name, arguments: { browserId, tabId, ...args } } }),
-    signal: AbortSignal.timeout(5000),
-  });
-  assert.equal(response.status, 200);
-  const text = await response.text();
-  const msg = JSON.parse(text.startsWith('{') ? text : text.split('\n').find(line => line.startsWith('data:')).slice(5));
-  assert.ok(msg.result?.structuredContent, text);
+  // Use the same MCP revision as the HTTP contract. A lease reply is a JSON
+  // response, not a legacy SSE stream, and each call owns its TCP connection.
+  let msg;
+  try {
+    const response = await fetch(`http://${address}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json',
+        accept: 'application/json', connection: 'close', 'x-bezbrowser-client-id': client,
+        'mcp-protocol-version': protocolVersion, 'mcp-method': 'tools/call', 'mcp-name': name,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name, arguments: { browserId, tabId, ...args }, _meta: {
+          'io.modelcontextprotocol/protocolVersion': protocolVersion,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        } } }),
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    msg = await response.json();
+  } catch (cause) {
+    throw new Error(`MCP ${name} for ${client} did not return a JSON reply`, { cause });
+  }
+  assert.ok(msg.result?.structuredContent, JSON.stringify(msg));
   return msg.result.structuredContent;
 }
 
