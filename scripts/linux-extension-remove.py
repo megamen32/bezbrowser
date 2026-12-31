@@ -1,5 +1,4 @@
-# Press Remove in the owned Chrome details page and in its native dialog; a probe run only reports whether
-# the window shows that page.
+# Press Remove in the owned Chrome details page and in its native dialog.
 import subprocess
 import sys
 import time
@@ -35,7 +34,7 @@ def wait_for(read, seconds):
         time.sleep(0.15)
 
 
-def remove(pid, window, url, probe=False):
+def remove(pid, window, url):
     try:
         import gi
         gi.require_version("Atspi", "2.0")
@@ -127,12 +126,8 @@ def remove(pid, window, url, probe=False):
     if app is None:
         sys.exit("Chrome is not available on the session's AT-SPI bus. Check the session and enable Chrome accessibility.")
     frame = wait_for(lambda: observe(lambda: active_frame(app)), 5)
-    if probe:
-        # Asking for attributes enables web accessibility asynchronously. Wait for the document
-        # rather than making a single check while Chrome is still populating its tree.
-        if frame is not None and wait_for(lambda: observe(lambda: document_node(frame)), 4) is not None:
-            print("ready")
-        return
+    if frame is None:
+        sys.exit("The owned Chrome window has no active AT-SPI frame.")
     button = wait_for(lambda: observe(lambda: control(frame)), 12)
     if button is None or list(confirmations(app)) or not active():
         sys.exit("The owned Chrome window did not show an unambiguous Remove control.")
@@ -163,4 +158,4 @@ def remove(pid, window, url, probe=False):
 
 
 if __name__ == "__main__":
-    remove(int(sys.argv[1]), sys.argv[2], sys.argv[3], probe=len(sys.argv) > 4 and sys.argv[4] == "probe")
+    remove(int(sys.argv[1]), sys.argv[2], sys.argv[3])

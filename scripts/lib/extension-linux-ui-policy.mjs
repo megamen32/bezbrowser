@@ -23,23 +23,22 @@ export function ownedWindow(before, after) {
     message: 'Chrome opened more than one window for the selected profile.' };
 }
 
-// A launch can add windows that are not the requested tab, so every added window stays a candidate until the
-// requested document names the one this operation opened.
-export function addedWindows(before, after) {
-  const added = after.filter(id => !before.includes(id));
-  return added.length ? { action: 'use', windowIds: added } : { action: 'wait' };
+export function removalLaunch(nonce) {
+  const marker = 'BezBrowser removal ' + nonce;
+  return { marker, url: 'data:text/html,' + encodeURIComponent('<title>' + marker + '</title>') };
 }
 
-// The PID search also lists Chrome's invisible helper windows, and only a visible window can show the requested page.
-export function visibleWindows(windowIds, visible) {
-  return windowIds.filter(id => visible.includes(id));
-}
-
-// Only a window that shows the requested document was opened for this operation, and two of them cannot be told apart.
-export function detailsWindow(showing) {
-  if (!showing.length) return { action: 'wait' };
-  return showing.length === 1 ? { action: 'use', windowId: showing[0] } : { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED',
-    message: 'Chrome shows the requested page in more than one new window.' };
+// A new window on the same details page doesn't prove ownership. Only this launch knows the marker,
+// which Chrome puts at the beginning of the temporary window's title.
+export function removalWindow({ before, windows, marker, profileName }) {
+  const matches = windows.filter(({ id, title }) => !before.includes(id) &&
+    (title === marker || title.startsWith(marker + ' - ')));
+  if (!matches.length) return { action: 'wait' };
+  if (matches.length !== 1) return { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED',
+    message: 'More than one Chrome window shows the removal launch marker.' };
+  const [{ id, title }] = matches;
+  const page = pageVerdict({ title, previous: [], profileName });
+  return page.action === 'fail' ? page : { action: 'use', windowId: id };
 }
 
 export function focusVerdict({ active, focus, wanted }) {

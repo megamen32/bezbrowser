@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, addedWindows, detailsWindow, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
-  pageVerdict, registrationVerdict, visibleWindows } from '../scripts/lib/extension-linux-ui-policy.mjs';
-import { withLinuxExtensionInstall } from '../scripts/extension-worker-linux-ui.mjs';
+import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
+  pageVerdict, registrationVerdict, removalLaunch, removalWindow } from '../scripts/lib/extension-linux-ui-policy.mjs';
+import { withLinuxExtensionInstall, withLinuxExtensionRemoval } from '../scripts/extension-worker-linux-ui.mjs';
 
 const linux = { platform: 'linux', family: 'chrome', display: ':0', tools: { xdotool: true, xprop: true } };
 const code = expected => error => error.code === expected;
@@ -24,15 +24,69 @@ test('the owned window is the single window Chrome added for the selected profil
   assert.equal(ownedWindow([1], [1, 4, 5]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');
 });
 
-test('a removal acts only on the new window that shows the requested page', () => {
-  for (const [before, after, expected] of [[[1, 2], [1, 2], { action: 'wait' }],
-    [[2, 1], [1, 3, 2, 4], { action: 'use', windowIds: [3, 4] }]])
-    assert.deepEqual(addedWindows(before, after), expected);
-  for (const [windowIds, visible, expected] of [[[3, 4], [4], [4]], [[3, 4], [], []], [[3], [3, 4], [3]]])
-    assert.deepEqual(visibleWindows(windowIds, visible), expected);
-  for (const [showing, expected] of [[[], { action: 'wait' }], [[7], { action: 'use', windowId: 7 }]])
-    assert.deepEqual(detailsWindow(showing), expected);
-  assert.equal(detailsWindow([7, 8]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');
+test('each removal launch carries its own marker in a local, scriptless page', () => {
+  for (const nonce of ['nonce-one', 'nonce-two']) {
+    const { marker, url } = removalLaunch(nonce);
+    assert.equal(marker, 'BezBrowser removal ' + nonce);
+    assert.match(url, /^data:text\/html,/);
+    assert.equal(decodeURIComponent(url.split(',')[1]), '<title>' + marker + '</title>');
+  }
+});
+
+test('removal ownership requires the launch marker in a single new window of the bound profile', () => {
+  const marker = 'BezBrowser removal nonce-one';
+  const window = (id, title) => ({ id, title });
+  const marked = window(7, marker + ' - Google Chrome (Carevio)');
+  const alreadyOpen = window(1, marker + ' - Google Chrome');
+  const unrelated = window(8, 'Extensions - Google Chrome (Carevio)');
+  for (const [windows, expected] of [
+    [[alreadyOpen, unrelated, window(10, marker + '-different - Google Chrome')], { action: 'wait' }],
+    [[alreadyOpen, marked, unrelated], { action: 'use', windowId: 7 }],
+    [[window(7, marker), unrelated], { action: 'use', windowId: 7 }],
+    [[marked, window(9, marker + ' - Google Chrome')], { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED' }],
+    [[window(7, marker + ' - Google Chrome (Other)')], { action: 'fail', code: 'PROFILE_MISMATCH' }],
+  ]) {
+    const { message, ...plan } = removalWindow({ before: [1], windows, marker, profileName: 'Carevio' });
+    assert.deepEqual(plan, expected);
+  }
+});
+
+test('removal navigates and closes only its marked window, not a simultaneous details window', async () => {
+  const marker = 'BezBrowser removal nonce-one';
+  const details = 'chrome://extensions/?id=' + 'a'.repeat(32);
+  for (const ownedTitle of [marker + ' - Google Chrome', 'Extensions - Google Chrome']) {
+    const events = [];
+    let closed = false;
+    const desktop = {
+      visible: async () => [1],
+      windows: async () => [1],
+      visibleTitles: async () => [{ id: 2, title: 'Extensions - Google Chrome' }, { id: 3, title: ownedTitle }],
+      open: async (_pids, before, _executable, args, select) => {
+        assert.match(args.at(-1), /^data:text\/html,/);
+        const plan = await select(before, [1, 2, 3]);
+        return plan.action === 'wait' ? { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED' } : plan;
+      },
+      key: async (id, key) => { events.push([id, key]); if (key === 'ctrl+w') closed = true; },
+      type: async (id, text) => { events.push([id, 'type', text]); },
+      remove: async (id, url) => { events.push([id, 'remove', url]); },
+      exists: async id => id === 1 || (id === 3 && !closed),
+    };
+    const run = () => withLinuxExtensionRemoval({
+      extensionId: 'a'.repeat(32), executable: 'chrome', launch: ['--new-window'],
+      beforeRemove: () => { events.push(['journal']); },
+    }, {
+      desktop: () => desktop, processes: async () => [{ pid: 7 }], support: async () => ({ ok: true }),
+      wait: async () => {}, nonce: () => 'nonce-one', timing: { closeMs: 0 },
+    });
+    if (ownedTitle.startsWith(marker)) {
+      assert.deepEqual(await run(), { method: LINUX_UI_METHOD, uninstallScope: 'extension' });
+      assert.deepEqual(events, [[3, 'ctrl+l'], [3, 'type', details], [3, 'Delete'], [3, 'Return'],
+        ['journal'], [3, 'remove', details], [3, 'ctrl+w']]);
+    } else {
+      await assert.rejects(run, code('OWNED_WINDOW_NOT_IDENTIFIED'));
+      assert.deepEqual(events, []);
+    }
+  }
 });
 
 test('keys, focus and page titles decide each install step', () => {
