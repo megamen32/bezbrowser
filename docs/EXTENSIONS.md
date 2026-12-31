@@ -191,8 +191,10 @@ Remove dialog through the session's AT-SPI accessibility bus. On Debian/Ubuntu t
 `at-spi2-core`, `python3-gi` and `gir1.2-atspi-2.0` for this path. The worker must share Chrome's
 graphical session and D-Bus session, and Chrome must expose itself on that session's accessibility
 bus. On a minimal X11 desktop without accessibility enabled, start Chrome with
-`ACCESSIBILITY_ENABLED=1` in its environment. Uninstall itself does not restart Chrome and reports
-removal only once the registration is gone.
+`ACCESSIBILITY_ENABLED=1` in its environment. UI removal supports English and Russian Chrome; if
+the details page does not show a supported Remove extension label, the worker stops before opening
+the confirmation. Uninstall does not restart Chrome and reports removal only once the profile
+registration is gone, including if someone manually confirms the prompt before the worker does.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out

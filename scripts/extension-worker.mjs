@@ -404,7 +404,7 @@ async function observeStoreRegistration(binding, extensionId) {
 async function observeRemoval(binding, extensionId) {
   for (const deadline = Date.now() + 25_000; Date.now() < deadline; await delay(300))
     if (!(await readNativeExtensions(binding)).some(value => value.extensionId === extensionId)) return { nativeRegistration: 'absent' };
-  throw fail('NATIVE_UNINSTALL_NOT_OBSERVED', 'Chrome confirmed the removal, but the profile still holds this extension.',
+  throw fail('NATIVE_UNINSTALL_NOT_OBSERVED', 'The profile still holds this extension after the removal step.',
     { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true, extensionId });
 }
 
@@ -429,7 +429,7 @@ async function installOnLinuxDesktop(binding, prepared, beforeInstall, previousP
 
 async function removeOnLinuxDesktop(binding, extensionId, beforeRemove) {
   const { withLinuxExtensionRemoval, api, window } = await linuxDesktop(binding);
-  return withLinuxExtensionRemoval({ ...window, extensionId, beforeRemove }, api);
+  return withLinuxExtensionRemoval({ ...window, extensionId, beforeRemove, verifyRemoval: () => observeRemoval(binding, extensionId) }, api);
 }
 
 async function removeOnMacDesktop(binding, extensionId, beforeRemove, journal, save) {
@@ -804,8 +804,8 @@ async function uninstallFast(request, binding, locations, journal, save, previou
   journal.extensionId = request.extensionId; journal.previous = previous; journal.phase = 'opening-extension-ui'; await save();
   const beforeRemove = async () => { journal.phase = 'uninstalling-extension'; await save(); };
   const ui = route === 'linux-ui' ? await removeOnLinuxDesktop(binding, request.extensionId, beforeRemove)
-    : await removeOnMacDesktop(binding, request.extensionId, beforeRemove, journal, save);
-  Object.assign(ui, await observeRemoval(binding, request.extensionId));
+    : { ...await removeOnMacDesktop(binding, request.extensionId, beforeRemove, journal, save),
+      ...await observeRemoval(binding, request.extensionId) };
   await forgetExtension(locations, request.extensionId);
   return { ...result, version: previous.version, previousInstallType: previous.installType, ui };
 }

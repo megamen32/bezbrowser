@@ -9,10 +9,14 @@ class ControlSelection(unittest.TestCase):
     def test_select_unambiguous_control(self):
         for rows, named, expected in [
             ([], [], None),
-            (["id"], ["label"], "id"),
-            ([], ["label"], "label"),
-            (["a", "b"], ["label"], None),
-            ([], ["a", "b"], None),
+            ([("Remove extension", "id")], [("Remove extension", "fallback")], "id"),
+            ([(" Удалить расширение ", "id")], [], "id"),
+            ([("Supprimer l’extension", "id")], [("Remove extension", "other")], None),
+            ([("Remove extension", "a"), ("Remove extension", "b")], [], None),
+            ([], [("Open Chrome Web Store", "other"), ("Remove extension", "fallback")], "fallback"),
+            ([], [("Удалить расширение", "fallback")], "fallback"),
+            ([], [("Supprimer l’extension", "unsupported")], None),
+            ([], [("Remove extension", "a"), ("Remove extension", "b")], None),
         ]:
             with self.subTest(rows=rows, named=named):
                 self.assertEqual(step["detail_action"](rows, named), expected)

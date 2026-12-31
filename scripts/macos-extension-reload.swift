@@ -287,14 +287,24 @@ func removeExtension(_ button: AXUIElement) -> Never {
     finish("removed", dispatched: true)
 }
 
-// Search only the native dialogs of the window verified before opening the Store prompt.
+// Store focus policy (also exercised without a browser by macos-swift.test.mjs).
+func isStoreDialog(role: String?, subrole: String?) -> Bool {
+    return ["AXDialog", "AXSheet"].contains(role ?? "") ||
+        ["AXDialog", "AXSystemDialog", "AXApplicationAlertDialog"].contains(subrole ?? "")
+}
+
+func storeFocusMatches(ownedWindow: Bool, ownedAncestor: Bool, role: String?, subrole: String?) -> Bool {
+    return ownedWindow || (ownedAncestor && isStoreDialog(role: role, subrole: subrole))
+}
+// End Store focus policy.
+
+// Search only the native dialogs of the window (or its focused sheet) verified for the Store prompt.
 func storeDialogButtons(in window: AXUIElement) -> [AXUIElement] {
     var matches = [AXUIElement]()
     func visit(_ element: AXUIElement, _ depth: Int, _ insideDialog: Bool) {
         let role = attr(element, "AXRole") as? String ?? ""
         if depth > 12 || lists.contains(role) { return }
-        let dialog = insideDialog || ["AXDialog", "AXSheet"].contains(role) ||
-            (attr(element, "AXSubrole") as? String) == "AXApplicationAlertDialog"
+        let dialog = insideDialog || isStoreDialog(role: role, subrole: attr(element, "AXSubrole") as? String)
         if dialog && role == "AXButton" && (attr(element, "AXEnabled") as? Bool) != false &&
             containsLabel(attr(element, "AXTitle") as? String ?? "", confirmLabels) {
             matches.append(element)
@@ -305,9 +315,24 @@ func storeDialogButtons(in window: AXUIElement) -> [AXUIElement] {
     return matches
 }
 
-func storeWindowIsActive(_ window: AXUIElement) -> Bool {
-    guard activePage(), let focused = attr(root, "AXFocusedWindow") else { return false }
-    return CFEqual(focused, window)
+func activeStoreScope(_ window: AXUIElement) -> AXUIElement? {
+    guard activePage(), let value = attr(root, "AXFocusedWindow") else { return nil }
+    let focused = value as! AXUIElement
+    let ownedWindow = CFEqual(focused, window)
+    var ownedAncestor = false
+    if !ownedWindow {
+        // AXFocusedWindow can be the sheet itself. Follow its parents, never another window's children.
+        var element = focused
+        for _ in 0..<12 {
+            guard let parent = attr(element, "AXParent") else { break }
+            if CFEqual(parent, window) { ownedAncestor = true; break }
+            element = parent as! AXUIElement
+        }
+    }
+    guard storeFocusMatches(ownedWindow: ownedWindow, ownedAncestor: ownedAncestor,
+                            role: attr(focused, "AXRole") as? String, subrole: attr(focused, "AXSubrole") as? String)
+    else { return nil }
+    return focused
 }
 
 func confirmStoreDialog(in window: AXUIElement) -> Bool {
@@ -315,15 +340,16 @@ func confirmStoreDialog(in window: AXUIElement) -> Bool {
     // Chrome ignores a press right after the dialog appeared, to protect people from a slip.
     for _ in 0..<4 {
         Thread.sleep(forTimeInterval: 0.7)
-        guard storeWindowIsActive(window) else { return false }
-        let matches = storeDialogButtons(in: window)
+        guard let scope = activeStoreScope(window) else { return false }
+        let matches = storeDialogButtons(in: scope)
         if matches.isEmpty { return pressed }
         guard matches.count == 1, let confirm = matches.first else { return false }
         press(confirm, "Chrome could not confirm Add extension.")
         pressed = true
-        if waitFor(1.5, { storeDialogButtons(in: window).isEmpty ? true : nil }) != nil {
-            return storeWindowIsActive(window)
-        }
+        if waitFor(1.5, { () -> Bool? in
+            guard let scope = activeStoreScope(window), storeDialogButtons(in: scope).isEmpty else { return nil }
+            return true
+        }) != nil { return true }
     }
     return false
 }
@@ -389,11 +415,17 @@ while timeLeft() {
                 finish("unavailable", "The store page lost focus.")
             }
             let window = focused as! AXUIElement
-            guard storeDialogButtons(in: window).isEmpty, storeWindowIsActive(window) else {
+            guard (attr(window, "AXRole") as? String) == "AXWindow",
+                  !isStoreDialog(role: nil, subrole: attr(window, "AXSubrole") as? String),
+                  storeDialogButtons(in: window).isEmpty,
+                  let scope = activeStoreScope(window), CFEqual(scope, window) else {
                 finish("unavailable", "The store page lost focus or Chrome already shows an Add extension confirmation.")
             }
             press(button, "Chrome could not open the Add to Chrome confirmation.")
-            guard waitFor(8, { storeDialogButtons(in: window).count == 1 ? true : nil }) != nil else {
+            guard waitFor(8, { () -> Bool? in
+                guard let scope = activeStoreScope(window), storeDialogButtons(in: scope).count == 1 else { return nil }
+                return true
+            }) != nil else {
                 finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
             }
             guard confirmStoreDialog(in: window) else {

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EXTENSIONS_URL, FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, focusVerdict, ownedWindow,
-  pageVerdict, registrationVerdict, removalLaunch, removalWindow } from './lib/extension-linux-ui-policy.mjs';
+  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalWindow } from './lib/extension-linux-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const step = fileURLToPath(new URL('./linux-extension-remove.py', import.meta.url));
@@ -69,8 +69,7 @@ export function createLinuxDesktop({ run = execute, wait = delay, env = process.
       try {
         await run('/usr/bin/python3', [step, stdout.trim(), String(windowId), url], { ...options, timeout: 50000 });
       } catch (error) {
-        const dispatched = error.stderr?.includes('Remove confirmation dispatch');
-        const message = error.stderr?.trim().split('\n').at(-1) || 'The Chrome accessibility step did not finish.';
+        const { dispatched, message } = removalStepFailure(error.stderr);
         throw dispatched ? uncertain('OPERATION_OUTCOME_UNKNOWN', message) : fail('FAST_UNINSTALL_UNAVAILABLE', message);
       }
     },
@@ -173,7 +172,7 @@ export async function withLinuxExtensionInstall({ extensionId, directory, previo
 }
 
 // Address controls by accessible role and document URI, not by screen coordinates or tab order.
-export async function withLinuxExtensionRemoval({ extensionId, executable, launch, profileName, beforeRemove }, api) {
+export async function withLinuxExtensionRemoval({ extensionId, executable, launch, profileName, beforeRemove, verifyRemoval }, api) {
   const support = await api.support();
   if (!support.ok) throw fail('FAST_UNINSTALL_UNAVAILABLE', support.message.replaceAll('install', 'uninstall'));
   const desktop = api.desktop();
@@ -186,7 +185,7 @@ export async function withLinuxExtensionRemoval({ extensionId, executable, launc
   if (!others.length) throw fail('FAST_UNINSTALL_UNAVAILABLE', 'No open X11 window for the bound Chrome data directory.');
   const detailsUrl = EXTENSIONS_URL + '?id=' + extensionId;
   const { marker, url } = removalLaunch(api.nonce());
-  let owned, uiCleanupWarning;
+  let owned, uiCleanupWarning, failure;
   try {
     const opened = await desktop.open(pids, before, executable, [...launch, url], async (previous, current) =>
       removalWindow({ before: previous, windows: await desktop.visibleTitles(current), marker, profileName }));
@@ -198,7 +197,7 @@ export async function withLinuxExtensionRemoval({ extensionId, executable, launc
     await desktop.key(owned, 'Delete');
     await desktop.key(owned, 'Return');
     await beforeRemove();
-    await desktop.remove(owned, detailsUrl);
+    failure = await desktop.remove(owned, detailsUrl).catch(error => error);
   } finally {
     // Even on a navigation failure, only the window identified by the launch marker can be closed.
     if (owned) {
@@ -208,5 +207,9 @@ export async function withLinuxExtensionRemoval({ extensionId, executable, launc
         uiCleanupWarning = 'The temporary extension-management window was left open.';
     }
   }
-  return { method: LINUX_UI_METHOD, uninstallScope: 'extension', ...(uiCleanupWarning ? { uiCleanupWarning } : {}) };
+  if (!removalNeedsProfileCheck(failure)) throw failure;
+  // The dialog can disappear before our first confirmation attempt. Only the bound profile
+  // tells us whether a dispatched removal actually finished.
+  return { method: LINUX_UI_METHOD, uninstallScope: 'extension', ...await verifyRemoval(),
+    ...(uiCleanupWarning ? { uiCleanupWarning } : {}) };
 }

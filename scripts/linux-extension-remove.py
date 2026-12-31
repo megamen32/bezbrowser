@@ -13,8 +13,14 @@ def unique(items):
 
 
 def detail_action(rows, named):
-    # Prefer Chrome's stable DOM id; a unique label is a fallback if AT-SPI flattens the row.
-    return unique(rows if rows else named)
+    # Prefer Chrome's stable DOM id, but check the actual button label before opening
+    # a confirmation we may not be able to read. A unique label is the AT-SPI fallback.
+    candidates = rows or [(label, action) for label, action in named
+                          if label.strip().casefold() in REMOVE_ROW]
+    match = unique(candidates)
+    if match is not None and match[0].strip().casefold() in REMOVE_ROW:
+        return match[1]
+    return None
 
 
 def confirmation_decision(count, pressed):
@@ -103,9 +109,9 @@ def remove(pid, window, url):
         if node is None:
             return None
         rows = [row for row in tree(node) if row.get_attributes().get("id") == "remove-extension"]
-        return detail_action([action for row in rows for _, action in buttons(row)],
-                             [action for button, action in buttons(node)
-                              if button.get_name().strip().casefold() in REMOVE_ROW])
+        row_buttons = [(button.get_name(), action) for row in rows for button, action in buttons(row)]
+        named = [] if row_buttons else [(button.get_name(), action) for button, action in buttons(node)]
+        return detail_action(row_buttons, named)
 
     def confirmations(root):
         for node in tree(root, native_only=True):
@@ -130,7 +136,9 @@ def remove(pid, window, url):
         sys.exit("The owned Chrome window has no active AT-SPI frame.")
     button = wait_for(lambda: observe(lambda: control(frame)), 12)
     if button is None or list(confirmations(app)) or not active():
-        sys.exit("The owned Chrome window did not show an unambiguous Remove control.")
+        sys.exit("The owned Chrome window did not show a usable Remove extension control (English or Russian Chrome required).")
+    # Log before acting: a person may confirm even if we never see the dialog or the call fails.
+    print("Remove page dispatch", file=sys.stderr, flush=True)
     button.do_action(0)
     if wait_for(lambda: observe(lambda: unique(confirmations(frame))), 6) is None:
         sys.exit("Chrome did not expose a unique native Remove confirmation.")

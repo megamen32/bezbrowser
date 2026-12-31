@@ -45,6 +45,13 @@ export function focusVerdict({ active, focus, wanted }) {
   return wanted !== undefined && active === wanted && focus === wanted ? 'ready' : 'unfocused';
 }
 
+export function removalStepFailure(stderr = '') {
+  const dispatched = stderr.split('\n').includes('Remove page dispatch');
+  return { dispatched, message: stderr.trim().split('\n').at(-1) || 'The Chrome accessibility step did not finish.' };
+}
+
+export const removalNeedsProfileCheck = failure => !failure || failure.details?.dispatched === true;
+
 // A Web Search title means the address bar received other characters, for example from a non-Latin layout.
 export function pageVerdict({ title, previous, profileName }) {
   if (!title || previous.includes(title)) return { action: 'wait' };
