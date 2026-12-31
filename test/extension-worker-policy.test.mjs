@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from '../scripts/lib/extension-worker-policy.mjs';
+});
+
+  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, describesExtension, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
 const identity = { id: 'p', hostname: 'host', uid: 501, userDataDir: '/profiles', directory: 'Default', path: '/profiles/Default', browserId: 'b' };
@@ -250,4 +254,11 @@ test('an absent journal is definitive only in an exclusively reserved operation 
     [{ ...file, uid: 1000 }, false, true, 'unknown'],
     [{ ...file, size: 1 }, false, true, 'unknown'],
   ]) assert.equal(missingReceiptPlan({ entry, uid: 501, guiReserved, confirmNotDispatched }), expected);
+});
+
+test('only a record with a path, a manifest or an install location describes an extension', () => {
+  for (const [record, expected] of [
+    [{}, false], [{ lastpingday: '1' }, false], [{ disable_reasons: [], lastpingday: '1' }, false], [{ active_bit: false, allowlist: 1 }, false],
+    [{ path: '/package' }, true], [{ manifest: { version: '1.0' } }, true], [{ location: 4 }, true], [{ location: 0 }, true],
+  ]) assert.equal(describesExtension(record), expected, JSON.stringify(record));
 });

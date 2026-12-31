@@ -1,6 +1,8 @@
 mod protocol;
 mod receipts;
 mod tabs;
+
+mod extension_worker;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -25,6 +27,8 @@ struct Config {
     device_key: String,
     state_dir: String,
     version: Option<u8>,
+    #[serde(default)]
+    extension_profiles: Vec<extension_worker::Profile>,
 }
 impl Config {
     fn validate(&self) -> Result<()> {
@@ -41,10 +45,11 @@ impl Config {
             "invalid device key"
         );
         ensure!(!self.state_dir.is_empty(), "missing state directory");
-        Ok(())
+        extension_worker::validate_profiles(&self.extension_profiles)
     }
 }
 struct App {
+    extension_profiles: Vec<extension_worker::Profile>,
     receipts: receipts::Store,
     bridge: bezbrowser_bridge::Bridge,
     leases: std::sync::Mutex<tabs::Leases>,
@@ -108,6 +113,13 @@ async fn rpc(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
+    if let Some(probe) = extension_worker::plan(&app.extension_profiles, &request) {
+        let outcome = match probe {
+            Ok(probe) => extension_worker::run_probe(probe).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
     let client = headers
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
@@ -119,7 +131,15 @@ async fn rpc(
     } else {
         None
     };
-    match protocol::reply(&request, &catalog, browser_result) {
+    rpc_response(&request, &catalog, browser_result)
+}
+
+fn rpc_response(
+    request: &Value,
+    catalog: &Value,
+    result: Option<Result<Value, Value>>,
+) -> Response {
+    match protocol::reply(request, catalog, result) {
         Some(v) => Json(v).into_response(),
         None => Response::builder().status(202).body(Body::empty()).unwrap(),
     }
@@ -141,6 +161,7 @@ async fn main() -> Result<()> {
     let socket = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
     let port = socket.local_addr()?.port();
     let app = Arc::new(App {
+        extension_profiles: config.extension_profiles,
         receipts: receipts::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
         leases: Default::default(),
@@ -189,6 +210,7 @@ mod tests {
             device_key: "a".repeat(64),
             state_dir: "state".into(),
             version: None,
+            extension_profiles: vec![],
         };
         assert!(c.validate().is_ok());
         c.host = "0.0.0.0".into();

@@ -4,24 +4,26 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,writeFile,rm,cp,appendFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,cp,appendFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
-import {tmpdir} from 'node:os';
+import {hostname,tmpdir,userInfo} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 
 const version='2026-07-28';
-async function exercise(binary,withBrowser=false) {
+async function exercise(binary,withBrowser=false,{configure,verify}={}) {
   const dir=await mkdtemp(join(tmpdir(),'bez-http-'));
   const config=join(dir,'config.json'), token=randomBytes(32).toString('hex');
   const deviceKey=randomBytes(32).toString('hex');
-  await writeFile(config,JSON.stringify({host:'127.0.0.1',port:0,stateDir:join(dir,'state'),deviceKey,bearerToken:token}),{mode:0o600});
-  const cmd=binary?[binary]:[process.execPath,fileURLToPath(new URL('../src/cli.mjs',import.meta.url))];
-  const child=spawn(cmd[0],[...cmd.slice(1),'serve','--config',config],{stdio:['ignore','ignore','pipe'],timeout:20000});
-  const closed=once(child,'close');closed.catch(()=>{});
+  let child,closed;
   try {
+    const extra=await configure?.(dir);
+    await writeFile(config,JSON.stringify({host:'127.0.0.1',port:0,stateDir:join(dir,'state'),deviceKey,bearerToken:token,...extra}),{mode:0o600});
+    const cmd=binary?[binary]:[process.execPath,fileURLToPath(new URL('../src/cli.mjs',import.meta.url))];
+    child=spawn(cmd[0],[...cmd.slice(1),'serve','--config',config],{stdio:['ignore','ignore','pipe'],timeout:20000});
+    closed=once(child,'close');closed.catch(()=>{});
     let base;
     for await(const line of createInterface({input:child.stderr})) {
       const m=line.match(/Listening on 127\.0\.0\.1:(\d+)/);if(m){base='http://127.0.0.1:'+m[1];break;}
@@ -50,9 +52,10 @@ async function exercise(binary,withBrowser=false) {
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
     if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
     else if(withBrowser)await leases(base,deviceKey,rpc,Boolean(binary));
+    await verify?.(rpc);
     return {health,init,catalog,status,unknown};
   } finally {
-    child.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
+    child?.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
   }
 }
 
@@ -168,4 +171,48 @@ async function chrome(base,deviceKey,rpc,dir,rust){
 test('real Chrome: advisory leases preserve the tab and typed state',{skip:!process.env.BEZ_CONTRACT_CHROME},async()=>{
   await exercise(undefined,'chrome');
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,'chrome');
+});
+
+test('native profile probe uses the existing one-shot extension worker',async()=>{
+  const extensionId='a'.repeat(32);
+  const configure=async(dir)=>{
+    const userDataDir=join(dir,'browser-data'),directory='Default';
+    const executable=join(dir,'fixture-browser');
+    await mkdir(join(userDataDir,directory),{recursive:true});
+    // The worker verifies --version and reads profile files. No Chrome is launched.
+    await writeFile(executable,'#!/bin/sh\n[ "$1" = "--version" ] || exit 1\nprintf "Google Chrome 140.0.0.0\\n"\n',{mode:0o700});
+    await writeFile(join(userDataDir,directory,'Preferences'),JSON.stringify({
+      extensions:{settings:{[extensionId]:{state:1,location:4,manifest:{name:'Fixture',version:'1.0'}}}},
+    }));
+    const profile={id:'fixture',nativeId:'physical-fixture',browserId:'fixture-browser',userDataDir,directory,executable,
+      expectedHost:hostname(),expectedUid:userInfo().uid,
+      executor:{command:process.execPath,args:[fileURLToPath(new URL('../scripts/extension-worker.mjs',import.meta.url))]},
+    };
+    return {extensionProfiles:[profile,{...profile,id:'unbound',browserId:'unbound-browser',expectedHost:hostname()+'-wrong'}]};
+  };
+  const verify=async(rpc)=>{
+    const probe=async(args)=>{
+      const reply=await rpc('tools/call',{name:'browser_profiles',arguments:{action:'probe',...args}});
+      assert.ok(reply.result?.structuredContent,JSON.stringify(reply));
+      return reply.result;
+    };
+    const {structuredContent:result}=await probe({profileId:'fixture',browserId:'fixture-browser'});
+    assert.equal(result.profileId,'fixture');
+    assert.equal(result.browserId,'fixture-browser');
+    assert.equal(result.profile.id,'physical-fixture');
+    assert.equal(result.profile.browserVersion,'140.0.0.0');
+    assert.equal(result.closed,true);
+    assert.deepEqual(result.extensions.map(({extensionId:id,version,enabled})=>({id,version,enabled})),
+      [{id:extensionId,version:'1.0',enabled:true}]);
+    for (const [arguments_,code] of [
+      [{profileId:'fixture',browserId:'unbound-browser'},'PROFILE_IDENTITY_MISMATCH'],
+      [{profileId:'unbound'},'HOST_MISMATCH'],
+    ]) {
+      const rejected=await probe(arguments_);
+      assert.equal(rejected.isError,true);
+      assert.equal(rejected.structuredContent.error.code,code);
+    }
+  };
+  await exercise(undefined,false,{configure,verify});
+  if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,false,{configure,verify});
 });

@@ -9,6 +9,10 @@
 6. Новый код, нарушающий это правило, не мержим. Исполнитель обязан передать это правило каждому своему воркеру в брифе.
 <!-- owner-rule:functional-style:2026-12-10:end -->
 
+## Which server to edit
+
+Before editing, use the `current-implementation` skill and read [IMPLEMENTATION.json](IMPLEMENTATION.json). Follow `develop` for server work and verify `runtime` separately before making deployment claims. For a necessary legacy fix, explain it in the PR description on a `Legacy-Change:` line.
+
 ## Требования владельца — в дереве пастуха
 
 Услышал требование владельца об этом проекте — в том же ходу заведи дело в общем списке пастуха (agent-herder): `goal_set` с `topic: "bezbrowser"`, `parent`, если у темы есть цель, и `gain: "owner"`; первая строка `text` — его слова с датой и ссылкой. Отложенному всегда ставь срок `due`. Свои предложения заводи так же, без `gain`. Отдельного файла с пожеланиями больше нет, из дерева строится и roadmap. В публичный репозиторий не пиши секреты, адреса и личное.

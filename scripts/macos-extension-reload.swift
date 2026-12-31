@@ -17,7 +17,9 @@ func finish(_ status: String, _ reason: String = "", dispatched: Bool = false) -
     exit(0)
 }
 
-let args = CommandLine.arguments
+// Swift 6.2 hands a script its interpreter's own command line, so ours are the last eleven; the item before them is
+// the script's name, or the "--" that ends the interpreter's options.
+let args = Array(CommandLine.arguments.suffix(12))
 guard args.count == 12, ["profile", "probe", "press", "developer", "install", "store", "remove"].contains(args[1]),
       let pid = Int32(args[2]), let wid = Int(args[3]), let tid = Int(args[4]),
       args[7].range(of: "^[a-p]{32}$", options: .regularExpression) != nil,

@@ -16,7 +16,7 @@ import { createNativeProfileTemplate, parseBrowserVersion } from './create-nativ
 import { bridgeExtensionId, ownExtensionId } from '../src/own-extension.mjs';
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
 import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
-import { restartRequested, uninstallPlan, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
+import { restartRequested, uninstallPlan, existingInstallPlan, describesExtension, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from './lib/extension-worker-policy.mjs';
 
@@ -170,7 +170,7 @@ export async function readNativeExtensions(binding) {
   for (const name of ['Preferences', 'Secure Preferences']) {
     const document = await readJson(path.join(binding.profilePath, name), {});
     for (const [id, entry] of Object.entries(document.extensions?.settings ?? {})) {
-      if (!idPattern.test(id) || !object(entry)) continue;
+      if (!idPattern.test(id) || !object(entry) || !describesExtension(entry)) continue;
       if (entries.has(id) && stable(entries.get(id).record) !== stable(entry)) throw fail('CONFLICTING_NATIVE_RECORDS', 'The extension has conflicting native records in both preference stores.', { extensionId: id });
       entries.set(id, { record: entry, store: name });
     }
@@ -593,7 +593,7 @@ async function syncBootstrap(request, binding, previous, locations, journal, sav
   assert(sourceStat.isDirectory() && sourceStat.uid === os.userInfo().uid, 'SOURCE_OWNER_MISMATCH',
     'The packaged extension directory must belong to the browser OS user.');
   const sourceBootstrap = path.join(source, 'bootstrap.json');
-  const bootstrap = await readJson(sourceBootstrap);
+  const bootstrap = await readJson(sourceBootstrap, null);
   assert(object(bootstrap) && validString(bootstrap.serverUrl) && validString(bootstrap.deviceKey)
     && validString(bootstrap.browserLabel) && validString(bootstrap.bootstrapRevision), 'INVALID_BOOTSTRAP',
     'The packaged extension has no complete bootstrap configuration.');
