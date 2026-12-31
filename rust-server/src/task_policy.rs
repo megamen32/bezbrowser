@@ -1,15 +1,22 @@
-//! Decisions for the 2025 MCP task wire format; no transport or storage.
+//! Decisions for the 2025 and 2026 MCP task wire formats; no transport or storage.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
-const DAY_MS: u64 = 86_400_000;
+pub const DAY_MS: u64 = 86_400_000;
 pub const RELATED: &str = "io.modelcontextprotocol/related-task";
+pub const EXTENSION: &str = "io.modelcontextprotocol/tasks";
+pub const REVISION: &str = "2026-07-28";
 pub const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
     Start(Option<u64>),
+    StartModern(u64),
+    Discover,
     Get(&'a str),
+    GetModern(&'a str),
+    Cancel(&'a str),
+    Update(&'a str),
     Result(&'a str),
     List(String),
     Error(Value),
@@ -40,7 +47,23 @@ pub fn plan<'a>(
     }
     let params = &request["params"];
     let id = &request["id"];
-    let command = match request["method"].as_str()? {
+    let method = request["method"].as_str()?;
+    let command = match method {
+        "server/discover" if modern => Command::Discover,
+        "tools/call" if modern && params.get("task").is_none() && capability(params) => {
+            let name = params["name"].as_str()?;
+            let tool = tools.as_array()?.iter().find(|t| t["name"] == name)?;
+            let target = params["arguments"]["browserId"].as_str();
+            if !supports(tool, peers, target) {
+                return None;
+            }
+            if target.is_none() {
+                Command::Error(error(-32602, "Specify browserId for task execution"))
+            } else {
+                Command::StartModern(DAY_MS)
+            }
+        }
+        "tasks/get" | "tasks/cancel" | "tasks/update" if modern => modern_command(method, params),
         "tools/call" if params.get("task").is_some() => {
             if modern {
                 return Some(Command::Error(error(
@@ -104,6 +127,63 @@ pub fn plan<'a>(
             Command::Error(error(-32600, "Invalid Request ID"))
         },
     )
+}
+
+fn capability(params: &Value) -> bool {
+    params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"][EXTENSION]
+        .as_object()
+        .is_some_and(|entry| entry.is_empty())
+}
+
+fn modern_command<'a>(method: &str, params: &'a Value) -> Command<'a> {
+    if !capability(params) {
+        let mut failure = error(
+            -32021,
+            "The request must declare the Tasks extension capability",
+        );
+        failure["data"] = json!({"requiredCapabilities":{"extensions":{EXTENSION:{}}}});
+        return Command::Error(failure);
+    }
+    let Some(id) = params["taskId"].as_str().filter(|id| !id.is_empty()) else {
+        return Command::Error(error(-32602, "Missing taskId"));
+    };
+    match method {
+        "tasks/get" => Command::GetModern(id),
+        "tasks/cancel" => Command::Cancel(id),
+        "tasks/update" if params["inputResponses"].is_object() => Command::Update(id),
+        _ => Command::Error(error(-32602, "inputResponses must be an object")),
+    }
+}
+
+pub fn cancellation_phase(phase: &str) -> Option<&'static str> {
+    match phase {
+        "queued" => Some("cancelled"),
+        "dispatched" => Some("cancelling"),
+        _ => None,
+    }
+}
+
+pub fn modern_view(mut task: Value, outcome: &Value, result_type: &str) -> Value {
+    // The durable state is shared; only the names and nesting on the wire change.
+    let fields = task.as_object_mut().expect("task view is an object");
+    for (legacy, modern) in [("ttl", "ttlMs"), ("pollInterval", "pollIntervalMs")] {
+        if let Some(value) = fields.remove(legacy) {
+            fields.insert(modern.into(), value);
+        }
+    }
+    task["resultType"] = json!(result_type);
+    if result_type == "complete" {
+        match task["status"].as_str() {
+            Some("completed") => {
+                let mut result = outcome.clone();
+                result["resultType"] = json!("complete");
+                task["result"] = result;
+            }
+            Some("failed") => task["error"] = outcome.clone(),
+            _ => {}
+        }
+    }
+    task
 }
 
 pub fn supports(tool: &Value, peers: &[Value], browser: Option<&str>) -> bool {
@@ -284,7 +364,132 @@ mod tests {
             plan(&req, false, &tools, &peers),
             Some(Command::Get("sample"))
         );
-        assert_eq!(plan(&req, true, &tools, &peers), None);
+        assert!(matches!(
+            plan(&req, true, &tools, &peers),
+            Some(Command::Error(_))
+        ));
+    }
+
+    #[test]
+    fn modern_capability_is_opt_in_and_checked_per_request() {
+        let tools = json!([{"name":"browser_evaluate"},{"name":"browser_status"}]);
+        let peers = [json!({"browserId":"a","tabTools":["browser_evaluate"]})];
+        let cap = json!({"extensions":{EXTENSION:{}}});
+        for (method, mut params, capability, want) in [
+            (
+                "server/discover",
+                json!({}),
+                json!({}),
+                Some(Command::Discover),
+            ),
+            (
+                "tools/call",
+                json!({"name":"browser_evaluate","arguments":{"browserId":"a"}}),
+                cap.clone(),
+                Some(Command::StartModern(DAY_MS)),
+            ),
+            (
+                "tools/call",
+                json!({"name":"browser_evaluate","arguments":{"browserId":"a"}}),
+                json!({"extensions":{EXTENSION:{"extra":true}}}),
+                None,
+            ),
+            (
+                "tools/call",
+                json!({"name":"browser_status","arguments":{}}),
+                cap.clone(),
+                None,
+            ),
+            (
+                "tasks/get",
+                json!({"taskId":"sample"}),
+                cap.clone(),
+                Some(Command::GetModern("sample")),
+            ),
+            (
+                "tasks/cancel",
+                json!({"taskId":"sample"}),
+                cap.clone(),
+                Some(Command::Cancel("sample")),
+            ),
+            (
+                "tasks/update",
+                json!({"taskId":"sample","inputResponses":{}}),
+                cap.clone(),
+                Some(Command::Update("sample")),
+            ),
+            (
+                "tasks/update",
+                json!({"taskId":"sample","inputResponses":[]}),
+                cap,
+                Some(Command::Error(error(
+                    -32602,
+                    "inputResponses must be an object",
+                ))),
+            ),
+        ] {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = capability;
+            let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            assert_eq!(plan(&request, true, &tools, &peers), want);
+        }
+        let request =
+            json!({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"taskId":"sample"}});
+        let Some(Command::Error(failure)) = plan(&request, true, &tools, &peers) else {
+            panic!("expected missing Tasks capability");
+        };
+        assert_eq!(failure["code"], -32021);
+        assert_eq!(
+            failure["data"]["requiredCapabilities"],
+            json!({"extensions":{EXTENSION:{}}})
+        );
+    }
+
+    #[test]
+    fn cancellation_cannot_relabel_dispatched_or_terminal_work() {
+        for (phase, transition) in [
+            ("queued", Some("cancelled")),
+            ("dispatched", Some("cancelling")),
+            ("cancelling", None),
+            ("completed", None),
+            ("failed", None),
+            ("cancelled", None),
+        ] {
+            assert_eq!(cancellation_phase(phase), transition);
+        }
+    }
+
+    #[test]
+    fn modern_task_views_keep_completion_and_failure_in_the_task() {
+        let completed = json!({"content":[],"structuredContent":{"value":true}});
+        let failure = error(-32603, "interrupted");
+        for (status, kind, stored, extra) in [
+            ("working", "task", Value::Null, json!({})),
+            ("working", "complete", Value::Null, json!({})),
+            (
+                "completed",
+                "complete",
+                completed,
+                json!({"result":{"content":[],"structuredContent":{"value":true},"resultType":"complete"}}),
+            ),
+            (
+                "failed",
+                "complete",
+                failure.clone(),
+                json!({"error":failure}),
+            ),
+            ("cancelled", "complete", Value::Null, json!({})),
+        ] {
+            let view = modern_view(
+                json!({"taskId":"id","status":status,"ttl":DAY_MS,"pollInterval":500}),
+                &stored,
+                kind,
+            );
+            let mut want = json!({"taskId":"id","status":status,"ttlMs":86_400_000,"pollIntervalMs":500,"resultType":kind});
+            want.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(view, want);
+        }
     }
 
     #[test]

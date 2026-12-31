@@ -76,11 +76,16 @@ async fn execute(
     client: &str,
     owner: String,
     request: &Value,
-    _catalog: Value,
+    catalog: Value,
     peers: Vec<Value>,
 ) -> Outcome {
     match command {
-        Command::Start(ttl) => {
+        Command::Start(_) | Command::StartModern(_) => {
+            let ttl = match command {
+                Command::Start(ttl) => ttl,
+                Command::StartModern(ttl) => Some(ttl),
+                _ => unreachable!(),
+            };
             let id = Uuid::new_v4().to_string();
             let task = app.tasks.create(&id, &owner, ttl)?;
             let client = client.to_owned();
@@ -113,9 +118,23 @@ async fn execute(
                     app.tasks.record_storage_failure(&id, &owner, ttl, true);
                 }
             });
-            Ok(policy::created(task))
+            Ok(match command {
+                Command::StartModern(_) => policy::modern_view(task, &Value::Null, "task"),
+                _ => policy::created(task),
+            })
         }
+        Command::Discover => Ok(protocol::discover(&catalog)),
         Command::Get(id) => app.tasks.get(id, &owner),
+        Command::GetModern(id) => app.tasks.get_modern(id, &owner),
+        Command::Cancel(id) => {
+            app.tasks.cancel(id, &owner)?;
+            Ok(json!({"resultType":"complete"}))
+        }
+        Command::Update(id) => {
+            // These tasks have no input requests; an authorized update is a no-op.
+            app.tasks.get(id, &owner)?;
+            Ok(json!({"resultType":"complete"}))
+        }
         Command::Result(id) => app.tasks.wait(id, &owner).await,
         Command::List(after) => app.tasks.list(&owner, &after),
         Command::Error(err) => Err(err),

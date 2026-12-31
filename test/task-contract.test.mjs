@@ -11,6 +11,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
+const modernVersion = '2026-07-28';
+const tasksExtension = 'io.modelcontextprotocol/tasks';
+const tasksCapability = { extensions: { [tasksExtension]: {} } };
+
 async function exercise(binary, faultPhase = null, permanent = false) {
   const dir = await mkdtemp(join(tmpdir(), 'bez-task-contract-'));
   const config = join(dir, 'config.json');
@@ -34,17 +38,27 @@ async function exercise(binary, faultPhase = null, permanent = false) {
     }
     assert.fail('daemon did not start');
   }
-  async function rpc(method, params, client = 'alice') {
+  async function rpc(method, params, client = 'alice', capabilities) {
+    const headers = { authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream', 'x-bezbrowser-client-id': client };
+    if (capabilities !== undefined) {
+      headers['mcp-protocol-version'] = modernVersion;
+      headers['mcp-method'] = method;
+      if (params.name ?? params.taskId) headers['mcp-name'] = params.name ?? params.taskId;
+      params = { ...params, _meta: { 'io.modelcontextprotocol/protocolVersion': modernVersion,
+        'io.modelcontextprotocol/clientCapabilities': capabilities } };
+    }
     const res = await fetch(`${base}/mcp`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${bearerToken}`, 'content-type': 'application/json',
-        accept: 'application/json, text/event-stream', 'x-bezbrowser-client-id': client },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       signal: AbortSignal.timeout(5000),
     });
     const text = await res.text();
     return JSON.parse(text.startsWith('{') ? text : text.split('\n').find(line => line.startsWith('data: ')).slice(6));
   }
+  const modern = (method, params, { client = 'alice', capabilities = tasksCapability } = {}) =>
+    rpc(method, params, client, capabilities);
   function evaluate(expression) {
     return rpc('tools/call', { name: 'browser_evaluate',
       arguments: { browserId, tabId: 7, expression, leaseId }, task: { ttl: 60_000 } });
@@ -154,10 +168,44 @@ async function exercise(binary, faultPhase = null, permanent = false) {
       }
     }
 
+    const discovery = await modern('server/discover', {});
+    assert.deepEqual(discovery.result?.capabilities?.extensions?.[tasksExtension], {}, JSON.stringify(discovery));
+    const args = { name: 'browser_evaluate', arguments: { browserId, tabId: 7, leaseId, expression: 'modern' } };
+    const sync = await modern('tools/call', args, { capabilities: {} });
+    assert.equal(sync.result?.resultType, 'complete', JSON.stringify(sync));
+
+    const created = await modern('tools/call', args);
+    assert.equal(created.result?.resultType, 'task', JSON.stringify(created));
+    const modernId = created.result.taskId;
+    assert.ok(modernId);
+    assert.equal(created.result.status, 'working');
+    assert.equal(created.result.ttlMs, 86_400_000);
+    assert.equal(created.result.ttl, undefined);
+    // Observe terminal completion through the existing blocking API, without a polling delay.
+    assert.deepEqual((await rpc('tasks/result', { taskId: modernId })).result?.structuredContent, { value: 42 });
+    const modernParams = { taskId: modernId };
+    assert.equal((await modern('tasks/get', modernParams, { capabilities: {} })).error?.code, -32021);
+    for (const [method, params] of [
+      ['tasks/get', modernParams],
+      ['tasks/cancel', modernParams],
+      ['tasks/update', { ...modernParams, inputResponses: {} }],
+    ]) {
+      assert.equal((await modern(method, params, { client: 'bob' })).error?.code, -32602);
+    }
+    assert.equal((await modern('tasks/update', { ...modernParams, inputResponses: {} })).result?.resultType, 'complete');
+    for (let attempt = 0; attempt < 2; attempt++)
+      assert.equal((await modern('tasks/cancel', modernParams)).result?.resultType, 'complete');
+    const finished = await modern('tasks/get', modernParams);
+    assert.equal(finished.result?.status, 'completed', JSON.stringify(finished));
+    assert.deepEqual(finished.result?.result?.structuredContent, { value: 42 });
+
     const interrupted = await evaluate('held');
     const interruptedId = interrupted.result?.task?.taskId;
     assert.ok(interruptedId, JSON.stringify(interrupted));
     await dispatched;
+    const pending = await modern('tasks/get', { taskId: interruptedId });
+    assert.equal(pending.result?.status, 'working', JSON.stringify(pending));
+    assert.equal(pending.result?.result, undefined);
     child.kill('SIGKILL');
     await exited;
     browser.terminate();
@@ -165,9 +213,17 @@ async function exercise(binary, faultPhase = null, permanent = false) {
     await start();
     const list = await rpc('tasks/list', {});
     assert.deepEqual(new Map(list.result?.tasks.map(task => [task.taskId, task.status])),
-      new Map([[taskId, 'completed'], ...recoveredIds.map(id => [id, 'completed']), ...failedIds.map(id => [id, 'failed']), [interruptedId, 'failed']]), JSON.stringify(list));
+      new Map([[taskId, 'completed'], [modernId, 'completed'],
+        ...recoveredIds.map(id => [id, 'completed']), ...failedIds.map(id => [id, 'failed']),
+        [interruptedId, 'failed']]), JSON.stringify(list));
     const recovered = await rpc('tasks/result', { taskId });
     assert.deepEqual(recovered.result?.structuredContent, { value: 42 });
+    const restored = await modern('tasks/get', modernParams);
+    assert.equal(restored.result?.resultType, 'complete');
+    assert.equal(restored.result?.result?.resultType, 'complete');
+    assert.deepEqual(restored.result?.result?.structuredContent, { value: 42 });
+    const interruptedModern = await modern('tasks/get', { taskId: interruptedId });
+    assert.equal(interruptedModern.result?.error?.data?.code, 'OUTCOME_UNKNOWN', JSON.stringify(interruptedModern));
     const failed = await rpc('tasks/result', { taskId: interruptedId });
     assert.equal(failed.error?.data?.code, 'OUTCOME_UNKNOWN', JSON.stringify(failed));
     assert.equal(failed.error?.data?.actionMayHaveOccurred, true);
@@ -178,7 +234,7 @@ async function exercise(binary, faultPhase = null, permanent = false) {
   }
 }
 
-test('legacy MCP task contract retains completed results and marks crash-interrupted browser work as uncertain',
+test('legacy and modern MCP tasks share durable results with scoped access and crash recovery',
   { timeout: 20_000 }, async () => {
     await exercise();
     if (process.env.BEZ_RUST_BIN) await exercise(process.env.BEZ_RUST_BIN);
