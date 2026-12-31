@@ -18,7 +18,7 @@ of that user-data directory; "no restart" leaves Chrome, its windows and its tab
 | Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
 | Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
 | Move an unpacked extension to another folder, with its data | `install` from the new folder | `install` from the new folder | unpacked directory with a `key` in its manifest; without one Chrome derives the ID from the folder and installs a second extension |
-| Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
+| Remove an extension | without a restart | without a restart | any |
 
 On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
 extracted directory.
