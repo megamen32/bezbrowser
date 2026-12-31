@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -118,6 +119,135 @@ pub struct Probe<'a> {
     profile: &'a Profile,
     input: Vec<u8>,
     deadline: Duration,
+}
+
+const MAX_LOCAL_STATE: u64 = 8 * 1024 * 1024;
+
+pub fn lists_profiles(request: &Value) -> bool {
+    let params = &request["params"];
+    request["jsonrpc"] == "2.0"
+        && request["method"] == "tools/call"
+        && params["name"] == "browser_profiles"
+        && params.get("arguments").is_none_or(|args| {
+            args.is_object() && args.get("action").is_none_or(|action| action == "list")
+        })
+}
+
+fn local_state_roots(profiles: &[Profile]) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    profiles
+        .iter()
+        .filter_map(|profile| profile.binding["userDataDir"].as_str())
+        .filter(|root| seen.insert(*root))
+        .collect()
+}
+
+fn inventory(profiles: &[Profile], peers: &[Value], local_state: &[(&str, &[u8])]) -> Value {
+    let mapped: HashSet<_> = profiles
+        .iter()
+        .filter_map(|p| p.browser_id.as_deref())
+        .collect();
+    let connected: HashSet<_> = peers
+        .iter()
+        .filter_map(|p| p["browserId"].as_str())
+        .collect();
+    let configured: HashSet<_> = profiles
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.binding["userDataDir"].as_str()?,
+                p.binding["directory"].as_str()?,
+            ))
+        })
+        .collect();
+    let mut rows: Vec<_> = profiles.iter().map(|p| {
+        let config = &p.binding;
+        let mut row = json!({
+            "profileId":p.id, "host":config["expectedHost"], "uid":config["expectedUid"],
+            "browser":config.get("browser").and_then(Value::as_str).unwrap_or("chrome"),
+            "userDataDir":config["userDataDir"], "directory":config["directory"],
+            "nativeExecutorConfigured":true,
+            "browserConnected":p.browser_id.as_deref().is_some_and(|id| connected.contains(id)),
+            "restartScope":"browser", "fileUpdateScope":"extension",
+            "lifecycle":config.get("lifecycle").and_then(|v| v["mode"].as_str()).unwrap_or("ordinary")
+        });
+        if let Some(id) = &p.browser_id { row["browserId"] = json!(id); }
+        if let Some(id) = &p.native_id { row["nativeId"] = json!(id); }
+        row
+    }).collect();
+    for &(root, bytes) in local_state {
+        let Ok(state) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        let Some(entries) = state["profile"]["info_cache"].as_object() else {
+            continue;
+        };
+        for (dir, descriptor) in entries {
+            if configured.contains(&(root, dir.as_str())) {
+                continue;
+            }
+            let mut row = json!({
+                "profileId":dir, "directory":dir, "userDataDir":root, "browserConnected":false,
+                "nativeExecutorConfigured":false, "restartScope":"browser",
+                "fileUpdateScope":"extension", "discovered":true
+            });
+            if let Some(name) = descriptor["name"].as_str().filter(|name| !name.is_empty()) {
+                row["name"] = json!(name);
+            }
+            rows.push(row);
+        }
+    }
+    let unmapped: Vec<_> = peers
+        .iter()
+        .filter(|p| {
+            p["browserId"]
+                .as_str()
+                .is_some_and(|id| !mapped.contains(id))
+        })
+        .map(|p| {
+            json!({"browserId":p["browserId"], "browserLabel":p["browserLabel"],
+            "nativeExecutorConfigured":false})
+        })
+        .collect();
+    json!({"profiles":rows, "browsersWithoutNativeExecutor":unmapped, "localServerRequired":false})
+}
+
+fn read_local_state(root: &str) -> std::io::Result<Vec<u8>> {
+    let path = PathBuf::from(root).join("Local State");
+    if !path.metadata()?.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_LOCAL_STATE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LOCAL_STATE {
+        bytes.clear();
+    }
+    Ok(bytes)
+}
+
+pub async fn list_profiles(profiles: &[Profile], peers: &[Value]) -> Value {
+    let roots: Vec<_> = local_state_roots(profiles)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let observations = tokio::task::spawn_blocking(move || {
+        roots
+            .into_iter()
+            .map(|root| {
+                let bytes = read_local_state(&root).unwrap_or_default();
+                (root, bytes)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let borrowed: Vec<_> = observations
+        .iter()
+        .map(|(root, bytes)| (root.as_str(), bytes.as_slice()))
+        .collect();
+    inventory(profiles, peers, &borrowed)
 }
 
 fn fail(code: &str, message: &str) -> Value {
@@ -386,6 +516,61 @@ mod tests {
         let duplicate: Vec<Profile> =
             serde_json::from_value(json!([profile(), profile()])).unwrap();
         assert!(validate_profiles(&duplicate).is_err());
+    }
+
+    #[test]
+    fn only_an_inventory_call_requests_local_state() {
+        for (name, args, expected) in [
+            ("browser_profiles", json!({}), true),
+            ("browser_profiles", json!({"action":"list"}), true),
+            ("browser_profiles", json!({"action":"probe"}), false),
+            ("browser_profiles", json!({"action":null}), false),
+            ("browser_profiles", json!([]), false),
+            ("browser_extensions", json!({"action":"list"}), false),
+        ] {
+            let request = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":name,"arguments":args}});
+            assert_eq!(lists_profiles(&request), expected, "{request}");
+        }
+    }
+
+    #[test]
+    fn inventory_merges_only_public_profile_and_browser_descriptors() {
+        let p = profile();
+        let mut second = p.clone();
+        second["id"] = json!("sibling");
+        second["directory"] = json!("Profile 1");
+        second.as_object_mut().unwrap().remove("browserId");
+        let profiles = [p, second].map(|p| serde_json::from_value(p).unwrap());
+        assert_eq!(local_state_roots(&profiles), vec!["/fixture"]);
+        let peers = [
+            json!({"browserId":"browser","browserLabel":"Connected","epoch":"hidden"}),
+            json!({"browserId":"extra","browserLabel":"Other","tabTools":[{}]}),
+        ];
+        for (bytes, count) in [
+            (br#"{"profile":{"info_cache":{"Default":{"name":"Ignore"},"Profile 2":{"name":"New"}}}}"#.as_slice(), 3),
+            (b"partial", 2),
+            (br#"{"profile":{"info_cache":null}}"#, 2),
+        ] {
+            let result = inventory(&profiles, &peers, &[("/fixture", bytes)]);
+            assert_eq!(result["profiles"].as_array().unwrap().len(), count);
+            assert_eq!(result["profiles"][0]["browserConnected"], true);
+            assert_eq!(result["profiles"][0]["nativeExecutorConfigured"], true);
+            assert_eq!(result["profiles"][0]["nativeId"], "physical");
+            assert!(result["profiles"][0].get("executor").is_none());
+            assert!(result["profiles"][0].get("stateDir").is_none());
+            assert!(result["profiles"][1].get("browserId").is_none());
+            assert_eq!(result["profiles"][1]["browserConnected"], false);
+            if count == 3 {
+                assert_eq!(result["profiles"][2], json!({
+                    "profileId":"Profile 2","directory":"Profile 2","name":"New","userDataDir":"/fixture",
+                    "browserConnected":false,"nativeExecutorConfigured":false,"restartScope":"browser",
+                    "fileUpdateScope":"extension","discovered":true
+                }));
+            }
+            assert_eq!(result["browsersWithoutNativeExecutor"], json!([
+                {"browserId":"extra","browserLabel":"Other","nativeExecutorConfigured":false}
+            ]));
+        }
     }
 
     #[test]

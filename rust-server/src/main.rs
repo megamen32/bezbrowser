@@ -120,6 +120,11 @@ async fn rpc(
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
     }
+    if extension_worker::lists_profiles(&request) {
+        let peers = app.bridge.list().await;
+        let outcome = extension_worker::list_profiles(&app.extension_profiles, &peers).await;
+        return rpc_response(&request, &app.catalog, Some(Ok(outcome)));
+    }
     let client = headers
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
