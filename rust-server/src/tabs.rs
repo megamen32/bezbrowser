@@ -1,4 +1,4 @@
-use crate::{App, protocol::NAME};
+use crate::{App, catalog::Route, protocol::NAME};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,8 +23,14 @@ fn transition(
     now: u64,
     fresh: String,
 ) -> Result<Lease, Value> {
-    let active =
-        old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
+    let active = old.filter(|l| {
+        l.epoch == epoch
+            && (l.wire["expiresAt"].as_u64().unwrap_or(0) > now
+                || (!claim
+                    && l.wire["expiresAt"] == 0
+                    && l.client == client
+                    && args["leaseId"] == l.wire["leaseId"]))
+    });
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
     let takeover = |l: &&Lease| l.implicit && args["owner"].is_string();
@@ -60,96 +66,30 @@ fn transition(
     })
 }
 
-pub fn catalog(base: &Value, peers: &mut [Value]) -> Value {
-    let mut result = base.clone();
-    let tools = result["tools"].as_array_mut().unwrap();
-    let mut defaults: std::collections::HashSet<_> = base["tabNames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    for peer in peers {
-        let mut names = Vec::new();
-        if let Some(schemas) = peer["tabTools"].as_array() {
-            for schema in schemas {
-                let Some(name) = schema["name"].as_str() else {
-                    continue;
-                };
-                if !name.starts_with("browser_")
-                    || name.len() > 128
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    || schema["inputSchema"]["type"] != "object"
-                    || !schema["inputSchema"]["required"]
-                        .as_array()
-                        .is_some_and(|r| r.iter().any(|k| k == "tabId"))
-                {
-                    continue;
-                }
-                if let Some(existing) = tools.iter_mut().find(|t| t["name"] == name) {
-                    if defaults.remove(name) {
-                        *existing = schema.clone();
-                    } else if existing != schema
-                        && !base["tabNames"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(|n| n == name))
-                    {
-                        continue;
-                    }
-                } else {
-                    tools.push(schema.clone())
-                }
-                names.push(name.to_owned());
-            }
-        }
-        peer["tabTools"] = json!(names);
-    }
-    result
-}
-
 pub async fn execute(
     app: &App,
     client: &str,
     params: &Value,
-    catalog: &Value,
     browsers: Vec<Value>,
 ) -> Option<Result<Value, Value>> {
     let name = params["name"].as_str()?;
     let args = &params["arguments"];
-    let dynamic = browsers.iter().any(|b| {
-        b["browserId"] == args["browserId"]
-            && b["tabTools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|n| n == name))
-    });
-    if !catalog["tools"]
-        .as_array()?
-        .iter()
-        .any(|t| t["name"] == name)
-    {
-        return None;
-    }
-    if !dynamic
-        && !matches!(
-            name,
-            "browser_status"
-                | "browser_tabs"
-                | "browser_tab_claim"
-                | "browser_tab_release"
-                | "browser_click"
-                | "browser_webmcp"
-                | "browser_snapshot"
-                | "browser_screenshot"
-                | "browser_navigate"
-                | "browser_type"
-                | "browser_key"
-                | "browser_evaluate"
-                | "browser_cdp"
-        )
-    {
-        return None;
-    }
-    Some(dispatch(app, client, name, args, browsers, dynamic).await)
+    let extension_tool = match Route::select(name, args["browserId"].as_str(), &browsers) {
+        Route::Control => false,
+        Route::Extension => true,
+        Route::NoTarget => {
+            return Some(Err(
+                json!({"code":"BROWSER_REQUIRED","message":"Specify browserId"}),
+            ));
+        }
+        Route::NotOffered => {
+            return Some(Err(
+                json!({"code":"TOOL_NOT_AVAILABLE","message":"The selected browser does not declare this tool","details":{"dispatched":false}}),
+            ));
+        }
+        Route::Other => return None,
+    };
+    Some(dispatch(app, client, name, args, browsers, extension_tool).await)
 }
 
 async fn dispatch(
@@ -158,7 +98,7 @@ async fn dispatch(
     name: &str,
     args: &Value,
     browsers: Vec<Value>,
-    dynamic: bool,
+    extension_tool: bool,
 ) -> Result<Value, Value> {
     let now = || {
         SystemTime::now()
@@ -219,10 +159,7 @@ async fn dispatch(
             Ok((lease, output))
         });
     }
-    if !matches!(
-        name,
-        "browser_tabs" | "browser_tab_claim" | "browser_tab_release"
-    ) {
+    if extension_tool {
         let tab = args["tabId"]
             .as_u64()
             .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
@@ -377,76 +314,11 @@ fn refuse_guarded(args: &Value) -> Result<(), Value> {
     )
 }
 
-fn action(name: &str, args: &Value, lease: &Lease, epoch: &str) -> Result<Value, Value> {
-    let op = match (name, args["action"].as_str()) {
-        ("browser_click", None) => "click",
-        ("browser_snapshot", None) => "snapshot",
-        ("browser_screenshot", None) => "screenshot",
-        ("browser_navigate", None) => "navigate",
-        ("browser_evaluate", None) => "evaluate",
-        ("browser_cdp", None) => "cdp",
-        ("browser_key", None) => "key",
-        ("browser_type", None) if args["submit"] == true => {
-            let code = if args["requestId"]
-                .as_str()
-                .is_none_or(|id| id.trim().is_empty())
-            {
-                "REQUEST_ID_REQUIRED"
-            } else {
-                "UNSUPPORTED_OPERATION"
-            };
-            return Err(
-                json!({"code":code,"message":"Submit requires durable request receipts","details":{"dispatched":false}}),
-            );
-        }
-        ("browser_type", None) => "type",
-        ("browser_webmcp", Some("discover")) => "webmcp.discover",
-        ("browser_webmcp", Some("invoke")) => "webmcp.invoke",
-        _ => return Err(json!({"code":"INVALID_ARGUMENT","message":"Unknown action"})),
-    };
-    let mut forwarded = args.clone();
-    for key in ["browserId", "leaseId", "requestId", "timeoutMs", "submit"] {
-        forwarded.as_object_mut().unwrap().remove(key);
-    }
-    Ok(
-        json!({"browserId":args["browserId"],"operation":op,"expectedEpoch":epoch,"args":forwarded,"lease":lease.wire}),
-    )
-}
-
-fn focus_step(command: &mut Value) -> Result<Option<Value>, Value> {
-    if command["operation"] != "key" {
-        return Ok(None);
-    }
-    let Some(selector) = command["args"].as_object_mut().unwrap().remove("selector") else {
-        return Ok(None);
-    };
-    if !selector.is_string() {
-        return Err(json!({"code":"INVALID_ARGUMENT","message":"Expected selector string"}));
-    }
-    let mut focus = command.clone();
-    focus["operation"] = json!("evaluate");
-    let expression = format!(
-        "(() => {{const el=document.querySelector({selector}); if(!el) throw new Error('Selector did not match an element'); el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); el.focus(); return true;}})()"
-    );
-    focus["args"] =
-        json!({"tabId":command["args"]["tabId"],"expression":expression,"awaitPromise":false});
-    Ok(Some(focus))
-}
-
-fn normalize(name: &str, args: &Value, result: Value) -> Result<Value, Value> {
-    if name != "browser_screenshot" || result["image"].is_object() {
-        return Ok(result);
-    }
-    let data = result
-        .as_str()
-        .or_else(|| result["data"].as_str())
-        .ok_or_else(|| json!({"code":"INVALID_IMAGE","message":"Missing screenshot data"}))?;
-    let mime = match args["format"].as_str() {
-        Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        _ => "image/png",
-    };
-    Ok(json!({"image":{"data":data,"mimeType":mime}}))
+fn tool_call(name: &str, args: &Value, tab: u64, lease: &Lease, epoch: &str) -> Value {
+    json!({
+        "browserId":args["browserId"], "expectedEpoch":epoch, "operation":"tool.call",
+        "args":{"name":name,"tabId":tab,"arguments":args}, "lease":lease.wire
+    })
 }
 
 #[cfg(test)]
@@ -478,36 +350,6 @@ mod tests {
         }
     }
     #[test]
-    fn only_declarations_for_tabs_are_registered() {
-        let mut peers = [
-            json!({"tabTools":[{"name":"browser_status","inputSchema":{"type":"object","required":["tabId"]}},{"name":"browser_bad"},{"name":"browser_new","inputSchema":{"type":"object","required":["tabId"]}}]}),
-            json!({}),
-        ];
-        let result = catalog(&json!({"tools":[{"name":"browser_status"}]}), &mut peers);
-        assert_eq!(result["tools"].as_array().unwrap().len(), 2);
-        assert_eq!(peers[0]["tabTools"], json!(["browser_new"]));
-        assert_eq!(peers[1]["tabTools"], json!([]));
-    }
-    #[test]
-    fn key_and_image_shapes() {
-        let mut cmd = json!({"operation":"key","args":{"tabId":7,"selector":"#q","key":"Enter"}});
-        let focus = focus_step(&mut cmd).unwrap().unwrap();
-        assert_eq!(focus["args"]["tabId"], 7);
-        assert!(focus_step(&mut cmd).unwrap().is_none());
-        for format in ["png", "jpeg", "webp"] {
-            assert_eq!(
-                normalize(
-                    "browser_screenshot",
-                    &json!({"format":format}),
-                    json!({"data":"abc"})
-                )
-                .unwrap()["image"]["mimeType"],
-                format!("image/{format}")
-            );
-        }
-        assert!(normalize("browser_screenshot", &json!({}), Value::Null).is_err());
-    }
-    #[test]
     fn reuse_tab_despite_stale_agent_hint() {
         let l = transition(
             None,
@@ -527,9 +369,14 @@ mod tests {
         ] {
             let args = json!({"leaseId":"stale","tabId":7});
             let next = for_action(Some(&l), client, epoch, &args, now, "new".into()).unwrap();
-            let command = action("browser_click", &args, &next, epoch).unwrap();
+            let command = tool_call("browser_click", &args, 7, &next, epoch);
             assert_eq!(command["lease"]["leaseId"] == "token", ok);
-            assert_eq!(command["args"]["tabId"], 7);
+            assert_eq!(command["expectedEpoch"], epoch);
+            assert_eq!(command["operation"], "tool.call");
+            assert_eq!(
+                command["args"],
+                json!({"name":"browser_click","tabId":7,"arguments":args})
+            );
         }
     }
     #[test]
@@ -620,6 +467,50 @@ mod tests {
         assert_eq!(forced.wire["fence"], 2);
         assert_eq!(forced.wire["leaseId"], "new");
     }
+    #[test]
+    fn pending_release_retry_republishes_same_fence_until_superseded() {
+        let args = json!({"browserId":"browser","tabId":7,"ttlMs":1000});
+        let claimed = transition(None, "alice", "epoch", &args, true, 0, "token".into()).unwrap();
+        let released = transition(
+            Some(&claimed),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            1,
+            "unused".into(),
+        ).unwrap();
+        let retry = transition(
+            Some(&released),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            2,
+            "unused-again".into(),
+        ).unwrap();
+        assert_eq!(retry.wire["fence"], released.wire["fence"]);
+        assert_eq!(retry.wire["leaseId"], released.wire["leaseId"]);
+        let next = transition(
+            Some(&released),
+            "alice",
+            "epoch",
+            &json!({"ttlMs":1000}),
+            true,
+            3,
+            "new-token".into(),
+        ).unwrap();
+        assert!(transition(
+            Some(&next),
+            "alice",
+            "epoch",
+            &json!({"leaseId":"token"}),
+            false,
+            4,
+            "ignored".into(),
+        ).is_err());
+    }
+
     #[test]
     fn implicit_lease_is_short_and_taken_over_by_an_explicit_claim() {
         let Ok(implicit) = for_action(None, "diag", "e", &json!({"tabId":1}), 0, "imp".into())

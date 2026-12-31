@@ -1,7 +1,12 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    for path in ["../src", "../extension", "catalog.mjs"] {
+    for path in [
+        "../src",
+        "../extension",
+        "catalog.mjs",
+        "../scripts/lib/rust-catalog-policy.mjs",
+    ] {
         println!("cargo:rerun-if-changed={path}");
     }
     let output = Command::new("node")
