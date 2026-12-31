@@ -1,3 +1,4 @@
+mod catalog;
 mod protocol;
 mod receipts;
 mod tabs;
@@ -140,11 +141,12 @@ async fn rpc(
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default");
+    let (mut catalog, peers) = catalog::for_peers(&app.catalog, app.bridge.list().await);
     if !modern && request["method"] == "tools/list" {
         task_runtime::advertise(&mut catalog, &peers);
     }
     let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
-        tabs::execute(&app, client, &request["params"], &catalog, peers).await
+        tabs::execute(&app, client, &request["params"], peers).await
     } else {
         None
     };
