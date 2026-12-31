@@ -1,5 +1,5 @@
-//! Read-only native profile probe. Mutations need a durable ledger and a
-//! profile gate before they can use the worker; never give them this lifecycle.
+//! Transport for the configured one-shot native worker. Read-only calls may be
+//! cancelled; mutations use the worker's durable journal and physical-profile lock.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -38,7 +38,7 @@ struct Executor {
     timeout_ms: Option<u64>,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.len() <= 128
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -250,7 +250,7 @@ pub async fn list_profiles(profiles: &[Profile], peers: &[Value]) -> Value {
     inventory(profiles, peers, &borrowed)
 }
 
-fn fail(code: &str, message: &str) -> Value {
+pub(crate) fn fail(code: &str, message: &str) -> Value {
     json!({"code":code,"message":message,"details":{"dispatched":false}})
 }
 
@@ -279,6 +279,14 @@ fn build_probe<'a>(profiles: &'a [Profile], args: &Value) -> Result<Probe<'a>, V
             ));
         }
     }
+    let profile = select_profile(profiles, args)?;
+    invocation(profile, args, json!({"action":"probe"}))
+}
+
+pub(crate) fn select_profile<'a>(
+    profiles: &'a [Profile],
+    args: &Value,
+) -> Result<&'a Profile, Value> {
     let missing = || {
         let mut error = fail(
             "NATIVE_PROFILE_REQUIRED",
@@ -315,6 +323,14 @@ fn build_probe<'a>(profiles: &'a [Profile], args: &Value) -> Result<Probe<'a>, V
             "browserId and profileId identify different profiles.",
         ));
     }
+    Ok(profile)
+}
+
+pub(crate) fn invocation<'a>(
+    profile: &'a Profile,
+    args: &Value,
+    mut request: Value,
+) -> Result<Probe<'a>, Value> {
     let ms = match args.get("timeoutMs") {
         None => profile.executor.timeout_ms.unwrap_or(60_000),
         Some(ms) => ms
@@ -330,7 +346,8 @@ fn build_probe<'a>(profiles: &'a [Profile], args: &Value) -> Result<Probe<'a>, V
     if let Some(browser) = &profile.browser_id {
         binding.insert("browserId".into(), json!(browser));
     }
-    let mut request = json!({"version":1,"action":"probe","profile":binding});
+    request["version"] = json!(1);
+    request["profile"] = json!(binding);
     if let Some(state) = &profile.state_dir {
         request["stateDir"] = json!(state);
     }
@@ -348,8 +365,14 @@ fn build_probe<'a>(profiles: &'a [Profile], args: &Value) -> Result<Probe<'a>, V
     })
 }
 
+impl Profile {
+    pub(crate) fn browser_id(&self) -> Option<&str> {
+        self.browser_id.as_deref()
+    }
+}
+
 #[derive(Debug)]
-enum Observation {
+pub(crate) enum Observation {
     SpawnFailed,
     IoFailed,
     TimedOut,
@@ -391,78 +414,91 @@ fn receipt(profile: &Profile, observed: Observation) -> Result<Value, Value> {
             "Expected one complete native probe receipt.",
         )
     };
-    let body: Value = serde_json::from_slice(&output).map_err(|_| invalid())?;
+    decode_receipt(success, &output)
+        .ok_or_else(invalid)?
+        .map(|result| tag_profile(profile, result))
+}
+
+pub(crate) fn decode_receipt(success: bool, output: &[u8]) -> Option<Result<Value, Value>> {
+    let body: Value = serde_json::from_slice(output).ok()?;
     match body["ok"].as_bool() {
         Some(false)
             if body["error"]["code"].is_string() && body["error"]["message"].is_string() =>
         {
-            Err(body["error"].clone())
+            Some(Err(body["error"].clone()))
         }
-        Some(true) if success && body["result"].is_object() => {
-            let mut result = body["result"].clone();
-            result["profileId"] = json!(profile.id);
-            if let Some(browser) = &profile.browser_id {
-                result["browserId"] = json!(browser);
-            }
-            Ok(result)
-        }
-        _ => Err(invalid()),
+        Some(true) if success && body["result"].is_object() => Some(Ok(body["result"].clone())),
+        _ => None,
     }
+}
+
+pub(crate) fn tag_profile(profile: &Profile, mut result: Value) -> Value {
+    result["profileId"] = json!(profile.id);
+    if let Some(browser) = &profile.browser_id {
+        result["browserId"] = json!(browser);
+    }
+    result
 }
 
 pub async fn run_probe(probe: Probe<'_>) -> Result<Value, Value> {
     receipt(probe.profile, observe_probe(&probe).await)
 }
 
-async fn observe_probe(probe: &Probe<'_>) -> Observation {
+fn start_worker(probe: &Probe<'_>, kill_on_drop: bool) -> std::io::Result<tokio::process::Child> {
     let executor = &probe.profile.executor;
-    let Ok(mut child) = Command::new(&executor.command)
+    Command::new(&executor.command)
         .args(&executor.args)
         .envs(&executor.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // Safe only for read-only probes, never an accepted mutation.
-        .kill_on_drop(true)
+        .kill_on_drop(kill_on_drop)
         .spawn()
-    else {
-        return Observation::SpawnFailed;
-    };
+}
+
+async fn exchange(child: &mut tokio::process::Child, payload: &[u8]) -> Observation {
     let mut input = child.stdin.take().expect("piped stdin");
     let mut output = child
         .stdout
         .take()
         .expect("piped stdout")
         .take(MAX_OUTPUT as u64 + 1);
-    let response = tokio::time::timeout(probe.deadline, async {
-        tokio::try_join!(
-            async move {
-                let written = input.write_all(&probe.input).await;
-                // The worker waits for EOF before writing its receipt.
-                drop(input);
-                written.map_err(|_| Observation::IoFailed)
-            },
-            async move {
-                let mut bytes = Vec::new();
-                output
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|_| Observation::IoFailed)?;
-                if bytes.len() > MAX_OUTPUT {
-                    return Err(Observation::OutputLimit);
-                }
-                Ok(bytes)
-            },
-            async { child.wait().await.map_err(|_| Observation::IoFailed) },
-        )
-    })
-    .await;
+    let response = tokio::try_join!(
+        async move {
+            let written = input.write_all(payload).await;
+            // The worker waits for EOF before writing its receipt.
+            drop(input);
+            written.map_err(|_| Observation::IoFailed)
+        },
+        async move {
+            let mut bytes = Vec::new();
+            output
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| Observation::IoFailed)?;
+            if bytes.len() > MAX_OUTPUT {
+                return Err(Observation::OutputLimit);
+            }
+            Ok(bytes)
+        },
+        async { child.wait().await.map_err(|_| Observation::IoFailed) },
+    );
     match response {
-        Ok(Ok(((), output, status))) => Observation::Exited {
+        Ok(((), output, status)) => Observation::Exited {
             success: status.success(),
             output,
         },
-        Ok(Err(failure)) => {
+        Err(failure) => failure,
+    }
+}
+
+async fn observe_probe(probe: &Probe<'_>) -> Observation {
+    let Ok(mut child) = start_worker(probe, true) else {
+        return Observation::SpawnFailed;
+    };
+    match tokio::time::timeout(probe.deadline, exchange(&mut child, &probe.input)).await {
+        Ok(exited @ Observation::Exited { .. }) => exited,
+        Ok(failure) => {
             let _ = child.kill().await;
             failure
         }
@@ -470,6 +506,27 @@ async fn observe_probe(probe: &Probe<'_>) -> Observation {
             let _ = child.kill().await;
             Observation::TimedOut
         }
+    }
+}
+
+pub(crate) async fn observe_mutation(probe: Probe<'_>) -> Observation {
+    let Ok(mut child) = start_worker(&probe, false) else {
+        return Observation::SpawnFailed;
+    };
+    let Probe {
+        input, deadline, ..
+    } = probe;
+    // Keep stdin, stdout and reaping independent of the RPC's lifetime.
+    // Dropping a Tokio JoinHandle does not cancel the underlying task.
+    let collector = tokio::spawn(async move {
+        let observed = exchange(&mut child, &input).await;
+        let _ = child.wait().await; // reap even if the exchange failed
+        observed
+    });
+    match tokio::time::timeout(deadline, collector).await {
+        Ok(Ok(observed)) => observed,
+        Ok(Err(_)) => Observation::IoFailed,
+        Err(_) => Observation::TimedOut,
     }
 }
 
