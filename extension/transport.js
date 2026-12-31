@@ -10,6 +10,11 @@ export function heartbeatExpired(lastReceived, now) {
   return now < lastReceived || now - lastReceived > 45000;
 }
 
+export function heartbeatAction(authenticated, lastReceived, now) {
+  if (!authenticated) return 'ignore';
+  return heartbeatExpired(lastReceived, now) ? 'close' : 'ping';
+}
+
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used.
  *  One socket per configured bridge URL; every bridge authenticates independently. */
 export function createTransport({
@@ -184,15 +189,14 @@ export function createTransport({
   }
 
   function checkHeartbeat(context, checkedAt) {
-    if (!isAuthenticated(context)) return false;
-    if (!heartbeatExpired(context.lastReceived, checkedAt)) return true;
-    closeContext(context, 'HEARTBEAT_TIMEOUT', 'Сервер перестал отвечать.');
-    return false;
+    const action = heartbeatAction(isAuthenticated(context), context.lastReceived, checkedAt);
+    if (action === 'close') closeContext(context, 'HEARTBEAT_TIMEOUT', 'Сервер перестал отвечать.');
+    return action;
   }
 
   function startHeartbeats(context) {
     context.heartbeatTimer = setInterval(() => {
-      if (checkHeartbeat(context, now())) send(context, { type: 'ping', id: crypto.randomUUID() });
+      if (checkHeartbeat(context, now()) === 'ping') send(context, { type: 'ping', id: crypto.randomUUID() });
     }, 20000);
   }
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, webcrypto } from 'node:crypto';
-import { createTransport, heartbeatExpired } from '../extension/transport.js';
+import { createTransport, heartbeatExpired, heartbeatAction } from '../extension/transport.js';
 import { normalizeServerUrl, hmacProof } from '../extension/common.js';
 import { FakeSocket, fakeTimers, mockChrome, deferred, until } from './extension-fixtures.mjs';
 
@@ -38,6 +38,12 @@ test('heartbeat expiry uses wall time, including suspend and clock rollback', ()
     [100, 45101, true],
     [100, 99, true],
   ]) assert.equal(heartbeatExpired(received, now), expired);
+});
+
+test('heartbeat decision is pure and separates unauthenticated, ping, and close actions', () => {
+  assert.equal(heartbeatAction(false, 1, 90000), 'ignore');
+  assert.equal(heartbeatAction(true, 100, 45100), 'ping');
+  assert.equal(heartbeatAction(true, 100, 45101), 'close');
 });
 
 test('a failed cached page-script restore does not block the bridge or recovery alarm', async t => {
