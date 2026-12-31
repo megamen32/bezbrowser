@@ -737,6 +737,21 @@ test('a restarted service restores an unknown native lock only across its file s
   assert.equal(reserved.includes('b2'), false);
 });
 
+test('a disconnected own update with executor-confirmed reload completes pending without a second reload', async t => {
+  const bridge = new Bridge(); bridge.calls = [];
+  bridge.command = async request => { bridge.calls.push(request); throw new BrowserError('CHROME_ERROR', 'disconnected'); };
+  const confirmed = { ...fileReceipt(selfId), action: 'update_files', version: selfVersion,
+    reloadEvidence: { method: 'chrome-success-notification' } };
+  const { manager } = managerFixture(t, async () => {
+    bridge.connections.set('b1', { browserId: 'b1', bootId: 'brief', epoch: 'brief-epoch' });
+    bridge.connections.delete('b1');
+    return confirmed;
+  }, [profile({ browserId: 'b1' })], bridge);
+  const result = await manager.call('update', { extensionId: selfId, source: '/new.zip', requestId: 'external-reload', verificationTimeoutMs: 1 });
+  assert.equal(result.verification.live, 'pending');
+  assert.equal(bridge.calls.some(call => call.operation === 'tabs.create'), false);
+});
+
 test('a single file update can run while a different profile is in use', async t => {
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'busy', directory: 'Profile 1', browserId: 'b2' })];
   const { manager, store } = managerFixture(t, async () => fileReceipt(), profiles, new Bridge(['b1', 'b2']));
