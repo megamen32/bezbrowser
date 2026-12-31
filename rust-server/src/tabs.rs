@@ -479,7 +479,8 @@ mod tests {
             false,
             1,
             "unused".into(),
-        ).unwrap();
+        )
+        .unwrap();
         let retry = transition(
             Some(&released),
             "alice",
@@ -488,7 +489,8 @@ mod tests {
             false,
             2,
             "unused-again".into(),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(retry.wire["fence"], released.wire["fence"]);
         assert_eq!(retry.wire["leaseId"], released.wire["leaseId"]);
         let next = transition(
@@ -499,16 +501,20 @@ mod tests {
             true,
             3,
             "new-token".into(),
-        ).unwrap();
-        assert!(transition(
-            Some(&next),
-            "alice",
-            "epoch",
-            &json!({"leaseId":"token"}),
-            false,
-            4,
-            "ignored".into(),
-        ).is_err());
+        )
+        .unwrap();
+        assert!(
+            transition(
+                Some(&next),
+                "alice",
+                "epoch",
+                &json!({"leaseId":"token"}),
+                false,
+                4,
+                "ignored".into(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

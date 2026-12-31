@@ -1,5 +1,5 @@
-mod lease_store;
 mod catalog;
+mod lease_store;
 mod protocol;
 mod receipts;
 mod tabs;
