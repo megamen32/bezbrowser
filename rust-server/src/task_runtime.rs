@@ -1,9 +1,10 @@
 use crate::{
-    App, protocol, tabs,
+    protocol, tabs,
     task_policy::{self as policy, Command},
+    App,
 };
 use axum::http::HeaderMap;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -62,7 +63,7 @@ async fn execute(
                 if app.tasks.dispatch(&id, &owner) != Ok(true) {
                     return;
                 }
-                let outcome = match tabs::execute(&app, &client, &params, &catalog, peers).await {
+                let outcome = match tabs::execute(&app, &client, &params, peers).await {
                     Some(Ok(value)) => Ok(protocol::tool_result(value, json!({}))),
                     Some(Err(detail)) => Err(policy::tool_failure(detail)),
                     None => Err(policy::error(

@@ -1,6 +1,6 @@
 //! Decisions for the 2025 MCP task wire format; no transport or storage.
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde_json::{json, Value};
 
 const DAY_MS: u64 = 86_400_000;
 pub const RELATED: &str = "io.modelcontextprotocol/related-task";
@@ -8,7 +8,7 @@ pub const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, PartialEq)]
 pub enum Command<'a> {
-    Start(u64),
+    Start(Option<u64>),
     Get(&'a str),
     Result(&'a str),
     List(String),
@@ -125,14 +125,17 @@ pub fn supports(tool: &Value, peers: &[Value], browser: Option<&str>) -> bool {
             }))
 }
 
-fn ttl(task: &Value) -> Result<u64, Value> {
+fn ttl(task: &Value) -> Result<Option<u64>, Value> {
     let Some(fields) = task.as_object() else {
         return Err(error(-32602, "Invalid task metadata"));
     };
-    fields.get("ttl").map_or(Ok(DAY_MS), |v| {
+    fields.get("ttl").map_or(Ok(Some(DAY_MS)), |v| {
+        if v.is_null() {
+            return Ok(None);
+        }
         v.as_u64()
             .filter(|n| *n <= 9_007_199_254_740_991)
-            .map(|n| n.clamp(1_000, 30 * DAY_MS))
+            .map(|n| Some(n.clamp(1_000, 30 * DAY_MS)))
             .ok_or_else(|| error(-32602, "Invalid task TTL"))
     })
 }
@@ -282,11 +285,12 @@ mod tests {
     #[test]
     fn retention_bounds() {
         for (input, expected) in [
-            (json!({}), Some(DAY_MS)),
-            (json!({"ttl":0}), Some(1_000)),
-            (json!({"ttl":31*DAY_MS}), Some(30 * DAY_MS)),
+            (json!({}), Some(Some(DAY_MS))),
+            (json!({"ttl":0}), Some(Some(1_000))),
+            (json!({"ttl":31*DAY_MS}), Some(Some(30 * DAY_MS))),
             (json!({"ttl":-1}), None),
             (json!(null), None),
+            (json!({"ttl":null}), Some(None)),
         ] {
             assert_eq!(ttl(&input).ok(), expected);
         }

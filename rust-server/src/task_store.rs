@@ -1,7 +1,7 @@
 //! SQLite and wake-ups are the task runtime's effect adapters.
-use crate::task_policy::{PAGE_SIZE, error, interrupted, page, relate};
-use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde_json::{Value, json};
+use crate::task_policy::{error, interrupted, page, relate, PAGE_SIZE};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde_json::{json, Value};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
@@ -27,8 +27,8 @@ const MISSING: &str = "Task not found";
 struct RowData {
     id: String,
     phase: String,
-    expires_at: i64,
-    ttl: i64,
+    expires_at: Option<i64>,
+    ttl: Option<i64>,
     outcome: Value,
     created: String,
     updated: String,
@@ -119,14 +119,16 @@ impl Store {
         let path = dir.join("rust-tasks.sqlite");
         private_file(&path)?;
         let mut db = Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS task (
                 task_id TEXT PRIMARY KEY, owner TEXT NOT NULL, status TEXT NOT NULL,
-                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-                ttl_ms INTEGER NOT NULL, outcome TEXT
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER,
+                ttl_ms INTEGER, outcome TEXT
             );
             CREATE INDEX IF NOT EXISTS task_owner_id ON task(owner, task_id);
-            CREATE INDEX IF NOT EXISTS task_expiry ON task(expires_at);")?;
+            CREATE INDEX IF NOT EXISTS task_expiry ON task(expires_at);",
+        )?;
         let recovery = db.transaction()?;
         let now = now_ms();
         for (phase, dispatched) in [("queued", false), ("dispatched", true)] {
@@ -148,18 +150,25 @@ impl Store {
         self.changed.send_replace(true);
     }
 
-    pub fn create(&self, id: &str, owner: &str, ttl: u64) -> Outcome {
+    pub fn create(&self, id: &str, owner: &str, ttl: Option<u64>) -> Outcome {
         let now = now_ms();
         let db = self.db.lock().unwrap();
         db.execute(
-            "DELETE FROM task WHERE expires_at<=? AND status IN ('completed','failed')",
+            "DELETE FROM task WHERE expires_at IS NOT NULL AND expires_at<=? AND status IN ('completed','failed')",
             [now],
         )
         .map_err(storage_error)?;
         db.execute(
             "INSERT INTO task(task_id, owner, status, created_at, updated_at, expires_at, ttl_ms)
             VALUES (?, ?, 'queued', ?, ?, ?, ?)",
-            params![id, owner, now, now, now + ttl as i64, ttl],
+            params![
+                id,
+                owner,
+                now,
+                now,
+                ttl.map(|value| now + value as i64),
+                ttl.map(|value| value as i64)
+            ],
         )
         .map_err(storage_error)?;
         let row = db
@@ -177,9 +186,9 @@ impl Store {
         let db = self.db.lock().unwrap();
         // An expired queued task is never sent. A dispatched task may finish
         // after expiry; its outcome is still persisted until pruning.
-        db.execute("UPDATE task SET status='failed', updated_at=?, outcome=? WHERE task_id=? AND owner=? AND status='queued' AND expires_at<=?",
+        db.execute("UPDATE task SET status='failed', updated_at=?, outcome=? WHERE task_id=? AND owner=? AND status='queued' AND expires_at IS NOT NULL AND expires_at<=?",
             params![now, error(-32603, "Task expired before dispatch").to_string(), id, owner, now]).map_err(storage_error)?;
-        db.execute("UPDATE task SET status='dispatched', updated_at=? WHERE task_id=? AND owner=? AND status='queued' AND expires_at>?",
+        db.execute("UPDATE task SET status='dispatched', updated_at=? WHERE task_id=? AND owner=? AND status='queued' AND (expires_at IS NULL OR expires_at>?)",
             params![now, id, owner, now]).map(|rows| rows == 1).map_err(storage_error)
     }
 
@@ -201,7 +210,9 @@ impl Store {
             .lock()
             .unwrap()
             .query_row(
-                &format!("{SELECT} WHERE task_id=? AND owner=? AND expires_at>?"),
+                &format!(
+                    "{SELECT} WHERE task_id=? AND owner=? AND (expires_at IS NULL OR expires_at>?)"
+                ),
                 params![id, owner, now],
                 RowData::read,
             )
@@ -218,7 +229,7 @@ impl Store {
         let db = self.db.lock().unwrap();
         let mut query = db
             .prepare(&format!(
-                "{SELECT} WHERE owner=? AND task_id>? AND expires_at>? ORDER BY task_id LIMIT ?"
+                "{SELECT} WHERE owner=? AND task_id>? AND (expires_at IS NULL OR expires_at>?) ORDER BY task_id LIMIT ?"
             ))
             .map_err(storage_error)?;
         let rows = query
@@ -241,14 +252,23 @@ impl Store {
             let closing = *changes.borrow_and_update();
             let now = now_ms();
             let task = self.lookup(id, owner, now)?;
-            let remaining = (task.expires_at - now) as u64;
             if let Some(outcome) = task.result() {
                 return outcome;
             }
             if closing {
                 return Err(error(-32603, "Server is shutting down"));
             }
-            let _ = tokio::time::timeout(Duration::from_millis(remaining), changes.changed()).await;
+            match task.expires_at {
+                Some(expires_at) => {
+                    let remaining = (expires_at - now) as u64;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(remaining), changes.changed())
+                            .await;
+                }
+                None => {
+                    let _ = changes.changed().await;
+                }
+            }
         }
     }
 }
@@ -267,8 +287,8 @@ mod tests {
             let row = RowData {
                 id: "sample".into(),
                 phase: phase.into(),
-                expires_at: 0,
-                ttl: 1000,
+                expires_at: Some(0),
+                ttl: Some(1000),
                 outcome: outcome.clone(),
                 created: "2026-12-31T00:00:00.000Z".into(),
                 updated: "2026-12-31T00:00:00.001Z".into(),
