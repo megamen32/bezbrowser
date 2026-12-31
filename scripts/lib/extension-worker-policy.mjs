@@ -228,7 +228,7 @@ export function restartGuardPlan({ confirmRestart = false, browserRunning = fals
 // exclusive, empty file that prevents a late mutation from claiming it.
 export function missingReceiptPlan({ entry, uid, guiReserved, confirmNotDispatched }) {
   if (entry?.isDirectory()) return 'read-journal';
-  if (guiReserved) return 'unknown';
   if (entry?.isFile() && entry.uid === uid && entry.size === 0) return 'not-dispatched';
+  if (guiReserved) return 'unknown';
   return !entry && confirmNotDispatched === true ? 'reserve-absence' : 'unknown';
 }

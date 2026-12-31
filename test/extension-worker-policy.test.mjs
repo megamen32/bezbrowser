@@ -1,13 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
-  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from '../scripts/lib/extension-worker-policy.mjs';
-});
-
   confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, describesExtension, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
-  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
-
+  adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from '../scripts/lib/extension-worker-policy.mjs';
 const id = 'a'.repeat(32);
 const identity = { id: 'p', hostname: 'host', uid: 501, userDataDir: '/profiles', directory: 'Default', path: '/profiles/Default', browserId: 'b' };
 const adoption = { kind: 'adopted-existing', requestId: 'adopt', extensionId: id, path: '/extension',
