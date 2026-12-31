@@ -1,5 +1,5 @@
-use crate::{App, catalog::Route, protocol::NAME};
-use serde_json::{Value, json};
+use crate::{catalog::Route, protocol::NAME, App};
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     time::{SystemTime, UNIX_EPOCH},
@@ -445,29 +445,25 @@ mod tests {
         };
         assert_eq!(claimed.wire["fence"], 2);
         assert!(!claimed.implicit);
-        assert!(
-            transition(
-                Some(&implicit),
-                "runner",
-                "e",
-                &json!({}),
-                true,
-                10,
-                "x".into()
-            )
-            .is_err()
-        );
-        assert!(
-            transition(
-                Some(&claimed),
-                "diag",
-                "e",
-                &json!({"owner":"diag"}),
-                true,
-                20,
-                "y".into()
-            )
-            .is_err()
-        );
+        assert!(transition(
+            Some(&implicit),
+            "runner",
+            "e",
+            &json!({}),
+            true,
+            10,
+            "x".into()
+        )
+        .is_err());
+        assert!(transition(
+            Some(&claimed),
+            "diag",
+            "e",
+            &json!({"owner":"diag"}),
+            true,
+            20,
+            "y".into()
+        )
+        .is_err());
     }
 }
