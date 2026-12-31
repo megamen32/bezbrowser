@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,mkdir,writeFile,rm,cp,appendFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,writeFile,rm,cp,appendFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {hostname,tmpdir,userInfo} from 'node:os';
@@ -51,6 +51,7 @@ async function exercise(binary,withBrowser=false,{configure,verify}={}) {
     const status=await rpc('tools/call',{name:'browser_status',arguments:{}});assert.deepEqual(status.result.structuredContent.browsers,[]);
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
     if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
+    else if(withBrowser==='extension-upgrade')await extensionUpgrade(base,deviceKey,rpc,dir,Boolean(binary));
     else if(withBrowser)await leases(base,deviceKey,rpc,Boolean(binary));
     await verify?.(rpc);
     return {health,init,catalog,status,unknown};
@@ -101,6 +102,95 @@ async function leases(base,key,rpc,rust){
 test('bridge-backed tab lease is bound to caller and generation',async()=>{
   await exercise(undefined,true);
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,true);
+});
+
+async function extensionUpgrade(base,deviceKey,rpc,dir,rust) {
+  const ext=join(dir,'upgrade-extension'), profile=join(dir,'upgrade-profile');
+  await cp(process.env.BEZ_CONTRACT_RELEASED_EXTENSION,ext,{recursive:true});
+  await writeFile(join(ext,'bootstrap.json'),JSON.stringify({
+    deviceKey,serverUrl:base.replace('http:', 'ws:')+'/bridge',browserLabel:'upgrade-fixture',
+  }),{mode:0o600});
+  const manifestPath=join(ext,'manifest.json');
+  const manifest=JSON.parse(await readFile(manifestPath,'utf8'));
+  assert.equal(manifest.version,'0.4.6','test input must be the pinned release extension');
+  const url='data:text/html,'+encodeURIComponent('<title>Catalog proof</title>');
+  const tool=`browser_contract_${randomBytes(8).toString('hex')}`;
+  const call=async(name,args={})=>{
+    const msg=await rpc('tools/call',{name,arguments:args});
+    assert.ok(!msg.error&&!msg.result?.isError,JSON.stringify(msg));
+    return msg.result.structuredContent;
+  };
+  const names=async()=>(await rpc('tools/list')).result.tools.map(t=>t.name);
+  const launch=()=>{
+    // Only the test child uses this temporary profile. The page and MCP/bridge
+    // are local, and all other browser traffic is sent to an unused proxy.
+    const child=spawn(process.env.BEZ_CONTRACT_CHROME,[
+      '--headless=new','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking',
+      '--disable-component-update','--disable-sync','--no-first-run','--no-default-browser-check',
+      '--proxy-server=http://127.0.0.1:9',`--user-data-dir=${profile}`,
+      `--disable-extensions-except=${ext}`,`--load-extension=${ext}`,url,
+    ],{stdio:'ignore'});
+    const closed=once(child,'close');closed.catch(()=>{});
+    return {child,closed};
+  };
+  const stop=async({child,closed})=>{
+    child.kill();
+    await closed;
+  };
+  const registered=async({child},before)=>{
+    const deadline=Date.now()+10_000;
+    while(Date.now()<deadline) {
+      assert.equal(child.exitCode,null,'fixture Chromium exited before registering');
+      const browser=(await call('browser_status')).browsers[0];
+      if(browser&&browser.epoch!==before?.epoch) {
+        const tabs=await call('browser_tabs',{browserId:browser.browserId,action:'list'});
+        const tab=tabs.tabs.find(item=>item.url===url&&item.title==='Catalog proof');
+        if(tab)return {browser,args:{browserId:browser.browserId,tabId:tab.tabId??tab.id}};
+      }
+      await delay(50);
+    }
+    assert.fail('timed out waiting for fixture browser connection and test tab');
+  };
+  const current=launch();
+  let first;
+  try {
+    first=await registered(current);
+    assert.ok(first.browser.epoch);
+    assert.equal(first.browser.extensionVersion,manifest.version);
+    assert.equal((await call('browser_evaluate',{...first.args,expression:'document.title'})).result.value,'Catalog proof');
+    assert.ok(!(await names()).includes(tool));
+  } finally { await stop(current); }
+
+  // Update only the fixture extension. The pre-existing server process, its
+  // bearer, its port, and its state directory are unchanged.
+  const schema={name:tool,description:'Read the fixture title',inputSchema:{
+    type:'object',properties:{tabId:{type:'integer'}},required:['tabId'],
+  }};
+  await appendFile(join(ext,'tab-tools.js'),`
+    registerTabTool(${JSON.stringify(schema)},async(step)=>({
+      title:(await step('evaluate',{expression:'document.title'})).result.value,
+    }));
+  `);
+  await writeFile(manifestPath,JSON.stringify({...manifest,version:'0.4.7'}));
+  const upgraded=launch();
+  try {
+    const next=await registered(upgraded,first.browser);
+    assert.equal(next.browser.browserId,first.browser.browserId);
+    assert.notEqual(next.browser.epoch,first.browser.epoch);
+    assert.equal(next.browser.extensionVersion,'0.4.7');
+    assert.equal((await call('browser_evaluate',{...next.args,expression:'document.title'})).result.value,'Catalog proof');
+    if(rust) {
+      assert.ok((await names()).includes(tool),'running Rust server did not discover the new declaration');
+      assert.deepEqual(await call(tool,next.args),{title:'Catalog proof'});
+    }
+  } finally { await stop(upgraded); }
+}
+
+test('real Chromium: released extension and extension-only tool upgrade',{
+  skip:!process.env.BEZ_CONTRACT_CHROME||!process.env.BEZ_CONTRACT_RELEASED_EXTENSION,
+},async()=>{
+  await exercise(undefined,'extension-upgrade');
+  if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,'extension-upgrade');
 });
 
 async function chrome(base,deviceKey,rpc,dir,rust){
