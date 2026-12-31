@@ -1,6 +1,9 @@
 mod protocol;
 mod receipts;
 mod tabs;
+mod task_policy;
+mod task_runtime;
+mod task_store;
 
 mod extension_worker;
 use anyhow::{Context, Result, ensure};
@@ -51,6 +54,7 @@ impl Config {
 struct App {
     extension_profiles: Vec<extension_worker::Profile>,
     receipts: receipts::Store,
+    tasks: task_store::Store,
     bridge: bezbrowser_bridge::Bridge,
     leases: std::sync::Mutex<tabs::Leases>,
     port: u16,
@@ -113,6 +117,18 @@ async fn rpc(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
+    let mut peers = app.bridge.list().await;
+    let mut catalog = tabs::catalog(&app.catalog, &mut peers);
+    let modern = task_policy::modern(
+        headers
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        &request,
+    );
+    if let Some(command) = task_policy::plan(&request, modern, &catalog["tools"], &peers) {
+        return Json(task_runtime::handle(command, app, &headers, &request, catalog, peers).await)
+            .into_response();
+    }
     if let Some(probe) = extension_worker::plan(&app.extension_profiles, &request) {
         let outcome = match probe {
             Ok(probe) => extension_worker::run_probe(probe).await,
@@ -124,8 +140,9 @@ async fn rpc(
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default");
-    let mut peers = app.bridge.list().await;
-    let catalog = tabs::catalog(&app.catalog, &mut peers);
+    if !modern && request["method"] == "tools/list" {
+        task_runtime::advertise(&mut catalog, &peers);
+    }
     let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
         tabs::execute(&app, client, &request["params"], &catalog, peers).await
     } else {
@@ -163,6 +180,7 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         extension_profiles: config.extension_profiles,
         receipts: receipts::Store::open(&config.state_dir)?,
+        tasks: task_store::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
         leases: Default::default(),
         port,
@@ -180,6 +198,7 @@ async fn main() -> Result<()> {
     axum::serve(socket, router)
         .with_graceful_shutdown(async move {
             tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+            app.tasks.close_waiters();
         })
         .await?;
     Ok(())

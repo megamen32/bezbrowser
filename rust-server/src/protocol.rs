@@ -41,24 +41,8 @@ pub fn reply(
                 return error(-32602, "Invalid arguments");
             }
             match browser_result {
-                Some(Ok(mut value)) => {
-                    let mut content = vec![];
-                    if value["image"]["data"].is_string() && value["image"]["mimeType"].is_string()
-                    {
-                        let image = value.as_object_mut().unwrap().remove("image").unwrap();
-                        content.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
-                    }
-                    let mut out = json!({"resultType":"complete","_meta":meta});
-                    if content.is_empty() || value != json!({}) {
-                        content.push(json!({"type":"text","text":value.to_string()}));
-                        out["structuredContent"] = if value.is_object() {
-                            value
-                        } else {
-                            json!({"value":value})
-                        };
-                    }
-                    out["content"] = Value::Array(content);
-                    out
+                Some(Ok(value)) => {
+                    tool_result(value, json!({"resultType":"complete","_meta":meta}))
                 }
                 Some(Err(detail)) => {
                     json!({"content":[{"type":"text","text":detail.to_string()}],"isError":true,"structuredContent":{"error":detail},"resultType":"complete","_meta":meta})
@@ -71,9 +55,48 @@ pub fn reply(
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
+pub fn tool_result(mut value: Value, prefix: Value) -> Value {
+    let mut content = vec![];
+    if value["image"]["data"].is_string() && value["image"]["mimeType"].is_string() {
+        let image = value.as_object_mut().unwrap().remove("image").unwrap();
+        content.push(json!({"type":"image","data":image["data"],"mimeType":image["mimeType"]}));
+    }
+    let mut out = prefix;
+    if content.is_empty() || value != json!({}) {
+        content.push(json!({"type":"text","text":value.to_string()}));
+        out["structuredContent"] = if value.is_object() {
+            value
+        } else {
+            json!({"value":value})
+        };
+    }
+    out["content"] = Value::Array(content);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tool_results_keep_images_and_structured_content() {
+        for (value, wanted) in [
+            (
+                json!({"n":1}),
+                json!({"content":[{"type":"text","text":"{\"n\":1}"}],"structuredContent":{"n":1}}),
+            ),
+            (
+                json!({"image":{"data":"cHJvb2Y=","mimeType":"image/png"}}),
+                json!({"content":[{"type":"image","data":"cHJvb2Y=","mimeType":"image/png"}]}),
+            ),
+            (
+                json!(42),
+                json!({"content":[{"type":"text","text":"42"}],"structuredContent":{"value":42}}),
+            ),
+        ] {
+            assert_eq!(tool_result(value, json!({})), wanted);
+        }
+    }
+
     #[test]
     fn invalid_requests_are_not_executed() {
         let catalog = json!({"tools":[{"name":"browser_status"}]});
