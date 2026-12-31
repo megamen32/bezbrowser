@@ -77,6 +77,31 @@ test('native inventory includes existing extensions and retains disabled/normal 
   assert.equal(entry.path, path.join(f.profile.userDataDir, 'Default', 'Extensions', id, '1.2.3_0'));
 });
 
+test('a record Chrome leaves without an extension does not count as installed', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const other = 'b'.repeat(32), real = 'c'.repeat(32), directory = path.join(f.root, 'real');
+  await fs.mkdir(directory); await fs.writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ name: 'Real', version: '1.0', manifest_version: 3 }));
+  const profilePath = path.join(f.profile.userDataDir, 'Default');
+  await fs.writeFile(path.join(profilePath, 'Preferences'), JSON.stringify({ extensions: { settings: { [real]: {} } } }));
+  await fs.writeFile(path.join(profilePath, 'Secure Preferences'), JSON.stringify({ extensions: { settings: {
+    [id]: {}, [other]: { disable_reasons: [], lastpingday: '13443004800146641' }, [real]: { path: directory, location: 4, creation_flags: 1 },
+  } } }));
+  const entries = await readNativeExtensions(await verifyProfileBinding(f.profile));
+  assert.deepEqual(entries.map(entry => entry.extensionId), [real]);
+  assert.equal(entries[0].version, '1.0');
+});
+
+test('bootstrap from a package without connection settings names what is missing and writes nothing', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const directory = path.join(f.root, 'public-package');
+  await fs.mkdir(directory); await fs.writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ name: 'Own', version: '1.0', manifest_version: 3 }));
+  await fs.writeFile(path.join(f.profile.userDataDir, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { settings: {
+    [id]: { path: directory, location: 4, creation_flags: 1 } } } }));
+  const result = await runExtensionWorker({ ...f.request, action: 'bootstrap', requestId: 'public-bootstrap', extensionId: id, source: directory });
+  assert.equal(result.error.code, 'INVALID_BOOTSTRAP');
+  assert.deepEqual(await fs.readdir(directory), ['manifest.json']);
+});
+
 test('failed requests are durable and idempotent, while changed arguments cannot reuse an id', async t => {
   const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
   const input = { ...f.request, action: 'install', requestId: 'never-replay-blindly', source: path.join(f.root, 'missing-source') };

@@ -161,12 +161,15 @@ function installedType(location) {
   return location === 1 ? 'normal' : 'unknown';
 }
 
+// After a removal Chrome keeps a record under the same ID until it quits: empty, or with ping dates only.
+const describesExtension = record => record.path !== undefined || record.manifest !== undefined || record.location !== undefined;
+
 export async function readNativeExtensions(binding) {
   const entries = new Map();
   for (const name of ['Preferences', 'Secure Preferences']) {
     const document = await readJson(path.join(binding.profilePath, name), {});
     for (const [id, entry] of Object.entries(document.extensions?.settings ?? {})) {
-      if (!idPattern.test(id) || !object(entry)) continue;
+      if (!idPattern.test(id) || !object(entry) || !describesExtension(entry)) continue;
       if (entries.has(id) && stable(entries.get(id).record) !== stable(entry)) throw fail('CONFLICTING_NATIVE_RECORDS', 'The extension has conflicting native records in both preference stores.', { extensionId: id });
       entries.set(id, { record: entry, store: name });
     }
@@ -561,7 +564,7 @@ async function syncBootstrap(request, binding, previous, locations, journal, sav
   assert(sourceStat.isDirectory() && sourceStat.uid === os.userInfo().uid, 'SOURCE_OWNER_MISMATCH',
     'The packaged extension directory must belong to the browser OS user.');
   const sourceBootstrap = path.join(source, 'bootstrap.json');
-  const bootstrap = await readJson(sourceBootstrap);
+  const bootstrap = await readJson(sourceBootstrap, null);
   assert(object(bootstrap) && validString(bootstrap.serverUrl) && validString(bootstrap.deviceKey)
     && validString(bootstrap.browserLabel) && validString(bootstrap.bootstrapRevision), 'INVALID_BOOTSTRAP',
     'The packaged extension has no complete bootstrap configuration.');
