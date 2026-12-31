@@ -16,7 +16,7 @@ import { createNativeProfileTemplate, parseBrowserVersion } from './create-nativ
 import { bridgeExtensionId, ownExtensionId } from '../src/own-extension.mjs';
 import { adoptionProfile, assertOwnedAdoptionTree, inspectExistingAdoption } from './lib/extension-adoption.mjs';
 import { registrationVerdict } from './lib/extension-linux-ui-policy.mjs';
-import { restartRequested, uninstallPlan, existingInstallPlan, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
+import { restartRequested, uninstallPlan, existingInstallPlan, describesExtension, journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from './lib/extension-worker-policy.mjs';
 
@@ -160,9 +160,6 @@ function installedType(location) {
   if ([2, 3, 6].includes(location)) return 'sideload';
   return location === 1 ? 'normal' : 'unknown';
 }
-
-// After a removal Chrome keeps a record under the same ID until it quits: empty, or with ping dates only.
-const describesExtension = record => record.path !== undefined || record.manifest !== undefined || record.location !== undefined;
 
 export async function readNativeExtensions(binding) {
   const entries = new Map();
