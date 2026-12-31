@@ -43,6 +43,21 @@ export function nativeReceiptPlan(operation, receipt, bridgeExtensionId) {
 }
 export const canReconcileNativeStatus = (prior, result) =>
   prior && ['completed', 'awaiting_reload'].includes(result?.status) && result.result !== undefined;
+const workerMutations = new Set(['install', 'uninstall', 'update', 'update_files', 'reload', 'connect', 'bootstrap']
+  .map(action => 'extensions.native.' + action));
+
+export function missingNativeStatusPlan(prior, result, nativeRequestId, workerLive) {
+  if (!prior || !['sent', 'unknown'].includes(prior.status) || !workerMutations.has(prior.operation)
+      || (prior.result !== undefined && (typeof prior.result !== 'object' || prior.result === null ||
+        Object.keys(prior.result).length === 0 || Object.keys(prior.result).some(key => key !== 'fileScope'))) || workerLive || result?.requestId !== nativeRequestId
+      || result.status !== 'unknown' || result.error?.code !== 'REQUEST_NOT_FOUND') return 'ignore';
+  return result.error.details?.dispatched === false ? 'close' : 'confirm';
+}
+
+export function nativeHoldBlocker(holds, group) {
+  return holds.find(hold => hold.group === group)?.gate;
+}
+
 export function nativeFilePayload(fromFiles, fileScope, extensionId, browserId, bridgeExtensionId) {
   return fromFiles ? { fileScope, ...(extensionId === bridgeExtensionId && browserId ? { bridgeReload: true } : {}) } : {};
 }
@@ -131,10 +146,13 @@ export function ownFinalizationPlan(prior, current, input, { start, waitMs }, br
     verificationWaitMs: start && canResumeReload(result, bridgeExtensionId) ? 1 : waitMs };
 }
 export const shouldStartOwnReload = (start, result, connected, bridgeExtensionId) =>
-  start && canResumeReload(result, bridgeExtensionId) && connected && result.verification.live !== 'verified';
+  start && canResumeReload(result, bridgeExtensionId) && connected && result.verification.live !== 'verified' &&
+  !(result.native?.reloadEvidence && !result.verification?.previousBootId);
+export const holdFileScope = prior => prior.fileScope ?? prior.result?.fileScope ?? prior.result?.native?.fileScope;
 export function ownCompletionPlan(result, bridgeExtensionId) {
   if (!ownFinalizationRequired(result, bridgeExtensionId)) return { action: 'complete', confirm: false, cleanup: false };
-  if (result.verification.live !== 'verified') return { action: 'await' };
+  if (result.verification.live !== 'verified' &&
+      !(result.native?.reloadEvidence && !result.verification?.previousBootId)) return { action: 'await' };
   return { action: 'complete', confirm: Boolean(stagedFileReceipt(result.native, bridgeExtensionId)), cleanup: true };
 }
 export function validateNativeConfirmation(confirmed, native, bridgeExtensionId) {

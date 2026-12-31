@@ -223,3 +223,12 @@ export function restartGuardPlan({ confirmRestart = false, browserRunning = fals
       + 'Repeat with confirmRestart:true, or leave the restart out: install without lifecycle and a files update keep the browser open.',
     details: { peerProfiles: peers, restartScope: 'browser', dispatched: false } };
 }
+
+// The operation slot is either a directory claimed by a mutation or an
+// exclusive, empty file that prevents a late mutation from claiming it.
+export function missingReceiptPlan({ entry, uid, guiReserved, confirmNotDispatched }) {
+  if (entry?.isDirectory()) return 'read-journal';
+  if (guiReserved) return 'unknown';
+  if (entry?.isFile() && entry.uid === uid && entry.size === 0) return 'not-dispatched';
+  return !entry && confirmNotDispatched === true ? 'reserve-absence' : 'unknown';
+}
