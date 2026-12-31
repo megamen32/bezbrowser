@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,mkdir,writeFile,rm,cp,appendFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,cp,appendFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {hostname,tmpdir,userInfo} from 'node:os';
@@ -47,7 +47,10 @@ async function exercise(binary,withBrowser=false,{configure,verify}={}) {
     }
     const init=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'contract',version:'1'}},false);
     assert.equal(init.result.protocolVersion,'2025-11-25');
-    const catalog=await rpc('tools/list');assert.ok(catalog.result.tools.some(t=>t.name==='browser_webmcp'));
+    const catalog=await rpc('tools/list');
+    const names=catalog.result.tools.map(tool=>tool.name);
+    assert.ok(names.includes('browser_status'));
+    assert.equal(names.includes('browser_webmcp'),!binary,'tab tools on Rust require a connected extension');
     const status=await rpc('tools/call',{name:'browser_status',arguments:{}});assert.deepEqual(status.result.structuredContent.browsers,[]);
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
     if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
@@ -62,39 +65,90 @@ async function exercise(binary,withBrowser=false,{configure,verify}={}) {
 test('public HTTP contract: standalone CLI, auth, MCP schemas and empty state',async()=>{
   const baseline=await exercise();
   if(process.env.BEZ_CONTRACT_DUMP)await writeFile(process.env.BEZ_CONTRACT_DUMP,JSON.stringify(baseline));
-  if(process.env.BEZ_RUST_BIN)assert.deepEqual(await exercise(process.env.BEZ_RUST_BIN),baseline);
+  if(process.env.BEZ_RUST_BIN){
+    const rust=await exercise(process.env.BEZ_RUST_BIN);
+    // Node still publishes extension tools while offline. Compare every server-owned
+    // declaration and the rest of the wire contract without copying Node's static catalog.
+    const names=new Set(rust.catalog.result.tools.map(tool=>tool.name));
+    baseline.catalog.result.tools=baseline.catalog.result.tools.filter(tool=>names.has(tool.name));
+    assert.deepEqual(rust,baseline);
+  }
 });
 
-async function leases(base,key,rpc,rust){
+const fixtureTabId=7;
+const fixtureBrowserId='contract-browser';
+const tabSchema=(name,properties={})=>({name,description:'Fixture',inputSchema:{
+  type:'object',required:['tabId'],properties:{tabId:{type:'integer'},...properties},
+}});
+
+async function fixturePeer(base,key,bootId,tabTools,version) {
   const ws=new WebSocket(base.replace('http:', 'ws:')+'/bridge');
   const receive=async()=>JSON.parse((await once(ws,'message',{signal:AbortSignal.timeout(3000)}))[0]);
-  const browserId='contract-browser',bootId='first',tabId=7;
   const proof=s=>createHmac('sha256',key).update(s).digest('hex');
   try {
     const {nonce}=await receive();
-    const tabTools=[{name:'browser_probe',description:'Fixture',inputSchema:{type:'object',required:['tabId'],properties:{tabId:{type:'integer'}}}}];
-    ws.send(JSON.stringify({type:'hello',protocol:1,browserId,bootId,tabTools,proof:proof(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`)}));
-    const welcome=await receive();assert.equal(welcome.proof,proof(`bezbrowser:v1:welcome:${nonce}:${browserId}:${bootId}:${welcome.epoch}`));
+    const browserId=fixtureBrowserId;
+    ws.send(JSON.stringify({type:'hello',protocol:1,browserId,bootId,tabTools,extensionVersion:version,
+      proof:proof(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`)}));
+    const welcome=await receive();
+    assert.equal(welcome.proof,proof(`bezbrowser:v1:welcome:${nonce}:${browserId}:${bootId}:${welcome.epoch}`));
     ws.on('message',raw=>{
-      const command=JSON.parse(raw);if(command.type!=='command')return;
+      const command=JSON.parse(raw);
+      if(command.type!=='command')return;
+      let result;
       if(command.operation==='tool.call'){
-        assert.equal(command.args.name,'browser_probe');assert.equal(command.lease.tabId,tabId);
-        ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result:{ok:true}}));return;
+        assert.ok(tabTools.some(tool=>tool.name===command.args.name),'call must target a tool declared by this generation');
+        assert.equal(command.lease.tabId,fixtureTabId);
+        result={bootId,tool:command.args.name};
+      }else{
+        assert.equal(command.operation,'tabs.list');
+        result=[{tabId:fixtureTabId,url:'https://example.org/',title:'test',windowId:1}];
       }
-      assert.equal(command.operation,'tabs.list');
-      ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result:[{tabId,url:'https://example.org/',title:'test',windowId:1}]}));
+      ws.send(JSON.stringify({type:'result',epoch:welcome.epoch,id:command.id,result}));
     });
-    const call=async(name,client,args={})=>(await rpc('tools/call',{name,arguments:{browserId,tabId,...args}},true,client)).result.structuredContent;
+    return ws;
+  }catch(error){ws.terminate();throw error}
+}
+
+async function leases(base,key,rpc,rust){
+  const legacy=tabSchema('browser_probe');
+  const ws=await fixturePeer(base,key,'first',[legacy],'0.4.6');
+  const call=async(name,client,args={})=>(await rpc('tools/call',{name,arguments:{
+    browserId:fixtureBrowserId,tabId:fixtureTabId,...args,
+  }},true,client)).result.structuredContent;
+  try {
     const a=await call('browser_tab_claim','alice');assert.ok(a.leaseId,JSON.stringify(a));
     const renewal=await call('browser_tab_claim','alice',{leaseId:a.leaseId});assert.equal(renewal.fence,a.fence);assert.equal(renewal.leaseId,a.leaseId);
     assert.equal((await call('browser_tab_release','bob',{leaseId:a.leaseId})).error.code,'LEASE_REQUIRED');
     const refused=await call('browser_tab_claim','bob',{leaseId:'stale'});assert.equal(refused.error.code,'TAB_LEASED');assert.equal(refused.error.details.holder,'owner/client:alice');assert.equal(refused.error.details.leaseId,undefined);
     const b=await call('browser_tab_claim','bob',{leaseId:'stale',force:true});assert.ok(b.fence>a.fence);assert.notEqual(b.leaseId,a.leaseId);
     assert.equal((await call('browser_tab_release','bob',{leaseId:b.leaseId})).released,true);
-    if(rust){
-      assert.ok((await rpc('tools/list')).result.tools.some(t=>t.name==='browser_probe'));
-      assert.deepEqual(await call('browser_probe','alice'),{ok:true});
-    }
+    if(!rust)return;
+    const listed=async()=>(await rpc('tools/list')).result.tools;
+    const extended=tabSchema(legacy.name,{fixtureFlag:{type:'boolean'}});
+    const added=tabSchema('browser_contract_new_tool');
+    assert.deepEqual((await listed()).find(t=>t.name===legacy.name),legacy);
+    assert.deepEqual(await call(legacy.name,'alice'),{bootId:'first',tool:legacy.name});
+    assert.ok(!(await listed()).some(t=>t.name===added.name));
+
+    // Same running binary throughout. Only the extension's hello and executor change.
+    const upgraded=await fixturePeer(base,key,'second',[extended,added],'99.0.0');
+    try{
+      const list=await listed();
+      assert.deepEqual(list.find(t=>t.name===legacy.name),extended);
+      assert.deepEqual(list.find(t=>t.name===added.name),added);
+      assert.deepEqual(await call(added.name,'alice'),{bootId:'second',tool:added.name});
+
+      const rolledBack=await fixturePeer(base,key,'third',[legacy],'0.4.6');
+      try{
+        const list=await listed();
+        assert.deepEqual(list.find(t=>t.name===legacy.name),legacy);
+        assert.ok(!list.some(t=>t.name===added.name));
+        const obsolete=await rpc('tools/call',{name:added.name,arguments:{browserId:fixtureBrowserId,tabId:fixtureTabId}});
+        assert.equal(obsolete.error?.code,-32602);
+        assert.deepEqual(await call(legacy.name,'alice'),{bootId:'third',tool:legacy.name});
+      }finally{rolledBack.terminate()}
+    }finally{upgraded.terminate()}
   }finally{ws.terminate()}
 }
 
@@ -215,4 +269,75 @@ test('native profile probe uses the existing one-shot extension worker',async()=
   };
   await exercise(undefined,false,{configure,verify});
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,false,{configure,verify});
+});
+
+test('native extension receipts survive a daemon change without restarting Chrome',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'bez-native-receipts-'));
+  try {
+    const userDataDir=join(dir,'browser-data'),directory='Default';
+    const executable=join(dir,'fixture-browser');
+    const stateDir=join(dir,'worker-state');
+    const extensionId='a'.repeat(32);
+    await mkdir(join(userDataDir,directory),{recursive:true});
+    await writeFile(executable,'#!/bin/sh\n[ "$1" = "--version" ] || exit 1\nprintf "Google Chrome 140.0.0.0\\n"\n',{mode:0o700});
+    const profile={id:'fixture',userDataDir,directory,executable,stateDir,expectedHost:hostname(),expectedUid:userInfo().uid,
+      executor:{command:process.execPath,args:[fileURLToPath(new URL('../scripts/extension-worker.mjs',import.meta.url))]}};
+    const configure=()=>({extensionProfiles:[profile,
+      {...profile,id:'wrong-host',expectedHost:hostname()+'-wrong'},
+      {...profile,id:'unsupported-browser',browser:'chromium'},
+    ]});
+    let journal;
+    const run=async(binary,requestId,previousRequestId)=>exercise(binary,false,{configure,verify:async rpc=>{
+      const call=async(args,client='contract')=>{
+        const reply=await rpc('tools/call',{name:'browser_extensions',arguments:args},true,client);
+        assert.ok(reply.result?.structuredContent,JSON.stringify(reply));
+        return reply.result;
+      };
+      const selection={profileId:'fixture'};
+      const receipt=async(id,client)=>call({action:'status',...selection,requestId:id},client);
+      if(previousRequestId){
+        const crossDaemon=await receipt(previousRequestId);
+        assert.equal(crossDaemon.structuredContent.status,'completed');
+        assert.equal((crossDaemon.structuredContent.result.native??crossDaemon.structuredContent.result).extensionId,extensionId);
+      }
+      const uninstall={action:'uninstall',...selection,requestId,extensionId};
+      const first=await call(uninstall);
+      assert.equal(first.isError,undefined,JSON.stringify(first));
+      assert.equal(first.structuredContent.native.idempotentNoop,true);
+      assert.equal(first.structuredContent.native.uninstalled,true);
+      const journalPath=first.structuredContent.native.journalPath;
+      const before=await readFile(journalPath,'utf8');
+      if(!binary)journal={path:journalPath,bytes:before};
+
+      assert.equal((await receipt(requestId)).structuredContent.status,'completed');
+      const foreign=await receipt(requestId,'another-client');
+      assert.equal(foreign.structuredContent.status,'unknown');
+      assert.equal(foreign.structuredContent.error.code,'REQUEST_NOT_FOUND');
+      const duplicate=await call(uninstall);
+      assert.equal(duplicate.structuredContent.native.uninstalled,true);
+
+      const conflict=await call({...uninstall,extensionId:'b'.repeat(32)});
+      assert.equal(conflict.isError,true);
+      assert.equal(conflict.structuredContent.error.code,'IDEMPOTENCY_CONFLICT');
+      assert.equal(await readFile(journalPath,'utf8'),before);
+
+      const unbound=await call({action:'install',profileId:'wrong-host',requestId:'host-rejected',source:join(dir,'package')});
+      assert.equal(unbound.isError,true);
+      assert.equal(unbound.structuredContent.error.code,'HOST_MISMATCH');
+
+      const installId=requestId+'-install';
+      const rejected=await call({action:'install',profileId:'unsupported-browser',requestId:installId,source:join(dir,'package')});
+      assert.equal(rejected.isError,true);
+      assert.equal(rejected.structuredContent.error.code,'FAST_INSTALL_UNAVAILABLE');
+      const failed=await call({action:'status',profileId:'unsupported-browser',requestId:installId});
+      assert.equal(failed.structuredContent.status,'failed');
+      assert.equal(failed.structuredContent.error.code,'FAST_INSTALL_UNAVAILABLE');
+    }});
+    await run(undefined,'node-receipt');
+    if(process.env.BEZ_RUST_BIN){
+      await run(process.env.BEZ_RUST_BIN,'rust-receipt','node-receipt');
+      assert.equal(await readFile(journal.path,'utf8'),journal.bytes);
+      await run(process.env.BEZ_RUST_BIN,'new-rust-receipt','rust-receipt');
+    }
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });

@@ -1,8 +1,10 @@
+mod catalog;
 mod protocol;
 mod receipts;
 mod tabs;
 
 mod extension_worker;
+mod native_extensions;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -120,14 +122,20 @@ async fn rpc(
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
     }
+    if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
+        let outcome = match call {
+            Ok(call) => native_extensions::run(call).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
     let client = headers
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default");
-    let mut peers = app.bridge.list().await;
-    let catalog = tabs::catalog(&app.catalog, &mut peers);
+    let (catalog, peers) = catalog::for_peers(&app.catalog, app.bridge.list().await);
     let browser_result = if request["jsonrpc"] == "2.0" && request["method"] == "tools/call" {
-        tabs::execute(&app, client, &request["params"], &catalog, peers).await
+        tabs::execute(&app, client, &request["params"], peers).await
     } else {
         None
     };
