@@ -1,3 +1,4 @@
+mod lease_store;
 mod protocol;
 mod receipts;
 mod tabs;
@@ -47,7 +48,7 @@ impl Config {
 struct App {
     receipts: receipts::Store,
     bridge: bezbrowser_bridge::Bridge,
-    leases: std::sync::Mutex<tabs::Leases>,
+    leases: lease_store::Store,
     port: u16,
     auth: String,
     catalog: Value,
@@ -143,7 +144,7 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         receipts: receipts::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
-        leases: Default::default(),
+        leases: lease_store::Store::open(std::path::Path::new(&config.state_dir))?,
         port,
         auth: format!("Bearer {}", config.bearer_token),
         catalog: serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json")))?,
