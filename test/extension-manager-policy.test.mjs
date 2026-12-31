@@ -259,6 +259,8 @@ test('only explicit matching no-dispatch evidence can close an outstanding nativ
     [{ ...prior, status: 'completed' }, proof, false, 'ignore'],
     [{ ...prior, operation: 'extensions.native.disable' }, proof, false, 'ignore'],
     [{ ...prior, result: {} }, proof, false, 'ignore'],
+    [{ ...prior, result: { fileScope: ['Default'] } }, proof, false, 'close'],
+    [{ ...prior, result: { native: { action: 'install' }, fileScope: ['Default'] } }, proof, false, 'ignore'],
     [undefined, proof, false, 'ignore'],
   ]) assert.equal(policy.missingNativeStatusPlan(command, observed, 'worker-id', live), expected);
 });
