@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
-  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
+  confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, describesExtension, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan } from '../scripts/lib/extension-worker-policy.mjs';
 
 const id = 'a'.repeat(32);
@@ -235,4 +235,11 @@ test('a removal never turns into a restart by itself', () => {
     assert.equal(plan({ ...other, request: { lifecycle: 'restart' } }), 'restart');
   }
   assert.equal(plan({ request: { updateMode: 'restart' } }), 'restart');
+});
+
+test('only a record with a path, a manifest or an install location describes an extension', () => {
+  for (const [record, expected] of [
+    [{}, false], [{ lastpingday: '1' }, false], [{ disable_reasons: [], lastpingday: '1' }, false], [{ active_bit: false, allowlist: 1 }, false],
+    [{ path: '/package' }, true], [{ manifest: { version: '1.0' } }, true], [{ location: 4 }, true], [{ location: 0 }, true],
+  ]) assert.equal(describesExtension(record), expected, JSON.stringify(record));
 });
