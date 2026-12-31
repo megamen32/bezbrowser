@@ -23,6 +23,25 @@ export function ownedWindow(before, after) {
     message: 'Chrome opened more than one window for the selected profile.' };
 }
 
+// A launch can add windows that are not the requested tab, so every added window stays a candidate until the
+// requested document names the one this operation opened.
+export function addedWindows(before, after) {
+  const added = after.filter(id => !before.includes(id));
+  return added.length ? { action: 'use', windowIds: added } : { action: 'wait' };
+}
+
+// The PID search also lists Chrome's invisible helper windows, and only a visible window can show the requested page.
+export function visibleWindows(windowIds, visible) {
+  return windowIds.filter(id => visible.includes(id));
+}
+
+// Only a window that shows the requested document was opened for this operation, and two of them cannot be told apart.
+export function detailsWindow(showing) {
+  if (!showing.length) return { action: 'wait' };
+  return showing.length === 1 ? { action: 'use', windowId: showing[0] } : { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED',
+    message: 'Chrome shows the requested page in more than one new window.' };
+}
+
 export function focusVerdict({ active, focus, wanted }) {
   return wanted !== undefined && active === wanted && focus === wanted ? 'ready' : 'unfocused';
 }

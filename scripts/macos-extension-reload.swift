@@ -76,7 +76,6 @@ struct Evidence {
     var developerOn = false
     var load = [AXUIElement]()
     var store = [AXUIElement]()
-    var confirm = [AXUIElement]()
     var remove = [AXUIElement]()
     var succeeded = false
     var failed = false
@@ -112,7 +111,7 @@ func collect() -> Evidence {
         if skip.contains(role) { return }
         let web = insideWebArea || role == "AXWebArea"
         var target = insideTarget
-        if web || mode == "store" {
+        if web {
             let text = ["AXTitle", "AXDescription", "AXValue"].compactMap { attr(el, $0) as? String }
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             target = target || text.contains(where: isTarget)
@@ -135,8 +134,6 @@ func collect() -> Evidence {
                     (attr(el, "AXEnabled") as? Bool) != false { e.load.append(el) }
                 if role == "AXButton" && target && text.contains(where: { containsLabel($0, storeLabels) }) &&
                     (attr(el, "AXEnabled") as? Bool) != false { e.store.append(el) }
-                if role == "AXButton" && target && text.contains(where: { containsLabel($0, confirmLabels) }) &&
-                    (attr(el, "AXEnabled") as? Bool) != false { e.confirm.append(el) }
                 // The row has the same name in every language; the control in it is a link.
                 if mode == "remove" && dom == "remove-extension",
                    let control = descendant(el, where: { ["AXLink", "AXButton"].contains(attr($0, "AXRole") as? String ?? "") }) { e.remove.append(control) }
@@ -290,6 +287,47 @@ func removeExtension(_ button: AXUIElement) -> Never {
     finish("removed", dispatched: true)
 }
 
+// Search only the native dialogs of the window verified before opening the Store prompt.
+func storeDialogButtons(in window: AXUIElement) -> [AXUIElement] {
+    var matches = [AXUIElement]()
+    func visit(_ element: AXUIElement, _ depth: Int, _ insideDialog: Bool) {
+        let role = attr(element, "AXRole") as? String ?? ""
+        if depth > 12 || lists.contains(role) { return }
+        let dialog = insideDialog || ["AXDialog", "AXSheet"].contains(role) ||
+            (attr(element, "AXSubrole") as? String) == "AXApplicationAlertDialog"
+        if dialog && role == "AXButton" && (attr(element, "AXEnabled") as? Bool) != false &&
+            containsLabel(attr(element, "AXTitle") as? String ?? "", confirmLabels) {
+            matches.append(element)
+        }
+        for child in attr(element, "AXChildren") as? [AXUIElement] ?? [] { visit(child, depth + 1, dialog) }
+    }
+    visit(window, 0, false)
+    return matches
+}
+
+func storeWindowIsActive(_ window: AXUIElement) -> Bool {
+    guard activePage(), let focused = attr(root, "AXFocusedWindow") else { return false }
+    return CFEqual(focused, window)
+}
+
+func confirmStoreDialog(in window: AXUIElement) -> Bool {
+    var pressed = false
+    // Chrome ignores a press right after the dialog appeared, to protect people from a slip.
+    for _ in 0..<4 {
+        Thread.sleep(forTimeInterval: 0.7)
+        guard storeWindowIsActive(window) else { return false }
+        let matches = storeDialogButtons(in: window)
+        if matches.isEmpty { return pressed }
+        guard matches.count == 1, let confirm = matches.first else { return false }
+        press(confirm, "Chrome could not confirm Add extension.")
+        pressed = true
+        if waitFor(1.5, { storeDialogButtons(in: window).isEmpty ? true : nil }) != nil {
+            return storeWindowIsActive(window)
+        }
+    }
+    return false
+}
+
 func press(_ element: AXUIElement, _ message: String) {
     FileHandle.standardError.write(Data("AXPress dispatch\n".utf8))
     guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
@@ -347,13 +385,22 @@ while timeLeft() {
     }
     if mode == "store" {
         if let button = view.store.first {
-            press(button, "Chrome could not open the Add to Chrome confirmation.")
-            let confirmation = Date().addingTimeInterval(4)
-            while Date() < confirmation {
-                if let confirm = collect().confirm.first { press(confirm, "Chrome could not confirm Add extension."); finish("installed", dispatched: true) }
-                Thread.sleep(forTimeInterval: 0.08)
+            guard activePage(), let focused = attr(root, "AXFocusedWindow") else {
+                finish("unavailable", "The store page lost focus.")
             }
-            finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
+            let window = focused as! AXUIElement
+            guard storeDialogButtons(in: window).isEmpty, storeWindowIsActive(window) else {
+                finish("unavailable", "The store page lost focus or Chrome already shows an Add extension confirmation.")
+            }
+            press(button, "Chrome could not open the Add to Chrome confirmation.")
+            guard waitFor(8, { storeDialogButtons(in: window).count == 1 ? true : nil }) != nil else {
+                finish("unknown", "Chrome did not expose the native Add extension confirmation.", dispatched: true)
+            }
+            guard confirmStoreDialog(in: window) else {
+                finish("unknown", "Chrome's Add extension dialog stayed open or lost focus.", dispatched: true)
+            }
+            // This is a dialog receipt, not an installation receipt. The worker must read the profile.
+            finish("confirmed", dispatched: true)
         }
         Thread.sleep(forTimeInterval: 0.10)
         continue
