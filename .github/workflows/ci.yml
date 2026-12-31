@@ -90,7 +90,8 @@ jobs:
           timeout 10s bash -c 'until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id #"; do sleep 0.1; done'
           gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress
           google-chrome --version
-          BEZBROWSER_LINUX_UI_CHROME=$(readlink -f "$(command -v google-chrome)") node --test test/linux-install-chrome.test.mjs
+          # Starting the bus alone does not enable Chrome's AT-SPI bridge on this bare desktop.
+          ACCESSIBILITY_ENABLED=1 BEZBROWSER_LINUX_UI_CHROME=$(readlink -f "$(command -v google-chrome)") node --test test/linux-install-chrome.test.mjs
           X11
 
   test-and-package:

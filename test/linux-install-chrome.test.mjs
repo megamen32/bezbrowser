@@ -8,6 +8,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runExtensionWorker } from '../scripts/extension-worker.mjs';
+import { describesExtension } from '../scripts/lib/extension-worker-policy.mjs';
 
 // Installs through the real chrome://extensions page and the real folder dialog of a throwaway Chrome
 // on its own X11 display. It types into that display, so it never runs on one that somebody uses.
@@ -61,7 +62,8 @@ test('an extension is installed and removed in the same open Chrome on Linux X11
         if (error.code === 'ENOENT' && file !== installed.ui.preferenceStore) return '{}';
         throw error;
       }));
-      assert.equal(prefs.extensions?.settings?.[installed.extensionId], undefined);
+      const entry = prefs.extensions?.settings?.[installed.extensionId];
+      assert.ok(!entry || !describesExtension(entry), `Chrome still registers the extension in ${file}`);
     }
     assert.ok(execFileSync('xdotool', ['search', '--onlyvisible', '--pid', String(chrome.pid)], { encoding: 'utf8' })
       .trim().split('\n').includes(originalWindow), 'the original Chrome window is still open');

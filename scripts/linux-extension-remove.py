@@ -18,6 +18,14 @@ def detail_action(rows, named):
     return unique(rows if rows else named)
 
 
+def confirmation_decision(count, pressed):
+    if count == 1:
+        return "press"
+    if count == 0 and pressed:
+        return "dismissed"
+    return "stop"
+
+
 def wait_for(read, seconds):
     end = time.monotonic() + seconds
     while True:
@@ -53,12 +61,16 @@ def remove(pid, window, url, probe=False):
         return node.get_state_set().contains(flag)
 
     def buttons(node, native_only=False):
+        # The details row can be below the fold. A native confirmation must actually be showing.
+        visible = Atspi.StateType.SHOWING if native_only else Atspi.StateType.VISIBLE
         for child in tree(node, native_only=native_only):
             if (child.get_role() in (Atspi.Role.PUSH_BUTTON, Atspi.Role.LINK)
-                    and state(child, Atspi.StateType.SHOWING)
+                    and state(child, visible)
                     and state(child, Atspi.StateType.ENABLED)):
                 action = child.get_action_iface()
-                if action and action.get_n_actions() == 1:
+                # Chromium always exposes the default action at index zero; it can also expose
+                # a context-menu action on the same button.
+                if action and action.get_n_actions() > 0:
                     yield child, action
 
     def chrome():
@@ -113,11 +125,14 @@ def remove(pid, window, url, probe=False):
     Atspi.init()
     app = wait_for(lambda: observe(chrome), 8)
     if app is None:
-        sys.exit("Chrome is not available on the desktop accessibility bus (AT-SPI).")
+        sys.exit("Chrome is not available on the session's AT-SPI bus. Check the session and enable Chrome accessibility.")
     frame = wait_for(lambda: observe(lambda: active_frame(app)), 5)
     if probe:
-        # A probe only reports whether this window shows the requested document; it presses nothing.
-        sys.exit(0 if observe(lambda: document_node(frame)) is not None else 1)
+        # Asking for attributes enables web accessibility asynchronously. Wait for the document
+        # rather than making a single check while Chrome is still populating its tree.
+        if frame is not None and wait_for(lambda: observe(lambda: document_node(frame)), 4) is not None:
+            print("ready")
+        return
     button = wait_for(lambda: observe(lambda: control(frame)), 12)
     if button is None or list(confirmations(app)) or not active():
         sys.exit("The owned Chrome window did not show an unambiguous Remove control.")
@@ -125,14 +140,23 @@ def remove(pid, window, url, probe=False):
     if wait_for(lambda: observe(lambda: unique(confirmations(frame))), 6) is None:
         sys.exit("Chrome did not expose a unique native Remove confirmation.")
 
+    pressed = False
     for _ in range(4):
         # Chrome protects the dialog against presses immediately after it appears.
         time.sleep(0.7)
-        confirm = observe(lambda: unique(confirmations(frame)))
-        if confirm is None or not active():
+        if not active():
+            break
+        matches = observe(lambda: list(confirmations(frame)))
+        if matches is None:
+            break
+        decision = confirmation_decision(len(matches), pressed)
+        if decision == "dismissed":
+            return
+        if decision != "press":
             break
         print("Remove confirmation dispatch", file=sys.stderr, flush=True)
-        confirm.do_action(0)
+        matches[0].do_action(0)
+        pressed = True
         if wait_for(lambda: observe(lambda: True if not list(confirmations(frame)) else None), 1.5):
             return
     sys.exit("Chrome's native Remove confirmation did not complete.")

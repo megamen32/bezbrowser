@@ -76,9 +76,12 @@ export function createLinuxDesktop({ run = execute, wait = delay, env = process.
         try {
           if (focusVerdict({ ...await desktop.focus(windowId), wanted: windowId }) !== 'ready') continue;
           const { stdout } = await xdo(['getwindowpid', String(windowId)]);
-          await run('/usr/bin/python3', [step, stdout.trim(), String(windowId), url, 'probe'], { ...options, timeout: 20000 });
-          showing.push(windowId);
-        } catch { /* This window does not show the requested document. */ }
+          const probe = await run('/usr/bin/python3', [step, stdout.trim(), String(windowId), url, 'probe'], { ...options, timeout: 20000 });
+          if (probe.stdout.trim() === 'ready') showing.push(windowId);
+        } catch (error) {
+          throw fail('FAST_UNINSTALL_UNAVAILABLE', error.stderr?.trim().split('\n').at(-1) ||
+            'The Chrome accessibility probe could not inspect the new window.');
+        }
       }
       return showing;
     },

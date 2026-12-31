@@ -189,7 +189,10 @@ already enabled were both installed with `attempts:1` and `nativeRegistration:"o
 Uninstall opens the named extension's details page in a temporary window and confirms Chrome's
 Remove dialog through the session's AT-SPI accessibility bus. On Debian/Ubuntu the host needs
 `at-spi2-core`, `python3-gi` and `gir1.2-atspi-2.0` for this path. The worker must share Chrome's
-graphical session and D-Bus session, and reports removal only once the registration is gone.
+graphical session and D-Bus session, and Chrome must expose itself on that session's accessibility
+bus. On a minimal X11 desktop without accessibility enabled, start Chrome with
+`ACCESSIBILITY_ENABLED=1` in its environment. Uninstall itself does not restart Chrome and reports
+removal only once the registration is gone.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out

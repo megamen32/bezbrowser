@@ -17,6 +17,18 @@ class ControlSelection(unittest.TestCase):
             with self.subTest(rows=rows, named=named):
                 self.assertEqual(step["detail_action"](rows, named), expected)
 
+    def test_confirm_only_a_unique_button_and_accept_dismissal_only_after_dispatch(self):
+        for count, pressed, expected in [
+            (0, False, "stop"),
+            (0, True, "dismissed"),
+            (1, False, "press"),
+            (1, True, "press"),
+            (2, False, "stop"),
+            (2, True, "stop"),
+        ]:
+            with self.subTest(count=count, pressed=pressed):
+                self.assertEqual(step["confirmation_decision"](count, pressed), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
