@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { STEP_ERROR, nativeStepOutcome, appleEventsFailure, permissionRequired,
-  storeNeedsProfileCheck, storeVerificationFailure, permissionPreflightFailure, capturePermissionRecheck, mustRefuseBeforeCapture } from './lib/extension-macos-ui-policy.mjs';
+  storeNeedsProfileCheck, storeVerificationFailure, permissionPreflightFailure, capturePermissionRecheck, mustRefuseBeforeCapture, selectAutomationObservation } from './lib/extension-macos-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -92,7 +92,7 @@ export async function runMacAppleEvents(action, invoke, observeAutomation = auto
     const direct = appleEventsFailure({ stderr: error.stderr, program: process.execPath });
     if (direct) throw direct;
     if (capturePermissionRecheck(action, error)) {
-      const automation = (await observeAutomation().catch(() => undefined)) ?? preflightAutomation;
+      const automation = selectAutomationObservation(await observeAutomation().catch(() => undefined), preflightAutomation);
       const refusal = permissionPreflightFailure({ automation, program: process.execPath });
       if (refusal) throw refusal;
     }

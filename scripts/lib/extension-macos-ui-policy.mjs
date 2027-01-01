@@ -83,5 +83,7 @@ export const capturePermissionRecheck = (action, error) => action === 'capture'
 // Never trap a first-use account whose Automation switch does not yet exist:
 // the existing read-only capture is allowed to request ordinary OS consent
 // when no already-denied permission was observed.
+export const selectAutomationObservation = (rechecked, preflight) => rechecked ?? preflight;
+
 export const mustRefuseBeforeCapture = ({ accessibility, automation }) => accessibility === false
   || automationTargets.some(([bundleId]) => automation?.[bundleId] === -1743);

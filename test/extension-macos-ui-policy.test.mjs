@@ -78,6 +78,16 @@ test('Store verification distinguishes a missing registration from an unreadable
   }
 });
 
+test('automation observation fallback is selected as a pure policy decision', async () => {
+  const { selectAutomationObservation } = await import('../scripts/lib/extension-macos-ui-policy.mjs');
+  const rechecked = { 'com.google.Chrome': 0 };
+  const preflight = { 'com.google.Chrome': -1743 };
+  for (const [current, previous, expected] of [
+    [rechecked, preflight, rechecked], [undefined, preflight, preflight], [null, preflight, preflight],
+    [undefined, undefined, undefined],
+  ]) assert.equal(selectAutomationObservation(current, previous), expected);
+});
+
 test('preflight recognizes only known denied or consent-required statuses, never unrelated failures', async () => {
   const { permissionPreflightFailure, capturePermissionRecheck, mustRefuseBeforeCapture } = await import('../scripts/lib/extension-macos-ui-policy.mjs');
   for (const [status, missing] of [[0, false], [-600, false], [-1743, true], [-1744, true], [-1, false], ['-1743', false]]) {
