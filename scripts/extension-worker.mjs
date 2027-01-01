@@ -465,8 +465,8 @@ async function removeOnLinuxDesktop(binding, extensionId, beforeRemove) {
 }
 
 async function removeOnMacDesktop(binding, extensionId, beforeRemove, journal, save) {
-  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionRemoval } = await import('./extension-worker-macos-reload.mjs');
-  await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility();
+  const { checkMacConsoleSession, checkMacPermissions, withMacExtensionRemoval } = await import('./extension-worker-macos-reload.mjs');
+  await checkMacConsoleSession(binding.identity.uid); await checkMacPermissions();
   if (!(await currentProcesses(binding)).processes.length) await connectProfile(binding, journal, save);
   return withMacExtensionRemoval(binding, extensionId, beforeRemove);
 }
@@ -762,8 +762,8 @@ async function installFast(request, binding, locations, journal, save, previous,
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
     'Fast install currently requires a running macOS or Linux Google Chrome profile.');
-  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall, withMacStoreInstall } = await import('./extension-worker-macos-reload.mjs');
-  if (mac) { await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility(); }
+  const { checkMacConsoleSession, checkMacPermissions, withMacExtensionInstall, withMacStoreInstall } = await import('./extension-worker-macos-reload.mjs');
+  if (mac) { await checkMacConsoleSession(binding.identity.uid); await checkMacPermissions(); }
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
     await save();

@@ -18,9 +18,9 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
-    id: String,
+    pub(crate) id: String,
     native_id: Option<String>,
-    browser_id: Option<String>,
+    pub(crate) browser_id: Option<String>,
     state_dir: Option<String>,
     executor: Executor,
     // These are protected config values, interpreted by the unchanged worker.
