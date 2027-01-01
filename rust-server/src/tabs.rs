@@ -165,23 +165,12 @@ async fn dispatch(
             .ok_or_else(|| json!({"code":"INVALID_TAB","message":"Invalid tab"}))?;
         let at = now();
         let fresh = Uuid::new_v4().to_string();
-        let mut command = app.leases.update(browser, tab, |old| {
+        let command = app.leases.update(browser, tab, |old| {
             let lease = for_action(old, client, epoch, args, at, fresh)?;
-            let command = if dynamic {
-                json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tool.call","args":{"name":name,"tabId":tab,"arguments":args},"lease":lease.wire})
-            } else {
-                action(name, args, &lease, epoch)?
-            };
+            let command = tool_call(name, args, tab, &lease, epoch);
             Ok((lease, command))
         })?;
-        if dynamic {
-            return app.receipts.run(&app.bridge, client, command).await;
-        }
-        if let Some(focus) = focus_step(&mut command)? {
-            app.bridge.command(focus).await?;
-        }
-        let result = app.bridge.command(command).await?;
-        return normalize(name, args, result);
+        return app.receipts.run(&app.bridge, client, command).await;
     }
     if name != "browser_tab_release" {
         let tabs=app.bridge.command(json!({"browserId":browser,"expectedEpoch":epoch,"operation":"tabs.list","args":{}})).await?;
