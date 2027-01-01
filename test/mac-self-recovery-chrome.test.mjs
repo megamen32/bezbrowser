@@ -2,14 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { on, once } from 'node:events';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import WebSocket from 'ws';
 
 const { BEZBROWSER_CHROME, RUST_BRIDGE } = process.env;
+const extensionsPage = 'chrome://extensions/';
 
 function startChild(cleanup, binary, args, options) {
   const child = spawn(binary, args, options);
@@ -25,6 +27,48 @@ async function nextLine(lines, pattern) {
     if (match) return match;
   }
   assert.fail(`Process stopped before logging ${pattern}`);
+}
+
+async function reloadExtension(browserDebuggerUrl, id, signal) {
+  const { host } = new URL(browserDebuggerUrl);
+  const target = await fetch(`http://${host}/json/new?${extensionsPage}`, { method: 'PUT', signal });
+  assert.ok(target.ok, 'Chrome must open its extensions page in the disposable profile');
+  const { webSocketDebuggerUrl } = await target.json();
+  const socket = new WebSocket(webSocketDebuggerUrl, { handshakeTimeout: 5000 });
+  try {
+    await once(socket, 'open');
+    const messages = on(socket, 'message', { signal, close: ['close'] });
+    socket.send(JSON.stringify({ id: 1, method: 'Runtime.enable' }));
+    for await (const [raw] of messages) {
+      const { id: replyId, method, params, error, result } = JSON.parse(raw);
+      assert.ok(!error, `DevTools request failed: ${raw}`);
+      if (replyId === 2) {
+        assert.ok(result && !result.exceptionDetails, `Chrome rejected the extension reload: ${raw}`);
+        return;
+      }
+      // /json/new can return before WebUI commits. Ignore the initial blank
+      // context and wait for Chrome's actual extensions page context.
+      if (method !== 'Runtime.executionContextCreated' ||
+          params.context.origin !== 'chrome://extensions' || !params.context.auxData?.isDefault) continue;
+      // Use the same operations as the extensions page, including its
+      // acknowledgment of unpacked reload errors rather than just navigation.
+      socket.send(JSON.stringify({
+        id: 2, method: 'Runtime.evaluate', params: {
+          contextId: params.context.id, awaitPromise: true,
+          expression: `(async () => {
+            await chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true });
+            const loadError = await chrome.developerPrivate.reload(${JSON.stringify(id)}, {
+              failQuietly: true, populateErrorForUnpacked: true,
+            });
+            if (loadError) throw new Error(loadError.error ?? JSON.stringify(loadError));
+          })()`,
+        },
+      }));
+    }
+    assert.fail('DevTools disconnected before acknowledging the extension reload');
+  } finally {
+    socket.close();
+  }
 }
 
 test('real Chrome recovers the Rust bridge after a silent link loss, extension reload and Chrome restart',
@@ -68,18 +112,8 @@ test('real Chrome recovers the Rust bridge after a silent link loss, extension r
     await writeFile(join(extension, 'bootstrap.json'), JSON.stringify({
       serverUrl: 'ws://127.0.0.1:' + proxy.address().port, deviceKey,
     }));
-    // A test-only internal page triggers the ordinary Chrome extension reload.
-    await writeFile(join(extension, 'test-reload.html'), '<script src="test-reload.js"></script>');
-    await writeFile(join(extension, 'test-reload.js'), 'chrome.runtime.reload();');
 
-    // Chrome loads the command-line extension initially, but disables it on
-    // reload unless Developer mode is enabled in the disposable profile.
     const profile = join(directory, 'profile');
-    const defaultProfile = join(profile, 'Default');
-    await mkdir(defaultProfile, { recursive: true });
-    await writeFile(join(defaultProfile, 'Preferences'), JSON.stringify({
-      extensions: { ui: { developer_mode: true } },
-    }));
 
     async function launch() {
       const { child, closed } = startChild(cleanup, BEZBROWSER_CHROME, [
@@ -118,9 +152,8 @@ test('real Chrome recovers the Rust bridge after a silent link loss, extension r
     [...routes][0].silent = true;
     const linkRecovered = await connected('silent link recovered', initial, true);
 
-    const url = new URL(firstChrome.wsUrl);
-    const reload = await fetch(`http://${url.host}/json/new?chrome-extension://${id}/test-reload.html`, { method: 'PUT' });
-    assert.ok(reload.ok);
+    await reloadExtension(firstChrome.wsUrl, id, t.signal);
+    t.diagnostic('Chrome acknowledged the extension reload');
     const extensionReloaded = await connected('extension reloaded', linkRecovered, false);
 
     const debuggerSocket = new WebSocket(firstChrome.wsUrl);
