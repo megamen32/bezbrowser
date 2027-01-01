@@ -1,8 +1,10 @@
 mod catalog;
+mod lease_store;
 mod protocol;
 mod receipts;
 mod tabs;
 
+mod extension_reads;
 mod extension_worker;
 mod native_extensions;
 use anyhow::{Context, Result, ensure};
@@ -54,7 +56,7 @@ struct App {
     extension_profiles: Vec<extension_worker::Profile>,
     receipts: receipts::Store,
     bridge: bezbrowser_bridge::Bridge,
-    leases: std::sync::Mutex<tabs::Leases>,
+    leases: lease_store::Store,
     port: u16,
     auth: String,
     catalog: Value,
@@ -122,9 +124,21 @@ async fn rpc(
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
     }
+    if extension_worker::lists_profiles(&request) {
+        let peers = app.bridge.list().await;
+        let outcome = extension_worker::list_profiles(&app.extension_profiles, &peers).await;
+        return rpc_response(&request, &app.catalog, Some(Ok(outcome)));
+    }
     if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
         let outcome = match call {
             Ok(call) => native_extensions::run(call).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
+    if let Some(read) = extension_reads::plan(&app.extension_profiles, &request) {
+        let outcome = match read {
+            Ok(command) => app.bridge.command(command).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
@@ -172,7 +186,7 @@ async fn main() -> Result<()> {
         extension_profiles: config.extension_profiles,
         receipts: receipts::Store::open(&config.state_dir)?,
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
-        leases: Default::default(),
+        leases: lease_store::Store::open(std::path::Path::new(&config.state_dir))?,
         port,
         auth: format!("Bearer {}", config.bearer_token),
         catalog: serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/catalog.json")))?,

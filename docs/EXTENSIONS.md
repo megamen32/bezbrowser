@@ -18,7 +18,7 @@ of that user-data directory; "no restart" leaves Chrome, its windows and its tab
 | Update another unpacked extension without a restart | `updateMode:"restart"` | `update` | unpacked directory, ZIP or CRX |
 | Install into a profile that is configured but was never connected | the install opens the profile | the install opens the profile | any |
 | Move an unpacked extension to another folder, with its data | `install` from the new folder | `install` from the new folder | unpacked directory with a `key` in its manifest; without one Chrome derives the ID from the folder and installs a second extension |
-| Remove an extension | `lifecycle:"restart"`, otherwise Chrome keeps its confirmation dialog | without a restart | any |
+| Remove an extension | without a restart | without a restart | any |
 
 On Linux X11 only the unpacked directory was verified live; a CRX or ZIP takes the same path from its
 extracted directory.
@@ -31,7 +31,7 @@ Install an unpacked directory into a running Chrome:
 
 On Linux X11 the profile `env` needs `DISPLAY` (and `XAUTHORITY` where the X server requires it) and the
 host needs `xdotool` and `xprop`; a Latin keyboard layout must be active. See
-[Linux X11 install without restart](#linux-x11-install-without-restart) below. On macOS the session must
+[Linux X11 install and uninstall without restart](#linux-x11-install-and-uninstall-without-restart) below. On macOS the session must
 be unlocked.
 
 Move a registered bezbrowser to another release without a restart (the profile keeps its `bootstrap.json`
@@ -72,7 +72,7 @@ with `status` and the same `requestId`.
 | browser_extension_search | MCP server | Search Chrome Web Store names and return candidate IDs/URLs |
 | browser_extensions list/get | Extension over WSS | Inspect installed extensions |
 | browser_extensions enable/disable | Extension over WSS | Use the browser's native management API |
-| browser_extensions uninstall | Native executor | Remove the extension through Chrome's own page and dialog on macOS; elsewhere with `lifecycle:"restart"` |
+| browser_extensions uninstall | Native executor | Remove the extension through Chrome's own page and dialog on macOS and Linux X11; elsewhere with `lifecycle:"restart"` |
 | browser_extensions install/update | Optional native executor | Install a package or update an existing unpacked extension from a local source |
 | browser_extensions enable/disable | Browser extension plus optional native executor | Manage the extension in a connected profile, opening an offline configured profile first |
 | browser_extensions connect | Optional native executor | Open one configured profile window without stopping its shared browser and verify the live extension |
@@ -82,7 +82,7 @@ with `status` and the same `requestId`.
 | browser_extensions status | MCP ledger and optional worker journal | Recover the outcome of the original requestId |
 | browser_command_status | MCP ledger | Inspect a receipt by commandId |
 
-All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Chrome refuses a removal that one extension asks for another without a click, so on macOS the native executor presses Remove on the extension's own page and confirms Chrome's dialog, with the browser left open and in profiles without the BezBrowser extension too. The machine that runs the browser decides: elsewhere such a request answers `UNINSTALL_NEEDS_RESTART` and removes nothing.
+All operations are in the same MCP. Normal browser tools and extension list/get/enable/disable continue to work when no native executor is configured. Chrome refuses a removal that one extension asks for another without a click, so on macOS and Linux X11 the native executor presses Remove on the extension's own page and confirms Chrome's dialog, with the browser left open and in profiles without the BezBrowser extension too. The machine that runs the browser decides: elsewhere such a request answers `UNINSTALL_NEEDS_RESTART` and removes nothing.
 
 ## Agent workflow
 
@@ -169,9 +169,9 @@ unknown and holds the native gate; inspect its original journal rather than
 deleting the gate or issuing a replacement request. Adoption does not reconnect
 an offline bridge or replace the separate live runtime verification.
 
-Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. The path is written into the panel directly, and the two keys it still needs go by key code and only after a check that this Chrome is in front with its panel open, so the keyboard layout does not matter. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog.
+Install, enable, disable and uninstall also accept `profile` as one selector or an array. A selector matches a configured native profile ID, browser ID, physical directory, configured name or label. `"*"` selects every configured profile. On macOS, local installs open `chrome://extensions`, enable Developer mode when required, press Load unpacked through Accessibility, set the prepared directory in the folder panel and verify the resulting registration in the profile. The path is written into the panel directly, and the two keys it still needs go by key code and only after a check that this Chrome is in front with its panel open, so the keyboard layout does not matter. Web Store installs open the store page, activate Add to Chrome and confirm Chrome's native dialog. The worker reports installation only once the extension is registered in the selected profile.
 
-### Linux X11 install without restart
+### Linux X11 install and uninstall without restart
 
 On Linux with Google Chrome running in an X11 session, `install` loads an unpacked directory
 the way a user does, without closing Chrome or any of its other windows. The profile `env` must carry
@@ -185,6 +185,16 @@ another dialog or a missing registration stops the install with a definite error
 installs through the UI remain macOS-only. Verified on 2026-12-14 with Google Chrome 152.0.7977.64 and
 xdg-desktop-portal-gtk on an isolated Xvfb display: a fresh profile and a profile with Developer mode
 already enabled were both installed with `attempts:1` and `nativeRegistration:"observed"`.
+
+Uninstall opens the named extension's details page in a temporary window and confirms Chrome's
+Remove dialog through the session's AT-SPI accessibility bus. On Debian/Ubuntu the host needs
+`at-spi2-core`, `python3-gi` and `gir1.2-atspi-2.0` for this path. The worker must share Chrome's
+graphical session and D-Bus session, and Chrome must expose itself on that session's accessibility
+bus. On a minimal X11 desktop without accessibility enabled, start Chrome with
+`ACCESSIBILITY_ENABLED=1` in its environment. UI removal supports English and Russian Chrome; if
+the details page does not show a supported Remove extension label, the worker stops before opening
+the confirmation. Uninstall does not restart Chrome and reports removal only once the profile
+registration is gone, including if someone manually confirms the prompt before the worker does.
 
 For a controlled rollout across the configured fleet, pass `action:"fleet_update"`,
 the extension ID and the unpacked source directory. The server fans this request out
@@ -278,7 +288,7 @@ The optional profile env object supplies browser environment such as DISPLAY. A 
 
 ## Lifecycle, concurrency and outcomes
 
-Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install, enable and disable, and uninstall on macOS, keep the existing Chrome process and user tabs open unless `lifecycle:"restart"` is given. `reload` restarts the browser and reports reloadScope:"browser"; to reload one unpacked extension, use `update` with its folder.
+Ordinary update from the Web Store or HTTPS uses the native browser restart lifecycle. Local file updates retain extension-only reload. Install, enable and disable, and uninstall on macOS and Linux X11, keep the existing Chrome process and user tabs open unless `lifecycle:"restart"` is given. `reload` restarts the browser and reports reloadScope:"browser"; to reload one unpacked extension, use `update` with its folder.
 
 Before a native restart, the MCP waits for in-flight tab actions and coordinates all configured sibling profiles. Other agents' active leases produce PROFILE_IN_USE. The explicit force:true argument permits a requested restart despite those leases. Reconnection fences old tab leases, so agents must inspect and claim their tabs again.
 

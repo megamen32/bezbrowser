@@ -402,7 +402,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     const profile = configured.find(item => prior.browserId === (item.browserId ?? 'profile:' + item.id));
     if (!profile) continue;
     const hold = retainHold(profile, prior, { startup: true });
-    void profileOperation([...affected(profile), 'native:' + hold.group], () => hold.promise, { gate: hold.gate }).catch(() => {});
+    void profileOperation([...affected(profile, updatePolicy.holdFileScope(prior)), 'native:' + hold.group], () => hold.promise, { gate: hold.gate }).catch(() => {});
   }
   async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
     const plan = updatePolicy.liveVerificationPlan(profile, native,
@@ -771,7 +771,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, ownExtensionId(args.extensionId))
         ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
-        operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
+        operation: 'extensions.native.' + payload.action, taskId: context.taskId, fileScope: payload.fileScope,
+        connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
       gate.since = store.commandFind(requestId, principal).createdAt;
       let lateReceipt;
       const onTerminal = receipt => {
