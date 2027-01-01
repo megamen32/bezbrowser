@@ -330,3 +330,35 @@ test('missing Accessibility is refused before Chrome is touched, and an unreadab
   await checkMacAccessibility(async () => true);
   await checkMacAccessibility(async () => { throw new Error('osascript failed'); });
 });
+
+test('permission preflight reports all confirmed missing permissions without treating unknown as denial', async () => {
+  const { checkMacPermissions } = await import('../scripts/extension-worker-macos-reload.mjs');
+  const automation = async () => ({ 'com.google.Chrome': -1744, 'com.apple.systemevents': -1743 });
+  await assert.rejects(checkMacPermissions(async () => false, automation), error => {
+    assert.equal(error.code, 'MACOS_PERMISSION_REQUIRED');
+    assert.equal(error.details.dispatched, false);
+    assert.deepEqual(error.details.missingPermissions, [
+      { permission: 'Accessibility' },
+      { permission: 'Automation', target: 'Google Chrome' },
+      { permission: 'Automation', target: 'System Events' },
+    ]);
+    for (const name of ['Accessibility', 'Automation', 'Google Chrome', 'System Events']) assert.ok(error.message.includes(name));
+    return true;
+  });
+  await checkMacPermissions(async () => true, async () => ({ 'com.google.Chrome': -600, 'com.apple.systemevents': 0 }));
+  await checkMacPermissions(async () => { throw Error('unreadable'); }, async () => { throw Error('unreadable'); });
+});
+
+test('only a killed first capture with confirmed Automation evidence names permission', async () => {
+  const { runMacAppleEvents } = await import('../scripts/extension-worker-macos-reload.mjs');
+  const timeout = Object.assign(new Error('osascript timed out'), { killed: true, signal: 'SIGTERM', stderr: '' });
+  const denied = async () => ({ 'com.google.Chrome': -1743, 'com.apple.systemevents': 0 });
+  const fail = async () => { throw timeout; };
+  await assert.rejects(runMacAppleEvents('capture', fail, denied), error =>
+    error.code === 'MACOS_PERMISSION_REQUIRED' && error.details.permission === 'Automation' &&
+    error.details.missingPermissions[0].target === 'Google Chrome' && error.details.dispatched === false);
+  await assert.rejects(runMacAppleEvents('capture', fail, async () => ({ 'com.google.Chrome': 0 })), error => error === timeout);
+  await assert.rejects(runMacAppleEvents('attach', fail, denied), error => error === timeout);
+  const unrelated = Object.assign(new Error('osascript syntax error'), { stderr: 'Syntax error (-2740)' });
+  await assert.rejects(runMacAppleEvents('capture', async () => { throw unrelated; }, denied), error => error === unrelated);
+});
