@@ -55,7 +55,7 @@ async function exercise(binary,withBrowser=false,{configure,verify}={}) {
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
     if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
     else if(withBrowser)await leases(base,deviceKey,rpc,Boolean(binary));
-    await verify?.(rpc, dir);
+    await verify?.(rpc, dir, {base, deviceKey});
     return {health,init,catalog,status,unknown};
   } finally {
     child?.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
@@ -366,4 +366,82 @@ test('native extension receipts survive a daemon change without restarting Chrom
       await run(process.env.BEZ_RUST_BIN,'new-rust-receipt','rust-receipt');
     }
   } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test('browser_extensions reads only the selected live browser profile', async () => {
+  const configure = dir => ({
+    extensionProfiles: [
+      {id: 'bound-profile', browserId: 'read-first'},
+      {id: 'offline-profile', browserId: 'read-offline'},
+      {id: 'local-only-profile'},
+    ].map(profile => ({
+      ...profile, userDataDir: dir, directory: 'Default', expectedHost: hostname(),
+      expectedUid: userInfo().uid, executor: {command: process.execPath, args: []},
+    })),
+  });
+
+  async function verify(rpc, _dir, {base, deviceKey}) {
+    const sockets = [], commands = [];
+    async function connect(browserId, extensionId) {
+      const fixture = {id: extensionId, name: browserId, enabled: true};
+      const ws = new WebSocket(base.replace('http:', 'ws:') + '/bridge');
+      sockets.push(ws);
+      const receive = async () => JSON.parse((await once(ws, 'message', {signal: AbortSignal.timeout(3000)}))[0]);
+      const {nonce} = await receive();
+      const bootId = 'legacy-fixture';
+      const proof = createHmac('sha256', deviceKey).update(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`).digest('hex');
+      // Deliberately omit tabTools, as older extensions do.
+      const welcomed = receive();
+      ws.send(JSON.stringify({type: 'hello', protocol: 1, browserId, bootId, proof}));
+      const welcome = await welcomed;
+      assert.equal(welcome.type, 'welcome');
+      ws.on('message', raw => {
+        const {id, operation, args, type, lease} = JSON.parse(raw);
+        if (type !== 'command') return;
+        commands.push({browserId, operation, args, lease});
+        const result = operation === 'extensions.list' ? [fixture] : fixture;
+        ws.send(JSON.stringify({type: 'result', epoch: welcome.epoch, id, result}));
+      });
+      return fixture;
+    }
+
+    async function read(args) {
+      const reply = await rpc('tools/call', {name: 'browser_extensions', arguments: args});
+      assert.ok(reply.result, JSON.stringify(reply));
+      return reply.result;
+    }
+
+    try {
+      const offline = await read({action: 'list'});
+      assert.equal(offline.isError, true);
+      assert.equal(offline.structuredContent.error.code, 'BROWSER_OFFLINE');
+      const first = await connect('read-first', 'a'.repeat(32));
+      assert.deepEqual((await read({action: 'list'})).structuredContent, {value: [first]});
+
+      const second = await connect('read-second', 'b'.repeat(32));
+      for (const [args, code] of [
+        [{action: 'list'}, 'BROWSER_REQUIRED'],
+        [{action: 'list', profileId: 'bound-profile', browserId: 'read-second'}, 'PROFILE_IDENTITY_MISMATCH'],
+        [{action: 'list', profileId: 'offline-profile'}, 'BROWSER_OFFLINE'],
+        [{action: 'list', profileId: 'local-only-profile'}, 'BROWSER_NOT_BOUND'],
+        [{action: 'get', browserId: 'read-second'}, 'EXTENSION_REQUIRED'],
+      ]) {
+        const rejected = await read(args);
+        assert.equal(rejected.isError, true, JSON.stringify(rejected));
+        assert.equal(rejected.structuredContent.error.code, code);
+      }
+      assert.deepEqual((await read({action: 'list', profileId: 'bound-profile'})).structuredContent, {value: [first]});
+      assert.deepEqual((await read({action: 'get', browserId: 'read-second', extensionId: second.id})).structuredContent, second);
+      assert.deepEqual(commands, [
+        {browserId: 'read-first', operation: 'extensions.list', args: {}, lease: undefined},
+        {browserId: 'read-first', operation: 'extensions.list', args: {}, lease: undefined},
+        {browserId: 'read-second', operation: 'extensions.get', args: {extensionId: second.id}, lease: undefined},
+      ]);
+    } finally {
+      for (const socket of sockets) socket.terminate();
+    }
+  }
+
+  await exercise(undefined, false, {configure, verify});
+  if (process.env.BEZ_RUST_BIN) await exercise(process.env.BEZ_RUST_BIN, false, {configure, verify});
 });

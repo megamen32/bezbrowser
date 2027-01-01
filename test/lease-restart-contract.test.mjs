@@ -42,17 +42,21 @@ async function withBrowser(address, deviceKey, run) {
     const { nonce } = await receive();
     const bootId = 'restart-boot';
     const proof = createHmac('sha256', deviceKey).update(`bezbrowser:v1:${nonce}:${browserId}:${bootId}`).digest('hex');
-    ws.send(JSON.stringify({ type: 'hello', protocol: 1, browserId, bootId, proof }));
-    const { type, epoch } = await receive();
-    assert.equal(type, 'welcome');
+    // On restart, the daemon can send welcome and lease reconciliation in
+    // the same socket read. Listen for commands before sending hello.
+    let epoch;
     ws.on('message', raw => {
       const command = JSON.parse(raw);
+      if (command.type === 'welcome') epoch = command.epoch;
       if (command.type !== 'command') return;
       assert.equal(command.operation, 'tabs.list');
       assert.equal(command.epoch, epoch);
       const result = [{ tabId, windowId: 1, url: 'https://example.org/', title: 'fixture' }];
       ws.send(JSON.stringify({ type: 'result', epoch, id: command.id, result }));
     });
+    const welcomed = receive();
+    ws.send(JSON.stringify({ type: 'hello', protocol: 1, browserId, bootId, proof }));
+    assert.equal((await welcomed).type, 'welcome');
     return await run(epoch);
   } finally {
     if (ws.readyState !== WebSocket.CLOSED) {

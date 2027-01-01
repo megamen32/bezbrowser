@@ -4,6 +4,7 @@ mod protocol;
 mod receipts;
 mod tabs;
 
+mod extension_reads;
 mod extension_worker;
 mod native_extensions;
 use anyhow::{Context, Result, ensure};
@@ -131,6 +132,13 @@ async fn rpc(
     if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
         let outcome = match call {
             Ok(call) => native_extensions::run(call).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
+    if let Some(read) = extension_reads::plan(&app.extension_profiles, &request) {
+        let outcome = match read {
+            Ok(command) => app.bridge.command(command).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
