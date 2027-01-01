@@ -5,6 +5,16 @@ import { createPageScripts } from './page-scripts.js';
 import { tabTools } from './tab-tools.js';
 import { judgeLease } from './lease-judge.js';
 
+export function heartbeatExpired(lastReceived, now) {
+  // Wall time includes laptop sleep. A clock moved backwards invalidates that sample.
+  return now < lastReceived || now - lastReceived > 45000;
+}
+
+export function heartbeatAction(authenticated, lastReceived, now) {
+  if (!authenticated) return 'ignore';
+  return heartbeatExpired(lastReceived, now) ? 'close' : 'ping';
+}
+
 /** Browser-side, outbound-only transport. No Chrome remote-debugging endpoint is used.
  *  One socket per configured bridge URL; every bridge authenticates independently. */
 export function createTransport({
@@ -178,14 +188,15 @@ export function createTransport({
     return normalizeConfig({ ...stored, ...writes });
   }
 
+  function checkHeartbeat(context, checkedAt) {
+    const action = heartbeatAction(isAuthenticated(context), context.lastReceived, checkedAt);
+    if (action === 'close') closeContext(context, 'HEARTBEAT_TIMEOUT', 'Сервер перестал отвечать.');
+    return action;
+  }
+
   function startHeartbeats(context) {
     context.heartbeatTimer = setInterval(() => {
-      if (!isAuthenticated(context)) return;
-      if (now() - context.lastReceived > 45000) {
-        closeContext(context, 'HEARTBEAT_TIMEOUT', 'Сервер перестал отвечать.');
-        return;
-      }
-      send(context, { type: 'ping', id: crypto.randomUUID() });
+      if (checkHeartbeat(context, now()) === 'ping') send(context, { type: 'ping', id: crypto.randomUUID() });
     }, 20000);
   }
 
@@ -368,11 +379,22 @@ export function createTransport({
     configurationWork = configurationWork.catch(() => {}).then(() => applyConfiguration(options));
     return configurationWork;
   }
+  function wake() {
+    const checkedAt = now();
+    for (const context of contexts.values()) checkHeartbeat(context, checkedAt);
+    return reconfigure({ refreshBootstrap: true });
+  }
   async function start() {
     desired = true;
-    await pageScripts.start();
     try { await chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' }); } catch { /* older Chrome */ }
-    await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+    await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 }).catch(() => {
+      console.warn('[bezbrowser] Could not arm the reconnect alarm; socket retries remain active.');
+    });
+    // User-script registration may fail after restart (e.g. unavailable permissions
+    // or an invalid cached registration). It must not strand the whole bridge.
+    await pageScripts.start().catch(() => {
+      console.warn('[bezbrowser] Could not restore cached page scripts; continuing bridge startup.');
+    });
     return reconfigure({ refreshBootstrap: true });
   }
   function reconnect() {
@@ -389,5 +411,5 @@ export function createTransport({
   }
   function dispose() { stop(); connectedListeners.clear(); pageScripts.dispose(); executor.dispose(); }
 
-  return { start, stop, reconfigure, reconnect, ensureConnected, getStatus, emitEvent, onConnected, dispose };
+  return { start, stop, wake, reconfigure, reconnect, ensureConnected, getStatus, emitEvent, onConnected, dispose };
 }

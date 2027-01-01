@@ -55,6 +55,15 @@ jobs:
           node-version: 24
       - run: npm ci --ignore-scripts
       - run: node --test test/macos-swift.test.mjs
+      - name: Verify automatic reconnection in isolated Chrome against the Rust bridge
+        run: |
+          cargo build --manifest-path rust-server/bridge/Cargo.toml --locked --example contract
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/bezbrowser-recovery-browsers"
+          npx --yes --package=playwright@1.58.2 playwright install chromium
+          export BEZBROWSER_CHROME="$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name 'Google Chrome for Testing' | head -n 1)"
+          export RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract"
+          test -x "$BEZBROWSER_CHROME"
+          node --test test/mac-self-recovery-chrome.test.mjs
       - name: Let the test control Chrome on this disposable machine
         run: |
           swift_real=$(xcrun --find swift)
