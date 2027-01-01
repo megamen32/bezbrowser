@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
 
@@ -160,6 +160,8 @@ impl Bridge {
         let Some((info, welcome)) = authenticate(&self.key, &nonce, &hello, &epoch, now()) else {
             return close(&mut socket, "authentication_failed").await;
         };
+        let browser = info["browserId"].as_str().unwrap().to_owned();
+        let boot = info["bootId"].as_str().unwrap().to_owned();
         let (tx, mut rx) = mpsc::channel(256);
         {
             let mut peers = self.peers.lock().unwrap();
@@ -171,6 +173,9 @@ impl Bridge {
             });
         }
         let reason = if send(&mut socket, welcome).await {
+            eprintln!(
+                "[bezbrowser] bridge connected browserId={browser} bootId={boot} epoch={epoch}"
+            );
             self.run(&mut socket, &epoch, &mut rx).await
         } else {
             "disconnected"
@@ -179,6 +184,9 @@ impl Bridge {
             .lock()
             .unwrap()
             .retain(|p| p.info["epoch"] != epoch);
+        eprintln!(
+            "[bezbrowser] bridge disconnected browserId={browser} bootId={boot} epoch={epoch} reason={reason}"
+        );
         close(&mut socket, reason).await;
     }
 
@@ -232,10 +240,8 @@ impl Bridge {
                     }
                     m
                 },
-                _ = heartbeat.tick() => {
-                    if last.elapsed() > Duration::from_secs(55) { return "disconnected"; }
-                    json!({"type":"ping","id":Uuid::new_v4().to_string()})
-                }
+                _ = sleep_until(last + Duration::from_secs(55)) => return "heartbeat_timeout",
+                _ = heartbeat.tick() => json!({"type":"ping","id":Uuid::new_v4().to_string()}),
             };
             if !send(socket, frame).await {
                 return "disconnected";
@@ -270,7 +276,7 @@ async fn read(socket: &mut WebSocket) -> Result<Value, &'static str> {
 }
 async fn close(socket: &mut WebSocket, reason: &'static str) {
     let code = match reason {
-        "disconnected" => return,
+        "disconnected" | "heartbeat_timeout" => return,
         "superseded" => 1012,
         "invalid_json" => 1007,
         _ => 1008,
