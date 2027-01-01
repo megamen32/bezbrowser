@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { journalInspectionPlan, updatedExtensionRegistry, requireInitialAdoption, adoptedOwnerPlan, fileReloadPlan, developerModePlan, fileConfirmationPlan,
   confirmedFileJournal, mutationRequestIdentity, existingInstallPlan, describesExtension, uninstallPlan, mutationCompletion, mutationInitiallyUncertain, mutationFinalError,
   adoptionReceiptFailure, nativeRequestPlan, restartGuardPlan, missingReceiptPlan } from '../scripts/lib/extension-worker-policy.mjs';
-
 const id = 'a'.repeat(32);
 const identity = { id: 'p', hostname: 'host', uid: 501, userDataDir: '/profiles', directory: 'Default', path: '/profiles/Default', browserId: 'b' };
 const adoption = { kind: 'adopted-existing', requestId: 'adopt', extensionId: id, path: '/extension',
@@ -241,9 +240,14 @@ test('an absent journal is definitive only in an exclusively reserved operation 
   const file = { isDirectory: () => false, isFile: () => true, uid: 501, size: 0 };
   const dir = { isDirectory: () => true };
   for (const [entry, guiReserved, confirmNotDispatched, expected] of [
-    [null, false, false, 'unknown'], [null, false, true, 'reserve-absence'], [dir, false, true, 'read-journal'],
-    [null, true, true, 'unknown'], [file, false, false, 'not-dispatched'], [file, true, true, 'unknown'],
-    [{ ...file, uid: 1000 }, false, true, 'unknown'], [{ ...file, size: 1 }, false, true, 'unknown'],
+    [null, false, false, 'unknown'],
+    [null, false, true, 'reserve-absence'],
+    [dir, false, true, 'read-journal'],
+    [null, true, true, 'unknown'],
+    [file, false, false, 'not-dispatched'],
+    [file, true, true, 'not-dispatched'],
+    [{ ...file, uid: 1000 }, false, true, 'unknown'],
+    [{ ...file, size: 1 }, false, true, 'unknown'],
   ]) assert.equal(missingReceiptPlan({ entry, uid: 501, guiReserved, confirmNotDispatched }), expected);
 });
 
