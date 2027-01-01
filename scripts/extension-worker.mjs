@@ -423,24 +423,52 @@ async function observeRegistration(binding, extensionId, directory) {
       ...(entry ? { observed: { path: entry.path, version: entry.version, enabled: entry.enabled } } : {}) });
 }
 
-async function observeRemoval(binding, extensionId) {
-  for (const deadline = Date.now() + 25_000; Date.now() < deadline; await delay(300))
-    if (!(await readNativeExtensions(binding)).some(value => value.extensionId === extensionId)) return { nativeRegistration: 'absent' };
-  throw fail('NATIVE_UNINSTALL_NOT_OBSERVED', 'Chrome confirmed the removal, but the profile still holds this extension.',
+async function observeStoreRegistration(binding, extensionId) {
+  const { storeRegistration } = await import('./lib/extension-macos-ui-policy.mjs');
+  for (const deadline = Date.now() + 25_000; Date.now() < deadline; await delay(300)) {
+    const registration = storeRegistration(await readNativeExtensions(binding), extensionId);
+    if (registration) return registration;
+  }
+  throw fail('NATIVE_REGISTRATION_NOT_OBSERVED', 'Chrome closed the Add extension dialog, but the profile does not hold this extension.',
     { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true, extensionId });
 }
 
-async function installOnLinuxDesktop(binding, prepared, beforeInstall, previousPath) {
-  const { withLinuxExtensionInstall, nativeLinuxApi } = await import('./extension-worker-linux-ui.mjs');
+async function observeRemoval(binding, extensionId) {
+  for (const deadline = Date.now() + 25_000; Date.now() < deadline; await delay(300))
+    if (!(await readNativeExtensions(binding)).some(value => value.extensionId === extensionId)) return { nativeRegistration: 'absent' };
+  throw fail('NATIVE_UNINSTALL_NOT_OBSERVED', 'The profile still holds this extension after the removal step.',
+    { dispatched: true, outcomeUnknown: false, actionMayHaveOccurred: true, extensionId });
+}
+
+async function linuxDesktop(binding) {
+  const ui = await import('./extension-worker-linux-ui.mjs');
   const { linuxUiSupport } = await import('./lib/extension-linux-ui-policy.mjs');
-  const api = { ...nativeLinuxApi, processes: async () => (await currentProcesses(binding)).processes,
+  const api = { ...ui.nativeLinuxApi, processes: async () => (await currentProcesses(binding)).processes,
     support: async () => linuxUiSupport({ platform: process.platform, family: binding.browser.family,
-      display: process.env.DISPLAY, tools: await nativeLinuxApi.desktop().tools() }) };
-  return withLinuxExtensionInstall({ extensionId: prepared.extensionId, directory: prepared.directory, previousPath, executable: binding.executable,
-    profileName: await profileDisplayName(binding), launch: ['--user-data-dir=' + binding.userDataDir, '--profile-directory=' + binding.identity.directory, '--new-window', ...binding.launchArgs, 'about:blank'],
-    developerMode: await readDeveloperMode(binding), beforeInstall,
+      display: process.env.DISPLAY, tools: await ui.nativeLinuxApi.desktop().tools() }) };
+  const window = { executable: binding.executable, profileName: await profileDisplayName(binding),
+    launch: ['--user-data-dir=' + binding.userDataDir, '--profile-directory=' + binding.identity.directory, '--new-window', ...binding.launchArgs] };
+  return { ...ui, api, window };
+}
+
+async function installOnLinuxDesktop(binding, prepared, beforeInstall, previousPath) {
+  const { withLinuxExtensionInstall, api, window } = await linuxDesktop(binding);
+  return withLinuxExtensionInstall({ ...window, launch: [...window.launch, 'about:blank'], extensionId: prepared.extensionId,
+    directory: prepared.directory, previousPath, developerMode: await readDeveloperMode(binding), beforeInstall,
     readEntry: async extensionId => (await readNativeExtensions(binding)).find(entry => entry.extensionId === extensionId),
     readDeveloperMode: () => readDeveloperMode(binding) }, api);
+}
+
+async function removeOnLinuxDesktop(binding, extensionId, beforeRemove) {
+  const { withLinuxExtensionRemoval, api, window } = await linuxDesktop(binding);
+  return withLinuxExtensionRemoval({ ...window, extensionId, beforeRemove, verifyRemoval: () => observeRemoval(binding, extensionId) }, api);
+}
+
+async function removeOnMacDesktop(binding, extensionId, beforeRemove, journal, save) {
+  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionRemoval } = await import('./extension-worker-macos-reload.mjs');
+  await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility();
+  if (!(await currentProcesses(binding)).processes.length) await connectProfile(binding, journal, save);
+  return withMacExtensionRemoval(binding, extensionId, beforeRemove);
 }
 
 async function verifyRunning(binding, journal, save) {
@@ -734,7 +762,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
     'Fast install currently requires a running macOS or Linux Google Chrome profile.');
-  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
+  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall, withMacStoreInstall } = await import('./extension-worker-macos-reload.mjs');
   if (mac) { await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility(); }
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
@@ -761,10 +789,10 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (parsed.kind === 'store') {
     assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only.');
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
-    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
+    const install = await withMacStoreInstall(binding, { extensionId: parsed.extensionId, extensionName, url, beforeInstall },
+      () => observeStoreRegistration(binding, parsed.extensionId));
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
-      extensionId: parsed.extensionId, enabled: true, installed: true, persistent: true,
-      installType: 'normal', ui, journalPath: locations.journalPath };
+      extensionId: parsed.extensionId, ...install, journalPath: locations.journalPath };
   }
   journal.phase = 'preparing-source'; await save();
   const prepared = await prepare(request, binding, path.join(locations.operation, 'packages'), signal);
@@ -797,19 +825,18 @@ async function forgetExtension(locations, extensionId) {
   await writeJson(locations.registryPath, registry);
 }
 
-async function uninstallFast(request, binding, locations, journal, save, previous) {
+async function uninstallFast(request, binding, locations, journal, save, previous, route) {
   const result = { action: request.action, requestId: request.requestId, profile: binding.identity,
     extensionId: request.extensionId, enabled: false, installed: false, uninstalled: true, journalPath: locations.journalPath };
   if (!previous) {
     await forgetExtension(locations, request.extensionId);
     return { ...result, idempotentNoop: true };
   }
-  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionRemoval } = await import('./extension-worker-macos-reload.mjs');
-  await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility();
   journal.extensionId = request.extensionId; journal.previous = previous; journal.phase = 'opening-extension-ui'; await save();
-  if (!(await currentProcesses(binding)).processes.length) await connectProfile(binding, journal, save);
-  const ui = await withMacExtensionRemoval(binding, request.extensionId, async () => { journal.phase = 'uninstalling'; await save(); });
-  Object.assign(ui, await observeRemoval(binding, request.extensionId));
+  const beforeRemove = async () => { journal.phase = 'uninstalling-extension'; await save(); };
+  const ui = route === 'linux-ui' ? await removeOnLinuxDesktop(binding, request.extensionId, beforeRemove)
+    : { ...await removeOnMacDesktop(binding, request.extensionId, beforeRemove, journal, save),
+      ...await observeRemoval(binding, request.extensionId) };
   await forgetExtension(locations, request.extensionId);
   return { ...result, version: previous.version, previousInstallType: previous.installType, ui };
 }
@@ -828,7 +855,7 @@ async function performMutation(request, binding, locations, journal, save, signa
   if (request.action === 'uninstall') {
     const plan = uninstallPlan({ platform: process.platform, family: binding.browser.family, request, installed: Boolean(previous) });
     if (plan.action === 'stop') throw fail(plan.code, plan.message, { extensionId: request.extensionId, next_action: plan.next_action, dispatched: false });
-    if (plan.action !== 'restart') return uninstallFast(request, binding, locations, journal, save, previous);
+    if (plan.action !== 'restart') return uninstallFast(request, binding, locations, journal, save, previous, plan.action);
   }
   if (request.action === 'bootstrap') {
     assert(previous, 'EXTENSION_NOT_INSTALLED', 'The extension is not registered in this physical browser profile.');
@@ -1100,7 +1127,7 @@ async function mutate(request, binding, signal) {
     error = mutationFinalError(error, journal);
     journal.status = uncertain ? 'unknown' : 'failed'; journal.finishedAt = now();
     journal.error = errorResult(error); journal.error.details = { ...journal.error.details, journalPath: locations.journalPath,
-      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.adoptionWriteStarted === true || journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension'].includes(journal.phase) } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
+      requestId: request.requestId, phase: journal.phase, ...(uncertain ? { outcomeUnknown: true, actionMayHaveOccurred: journal.adoptionWriteStarted === true || journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) || ['reloading-extension', 'installing-extension', 'uninstalling-extension'].includes(journal.phase) } : {}), ...(journal.recovery ? { recovery: journal.recovery } : {}) };
     try { await save(); }
     catch (receiptError) {
       // A persisted adoption intent remains uncertain after a failed final save.

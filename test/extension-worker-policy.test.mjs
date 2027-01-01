@@ -21,7 +21,7 @@ test('native journal only inspects an owner for nonterminal work and retains unc
   }
   assert.equal(journalInspectionPlan({ status: 'running' }).action, 'inspect_owner');
   assert.equal(journalInspectionPlan({ status: 'running' }, true).journal.status, 'running');
-  for (const [phase, uncertain] of [['preparing', false], ['adopting-existing', true], ['reloading-extension', true]]) {
+  for (const [phase, uncertain] of [['preparing', false], ['adopting-existing', true], ['reloading-extension', true], ['uninstalling-extension', true]]) {
     const result = journalInspectionPlan({ status: 'running', phase }, false).journal;
     assert.equal(result.status, 'unknown'); assert.equal(result.error.details.actionMayHaveOccurred, uncertain);
   }
@@ -226,9 +226,12 @@ test('confirmRestart binds the durable mutation identity', () => {
 
 test('a removal never turns into a restart by itself', () => {
   const plan = change => uninstallPlan({ platform: 'darwin', family: 'chrome', request: {}, installed: true, ...change }).action;
-  assert.equal(plan(), 'ui');
-  assert.equal(plan({ request: { lifecycle: 'ui' } }), 'ui');
-  for (const other of [{ platform: 'linux' }, { platform: 'win32' }, { family: 'chromium' }]) {
+  assert.equal(plan(), 'mac-ui');
+  assert.equal(plan({ request: { lifecycle: 'ui' } }), 'mac-ui');
+  assert.equal(plan({ platform: 'linux' }), 'linux-ui');
+  assert.equal(plan({ platform: 'linux', installed: false }), 'absent');
+  assert.equal(plan({ platform: 'linux', request: { lifecycle: 'restart' } }), 'restart');
+  for (const other of [{ platform: 'win32' }, { family: 'chromium' }]) {
     assert.equal(plan(other), 'stop');
     assert.equal(plan({ ...other, installed: false }), 'absent');
     assert.equal(plan({ ...other, request: { lifecycle: 'restart' } }), 'restart');

@@ -55,7 +55,7 @@ async function exercise(binary,withBrowser=false,{configure,verify}={}) {
     const unknown=await rpc('tools/call',{name:'unknown_tool',arguments:{}});assert.ok(unknown.error||unknown.result.isError);
     if(withBrowser==='chrome')await chrome(base,deviceKey,rpc,dir,Boolean(binary));
     else if(withBrowser)await leases(base,deviceKey,rpc,Boolean(binary));
-    await verify?.(rpc);
+    await verify?.(rpc, dir);
     return {health,init,catalog,status,unknown};
   } finally {
     child?.kill();try{await closed;}finally{await rm(dir,{recursive:true,force:true});}
@@ -227,7 +227,7 @@ test('real Chrome: advisory leases preserve the tab and typed state',{skip:!proc
   if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,'chrome');
 });
 
-test('native profile probe uses the existing one-shot extension worker',async()=>{
+test('native profile list discovers live profiles and probe uses the existing one-shot worker',async()=>{
   const extensionId='a'.repeat(32);
   const configure=async(dir)=>{
     const userDataDir=join(dir,'browser-data'),directory='Default';
@@ -244,7 +244,33 @@ test('native profile probe uses the existing one-shot extension worker',async()=
     };
     return {extensionProfiles:[profile,{...profile,id:'unbound',browserId:'unbound-browser',expectedHost:hostname()+'-wrong'}]};
   };
-  const verify=async(rpc)=>{
+  const verify=async(rpc,dir)=>{
+    const userDataDir=join(dir,'browser-data'), localState=join(userDataDir,'Local State');
+    const list=async(args={})=>{
+      const reply=await rpc('tools/call',{name:'browser_profiles',arguments:args});
+      assert.ok(reply.result?.structuredContent?.profiles,JSON.stringify(reply));
+      return reply.result.structuredContent;
+    };
+    const configured={
+      profileId:'fixture',nativeId:'physical-fixture',browserId:'fixture-browser',
+      host:hostname(),uid:userInfo().uid,browser:'chrome',userDataDir,directory:'Default',
+      nativeExecutorConfigured:true,browserConnected:false,restartScope:'browser',
+      fileUpdateScope:'extension',lifecycle:'ordinary',
+    };
+    const base={profiles:[configured,{...configured,profileId:'unbound',browserId:'unbound-browser',
+      host:hostname()+'-wrong'}],browsersWithoutNativeExecutor:[],localServerRequired:false};
+    assert.deepEqual(await list({action:'list'}),base);
+    await writeFile(localState,JSON.stringify({profile:{info_cache:{
+      Default:{name:'Configured'},'Profile 1':{name:'New profile'},
+    }}}));
+    assert.deepEqual(await list(),{...base,profiles:[...base.profiles,{
+      profileId:'Profile 1',directory:'Profile 1',userDataDir,name:'New profile',
+      browserConnected:false,nativeExecutorConfigured:false,restartScope:'browser',
+      fileUpdateScope:'extension',discovered:true,
+    }]});
+    await writeFile(localState,'not JSON');
+    assert.deepEqual(await list({action:'list'}),base);
+
     const probe=async(args)=>{
       const reply=await rpc('tools/call',{name:'browser_profiles',arguments:{action:'probe',...args}});
       assert.ok(reply.result?.structuredContent,JSON.stringify(reply));

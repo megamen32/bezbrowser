@@ -210,6 +210,22 @@ test('own finalization uses the durable reload checkpoint and confirms only a ve
     assert.throws(() => policy.validateNativeConfirmation(receipt, staged, ownId), error => error.code === 'OUTCOME_UNKNOWN' && error.details.outcomeUnknown);
 });
 
+test('confirmed external self reload is not duplicated', () => {
+  const confirmed = { native: { ...native, reloadEvidence: { method: 'chrome-success-notification' } }, verification: { live: 'pending' } };
+  assert.equal(policy.shouldStartOwnReload(true, confirmed, true, ownId), false);
+  assert.deepEqual(policy.ownCompletionPlan(confirmed, ownId), { action: 'complete', confirm: false, cleanup: false });
+});
+
+test('restored native holds prefer the dispatched scope over receipt metadata', () => {
+  for (const [command, expected] of [
+    [{ fileScope: ['Default'] }, ['Default']],
+    [{ fileScope: ['Default'], result: { fileScope: ['Default', 'Profile 1'] } }, ['Default']],
+    [{ result: { fileScope: ['Profile 1'] } }, ['Profile 1']],
+    [{ result: { native: { fileScope: ['Default'] } } }, ['Default']],
+    [{ result: { native: {} } }, undefined],
+  ]) assert.deepEqual(policy.holdFileScope(command), expected);
+});
+
 test('accepted own errors and fleet completeness retain unknown gates until runtime proof', () => {
   const error = { code: 'PACKAGE_CHANGED' }, partial = { native: staged };
   const unknown = policy.acceptedOwnError(partial, error, false, ownId);
@@ -243,6 +259,8 @@ test('only explicit matching no-dispatch evidence can close an outstanding nativ
     [{ ...prior, status: 'completed' }, proof, false, 'ignore'],
     [{ ...prior, operation: 'extensions.native.disable' }, proof, false, 'ignore'],
     [{ ...prior, result: {} }, proof, false, 'ignore'],
+    [{ ...prior, result: { fileScope: ['Default'] } }, proof, false, 'close'],
+    [{ ...prior, result: { native: { action: 'install' }, fileScope: ['Default'] } }, proof, false, 'ignore'],
     [undefined, proof, false, 'ignore'],
   ]) assert.equal(policy.missingNativeStatusPlan(command, observed, 'worker-id', live), expected);
 });
