@@ -56,3 +56,34 @@ export function appleEventsFailure({ stderr = '', program }) {
   const { code, message, details } = permissionRequired(permission, program);
   return Object.assign(new Error(message), { code, details });
 }
+
+// The non-prompting Apple Event Manager probe returns known OSStatus values.
+// Not-running and all other failures are unknown, not missing permissions.
+const automationTargets = [['com.google.Chrome', 'Google Chrome'], ['com.apple.systemevents', 'System Events']];
+export function permissionPreflightFailure({ accessibility, automation, program }) {
+  const missingPermissions = [];
+  if (accessibility === false) missingPermissions.push({ permission: 'Accessibility' });
+  for (const [bundleId, target] of automationTargets) {
+    if ([-1743, -1744].includes(automation?.[bundleId])) missingPermissions.push({ permission: 'Automation', target });
+  }
+  if (!missingPermissions.length) return undefined;
+  const { code, message, details: receipt } = permissionRequired(missingPermissions[0].permission, program);
+  const names = missingPermissions.map(({ permission, target }) => target ? `${permission} (${target})` : permission);
+  return Object.assign(new Error(missingPermissions.length === 1 && !missingPermissions[0].target ? message
+    : `macOS has not granted ${names.join(', ')} to the program BezBrowser runs on: ${program}. `
+      + 'Review System Settings > Privacy & Security > Accessibility or Automation as applicable. If macOS shows a first-use consent prompt, approve it there, then repeat. No extension was changed.'),
+  { code, details: { ...receipt, missingPermissions } });
+}
+
+// A later gesture/attachment timeout may have dispatched an effect. Only an
+// empty first capture timeout qualifies for a read-only permission recheck.
+export const capturePermissionRecheck = (action, error) => action === 'capture'
+  && error?.killed === true && error.signal === 'SIGTERM' && !String(error.stderr ?? '').trim();
+
+// Never trap a first-use account whose Automation switch does not yet exist:
+// the existing read-only capture is allowed to request ordinary OS consent
+// when no already-denied permission was observed.
+export const selectAutomationObservation = (rechecked, preflight) => rechecked ?? preflight;
+
+export const mustRefuseBeforeCapture = ({ accessibility, automation }) => accessibility === false
+  || automationTargets.some(([bundleId]) => automation?.[bundleId] === -1743);
