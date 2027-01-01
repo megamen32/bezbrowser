@@ -52,6 +52,14 @@ export function removalStepFailure(stderr = '') {
 
 export const removalNeedsProfileCheck = failure => !failure || failure.details?.dispatched === true;
 
+export function removalVerificationFailure(stepError, profileError) {
+  if (profileError.code === 'NATIVE_UNINSTALL_NOT_OBSERVED') return profileError;
+  return stepError ?? Object.assign(new Error('Chrome handled Remove, but its profile could not be read.'), {
+    code: 'OPERATION_OUTCOME_UNKNOWN', details: { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true,
+      profileVerificationError: profileError.code ?? profileError.name },
+  });
+}
+
 // A Web Search title means the address bar received other characters, for example from a non-Latin layout.
 export function pageVerdict({ title, previous, profileName }) {
   if (!title || previous.includes(title)) return { action: 'wait' };

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { EXTENSIONS_URL, FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, focusVerdict, ownedWindow,
-  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalWindow } from './lib/extension-linux-ui-policy.mjs';
+  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalVerificationFailure, removalWindow } from './lib/extension-linux-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const step = fileURLToPath(new URL('./linux-extension-remove.py', import.meta.url));
@@ -210,6 +210,7 @@ export async function withLinuxExtensionRemoval({ extensionId, executable, launc
   if (!removalNeedsProfileCheck(failure)) throw failure;
   // The dialog can disappear before our first confirmation attempt. Only the bound profile
   // tells us whether a dispatched removal actually finished.
-  return { method: LINUX_UI_METHOD, uninstallScope: 'extension', ...await verifyRemoval(),
+  const registration = await verifyRemoval().catch(error => { throw removalVerificationFailure(failure, error); });
+  return { method: LINUX_UI_METHOD, uninstallScope: 'extension', ...registration,
     ...(uiCleanupWarning ? { uiCleanupWarning } : {}) };
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
-  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalWindow } from '../scripts/lib/extension-linux-ui-policy.mjs';
+  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalVerificationFailure, removalWindow } from '../scripts/lib/extension-linux-ui-policy.mjs';
 import { withLinuxExtensionInstall, withLinuxExtensionRemoval } from '../scripts/extension-worker-linux-ui.mjs';
 
 const linux = { platform: 'linux', family: 'chrome', display: ':0', tools: { xdotool: true, xprop: true } };
@@ -67,6 +67,19 @@ test('a removal failure needs profile reconciliation starting at the page press'
   assert.equal(removalNeedsProfileCheck(new Error('Before page press')), false);
 });
 
+test('a failed removal profile read is uncertain, not proof the extension was retained', () => {
+  const missing = { code: 'NATIVE_UNINSTALL_NOT_OBSERVED' };
+  const dispatched = { code: 'OPERATION_OUTCOME_UNKNOWN' };
+  assert.equal(removalVerificationFailure(dispatched, missing), missing);
+  assert.equal(removalVerificationFailure(undefined, missing), missing);
+  for (const [profileError, cause] of [[new SyntaxError(), 'SyntaxError'], [{ code: 'EIO' }, 'EIO']]) {
+    assert.equal(removalVerificationFailure(dispatched, profileError), dispatched);
+    const error = removalVerificationFailure(undefined, profileError);
+    assert.equal(error.code, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.deepEqual(error.details, { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true, profileVerificationError: cause });
+  }
+});
+
 test('removal uses only its marked window and verifies the profile after a page press', async () => {
   const marker = 'BezBrowser removal nonce-one';
   const details = 'chrome://extensions/?id=' + 'a'.repeat(32);
@@ -79,6 +92,8 @@ test('removal uses only its marked window and verifies the profile after a page 
     { verify: true },
     { stepError: noConfirm, verify: true },
     { stepError: noConfirm, profileError: stillRegistered, expectedError: stillRegistered.code, verify: true },
+    { stepError: noConfirm, profileError: new SyntaxError(), expectedError: noConfirm.code, verify: true },
+    { profileError: new SyntaxError(), expectedError: noConfirm.code, verify: true },
     { stepError: unsupported, expectedError: unsupported.code },
     { ownedTitle: 'Extensions - Google Chrome', expectedError: 'OWNED_WINDOW_NOT_IDENTIFIED' },
   ]) {
