@@ -227,7 +227,7 @@ mod tests {
         let tools = json!([{"name":"browser_evaluate"},{"name":"browser_status"}]);
         let peers = [json!({"browserId":"a","tabTools":["browser_evaluate"]})];
         for (name, browser, modern, want) in [
-            ("browser_evaluate", "a", false, Ok(1000)),
+            ("browser_evaluate", "a", false, Ok(Some(1000))),
             ("browser_evaluate", "a", true, Err(-32602)),
             ("browser_evaluate", "b", false, Err(-32601)),
             ("browser_status", "a", false, Err(-32601)),
