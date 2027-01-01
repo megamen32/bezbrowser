@@ -16,6 +16,16 @@ export function storeRegistration(entries, extensionId) {
 
 const details = (dispatched, outcomeUnknown = dispatched) => ({ dispatched, outcomeUnknown, actionMayHaveOccurred: dispatched });
 
+// A welcome tab can take focus immediately after Chrome installs the extension.
+export const storeNeedsProfileCheck = stepError => !stepError || stepError.details?.dispatched === true;
+
+export function storeVerificationFailure(stepError, profileError, extensionId) {
+  if (!stepError && profileError.code === 'NATIVE_REGISTRATION_NOT_OBSERVED') return profileError;
+  const message = stepError?.message ?? 'Chrome accepted the Store confirmation, but its profile could not be read.';
+  return Object.assign(new Error(message), { code: 'OPERATION_OUTCOME_UNKNOWN',
+    details: { ...stepError?.details, ...details(true), extensionId, profileVerificationError: profileError.code ?? profileError.name } });
+}
+
 // Names the exact program and switch: an agent can then turn it on, and the owner sees what it is for.
 export function permissionRequired(permission, program) {
   return { ok: false, code: 'MACOS_PERMISSION_REQUIRED',

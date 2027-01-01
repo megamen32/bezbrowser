@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appleEventsFailure, nativeStepOutcome, stepSucceeded, storeRegistration } from '../scripts/lib/extension-macos-ui-policy.mjs';
+import { appleEventsFailure, nativeStepOutcome, stepSucceeded, storeNeedsProfileCheck, storeRegistration, storeVerificationFailure } from '../scripts/lib/extension-macos-ui-policy.mjs';
 
 const program = '/opt/bezbrowser/runtimes/node/bin/node';
 const outcome = (mode, receipt, stderr) => nativeStepOutcome({ mode, stdout: receipt && JSON.stringify(receipt), stderr, program });
@@ -51,5 +51,29 @@ test('a store dialog receipt does not count as a profile registration', () => {
   for (const [entries, expected] of [[[], undefined], [[other], undefined],
     [[other, entry], { ...fields, installed: true }]]) {
     assert.deepEqual(storeRegistration(entries, extensionId), expected);
+  }
+});
+
+test('the Store profile is checked after confirmation or possible dispatch, never after a pre-press failure', () => {
+  for (const [error, check] of [[undefined, true], [{ details: { dispatched: true } }, true],
+    [{ details: { dispatched: false } }, false], [new Error('Navigation failed'), false]]) {
+    assert.equal(storeNeedsProfileCheck(error), check);
+  }
+});
+
+test('Store verification distinguishes a missing registration from an unreadable or uncertain profile', () => {
+  const unknown = outcome('store', { status: 'unknown', dispatched: true, reason: 'Chrome lost focus.' });
+  const missing = { code: 'NATIVE_REGISTRATION_NOT_OBSERVED' };
+  const id = 'a'.repeat(32);
+  assert.equal(storeVerificationFailure(undefined, missing, id), missing);
+  for (const [stepError, profileError, cause] of [
+    [unknown, missing, missing.code], [unknown, new SyntaxError(), 'SyntaxError'],
+    [undefined, { code: 'EIO' }, 'EIO'],
+  ]) {
+    const error = storeVerificationFailure(stepError, profileError, id);
+    assert.equal(error.code, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.deepEqual(error.details, { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true,
+      extensionId: id, profileVerificationError: cause });
+    if (stepError) assert.equal(error.message, stepError.message);
   }
 });

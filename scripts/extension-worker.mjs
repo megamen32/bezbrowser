@@ -762,7 +762,7 @@ async function installFast(request, binding, locations, journal, save, previous,
   const mac = process.platform === 'darwin', linux = process.platform === 'linux';
   assert((mac || linux) && binding.browser.family === 'chrome', 'FAST_INSTALL_UNAVAILABLE',
     'Fast install currently requires a running macOS or Linux Google Chrome profile.');
-  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall } = await import('./extension-worker-macos-reload.mjs');
+  const { checkMacConsoleSession, checkMacAccessibility, withMacExtensionInstall, withMacStoreInstall } = await import('./extension-worker-macos-reload.mjs');
   if (mac) { await checkMacConsoleSession(binding.identity.uid); await checkMacAccessibility(); }
   const beforeInstall = async () => {
     journal.phase = 'installing-extension';
@@ -789,11 +789,10 @@ async function installFast(request, binding, locations, journal, save, previous,
   if (parsed.kind === 'store') {
     assert(mac, 'FAST_INSTALL_UNAVAILABLE', 'Chrome Web Store installs through the UI are available on macOS only.');
     const url = /^https?:/i.test(parsed.value) ? parsed.value : `https://chromewebstore.google.com/detail/${parsed.extensionId}`;
-    const ui = await withMacExtensionInstall(binding, { extensionId: parsed.extensionId, extensionName, url, mode: 'store', beforeInstall });
-    const { preferenceStore, ...registration } = await observeStoreRegistration(binding, parsed.extensionId);
+    const install = await withMacStoreInstall(binding, { extensionId: parsed.extensionId, extensionName, url, beforeInstall },
+      () => observeStoreRegistration(binding, parsed.extensionId));
     return { action: request.action, requestId: request.requestId, profile: binding.identity,
-      extensionId: parsed.extensionId, ...registration,
-      ui: { ...ui, nativeRegistration: 'observed', preferenceStore }, journalPath: locations.journalPath };
+      extensionId: parsed.extensionId, ...install, journalPath: locations.journalPath };
   }
   journal.phase = 'preparing-source'; await save();
   const prepared = await prepare(request, binding, path.join(locations.operation, 'packages'), signal);
