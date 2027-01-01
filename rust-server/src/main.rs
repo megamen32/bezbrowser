@@ -2,6 +2,8 @@ mod catalog;
 mod lease_store;
 mod protocol;
 mod receipts;
+mod stdio;
+mod stdio_wire;
 mod tabs;
 mod task_policy;
 mod task_runtime;
@@ -10,18 +12,18 @@ mod task_store;
 mod extension_reads;
 mod extension_worker;
 mod native_extensions;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::{
+    Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use subtle::ConstantTimeEq;
 
@@ -162,7 +164,6 @@ async fn rpc(
         .get("x-bezbrowser-client-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("default");
-    let (mut catalog, peers) = catalog::for_peers(&app.catalog, app.bridge.list().await);
     if !modern && request["method"] == "tools/list" {
         task_runtime::advertise(&mut catalog, &peers);
     }
@@ -184,19 +185,56 @@ fn rpc_response(
         None => Response::builder().status(202).body(Body::empty()).unwrap(),
     }
 }
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    ensure!(
-        args.len() == 3 && args[0] == "serve" && args[1] == "--config",
-        "expected serve --config PATH"
-    );
-    let file = fs::File::open(&args[2])?;
+fn open_config(path: &std::path::Path) -> Result<fs::File> {
+    let file = fs::File::open(path)?;
     ensure!(
         file.metadata()?.permissions().mode() & 0o077 == 0,
         "config must be private"
     );
-    let config: Config = serde_json::from_reader(file).context("invalid config")?;
+    Ok(file)
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    use std::{env, path::Path};
+    let args: Vec<_> = env::args().skip(1).collect();
+    if args.first().is_some_and(|command| command == "serve") {
+        ensure!(
+            args.len() == 3 && args[1] == "--config",
+            "expected serve --config PATH"
+        );
+        return serve(Path::new(&args[2])).await;
+    }
+
+    let args = stdio_wire::args(&args)?;
+    let path = stdio_wire::config_path(
+        args.config,
+        env::var_os("BEZBROWSER_CONFIG").as_deref(),
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+    .context("no configuration path; set --config")?;
+    let config: stdio_wire::Config =
+        serde_json::from_reader(open_config(&path)?).context("invalid config")?;
+    let endpoint = config.endpoint(args.url)?;
+    let client = args
+        .client_id
+        .map(str::to_owned)
+        .unwrap_or_else(new_client_id);
+    let session = env::var("CODEX_THREAD_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(new_client_id);
+    stdio::run(endpoint, config.bearer_token, client, session).await
+}
+
+fn new_client_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn serve(config_path: &std::path::Path) -> Result<()> {
+    let config: Config =
+        serde_json::from_reader(open_config(config_path)?).context("invalid config")?;
     config.validate()?;
     let socket = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
     let port = socket.local_addr()?.port();

@@ -1,10 +1,9 @@
 use crate::{
-    protocol, tabs,
+    App, protocol, tabs,
     task_policy::{self as policy, Command},
-    App,
 };
 use axum::http::HeaderMap;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -48,7 +47,7 @@ async fn execute(
     client: &str,
     owner: String,
     request: &Value,
-    catalog: Value,
+    _catalog: Value,
     peers: Vec<Value>,
 ) -> Outcome {
     match command {

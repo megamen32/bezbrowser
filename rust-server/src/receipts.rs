@@ -1,7 +1,7 @@
 use bezbrowser_bridge::Bridge;
-use ring::digest::{digest, SHA256};
-use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use ring::digest::{SHA256, digest};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::Mutex};
 
 type Outcome = Result<Value, Value>;

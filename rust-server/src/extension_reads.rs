@@ -1,6 +1,6 @@
 //! Read installed extensions through the live bridge, never the native worker.
 use crate::extension_worker::Profile;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub fn plan(profiles: &[Profile], request: &Value) -> Option<Result<Value, Value>> {
     if request["jsonrpc"] != "2.0"

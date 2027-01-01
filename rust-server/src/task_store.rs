@@ -1,7 +1,7 @@
 //! SQLite and wake-ups are the task runtime's effect adapters.
-use crate::task_policy::{error, interrupted, page, relate, PAGE_SIZE};
-use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde_json::{json, Value};
+use crate::task_policy::{PAGE_SIZE, error, interrupted, page, relate};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,

@@ -1,7 +1,7 @@
 use crate::tabs::Lease;
-use anyhow::{ensure, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde_json::{json, Value};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},

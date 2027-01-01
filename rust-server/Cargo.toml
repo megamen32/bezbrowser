@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 rusqlite = {version="0.37",features=["bundled"]}
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ring = "0.17"
 base64 = "0.22"
 bezbrowser-bridge = { path = "bridge" }

@@ -1,6 +1,6 @@
 //! Decisions for the 2025 MCP task wire format; no transport or storage.
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use serde_json::{json, Value};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
 
 const DAY_MS: u64 = 86_400_000;
 pub const RELATED: &str = "io.modelcontextprotocol/related-task";
