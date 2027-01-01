@@ -179,6 +179,44 @@ pub fn owner(client: Option<&str>) -> Result<String, Value> {
     }
 }
 
+/// Retry only an unsuccessful persistence operation, never an external action.
+pub fn retry_storage(failures: u32, elapsed_ms: u64, closing: bool) -> bool {
+    failures < 20 && elapsed_ms < 10_000 && !closing
+}
+
+pub fn storage_interrupted(dispatched: bool) -> Value {
+    let (message, code) = if dispatched {
+        (
+            "Task receipt could not be persisted; the browser action may have occurred. Inspect state before retrying.",
+            "OUTCOME_UNKNOWN",
+        )
+    } else {
+        (
+            "Task state could not be persisted before browser execution.",
+            "TASK_STATE_UNAVAILABLE",
+        )
+    };
+    json!({"code":-32603,"message":message,"data":{"code":code,"actionMayHaveOccurred":dispatched}})
+}
+
+#[test]
+fn storage_retry_is_bounded_and_stops_at_shutdown() {
+    for (failures, elapsed, closing, expected) in [
+        (1, 0, false, true),
+        (19, 9_999, false, true),
+        (20, 0, false, false),
+        (1, 10_000, false, false),
+        (1, 0, true, false),
+    ] {
+        assert_eq!(retry_storage(failures, elapsed, closing), expected);
+    }
+    assert_eq!(
+        storage_interrupted(false)["data"]["actionMayHaveOccurred"],
+        false
+    );
+    assert_eq!(storage_interrupted(true)["data"]["code"], "OUTCOME_UNKNOWN");
+}
+
 pub fn interrupted(dispatched: bool) -> Value {
     let (message, code) = if dispatched {
         (

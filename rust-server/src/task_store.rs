@@ -1,8 +1,9 @@
 //! SQLite and wake-ups are the task runtime's effect adapters.
-use crate::task_policy::{PAGE_SIZE, error, interrupted, page, relate};
+use crate::task_policy::{PAGE_SIZE, error, interrupted, page, relate, storage_interrupted};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -16,6 +17,10 @@ type Outcome = Result<Value, Value>;
 pub struct Store {
     db: Mutex<Connection>,
     changed: watch::Sender<bool>,
+    // When the disk cannot take a final write after bounded retries, expose
+    // the failure to this exact task's owner until restart/expiry. A restart
+    // still uses the durable queued/dispatched recovery rule.
+    failures: Mutex<BTreeMap<(String, String), (Option<i64>, Value)>>,
     _state_lock: File,
 }
 
@@ -142,12 +147,61 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             changed,
+            failures: Mutex::new(BTreeMap::new()),
             _state_lock: state_lock,
         })
     }
 
     pub fn close_waiters(&self) {
         self.changed.send_replace(true);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        *self.changed.borrow()
+    }
+
+    pub fn record_storage_failure(
+        &self,
+        id: &str,
+        owner: &str,
+        ttl: Option<u64>,
+        dispatched: bool,
+    ) {
+        let now = now_ms();
+        let failure = storage_interrupted(dispatched);
+        // Prefer a durable terminal receipt when that transition is writable.
+        // If even the failure cannot be stored, expose it in this process.
+        let persisted = self.db.lock().unwrap().execute(
+            "UPDATE task SET status='failed', outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status IN ('queued','dispatched')",
+            params![failure.to_string(), now, id, owner],
+        ).map_err(storage_error);
+        if persisted.is_ok() {
+            self.changed.send_modify(|_| {});
+            return;
+        }
+        let mut failures = self.failures.lock().unwrap();
+        failures.retain(|_, (expires, _)| expires.is_none_or(|at| at > now));
+        failures.insert(
+            (id.to_owned(), owner.to_owned()),
+            (ttl.map(|value| now.saturating_add(value as i64)), failure),
+        );
+        drop(failures);
+        self.changed.send_modify(|_| {});
+    }
+
+    fn with_storage_failure(&self, mut row: RowData, owner: &str) -> RowData {
+        if matches!(row.phase.as_str(), "queued" | "dispatched") {
+            if let Some((_, failure)) = self
+                .failures
+                .lock()
+                .unwrap()
+                .get(&(row.id.clone(), owner.to_owned()))
+            {
+                row.phase = "failed".into();
+                row.outcome = failure.clone();
+            }
+        }
+        row
     }
 
     pub fn create(&self, id: &str, owner: &str, ttl: Option<u64>) -> Outcome {
@@ -219,6 +273,7 @@ impl Store {
             .optional()
             .map_err(storage_error)?
             .ok_or_else(|| error(-32602, MISSING))
+            .map(|row| self.with_storage_failure(row, owner))
     }
 
     pub fn get(&self, id: &str, owner: &str) -> Outcome {
@@ -239,7 +294,7 @@ impl Store {
             )
             .map_err(storage_error)?;
         let tasks = rows
-            .map(|row| row.map(|task| task.view()))
+            .map(|row| row.map(|task| self.with_storage_failure(task, owner).view()))
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
         Ok(page(tasks))

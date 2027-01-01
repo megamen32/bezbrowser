@@ -4,10 +4,39 @@ use crate::{
 };
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 type Outcome = Result<Value, Value>;
+
+/// A single operation at the storage boundary. The closure contains only a
+/// SQLite transition; the browser call is deliberately outside this loop.
+async fn persist<T>(
+    tasks: &crate::task_store::Store,
+    mut write: impl FnMut() -> Result<T, Value>,
+) -> Result<(T, bool), Value> {
+    let started = Instant::now();
+    let mut failures = 0;
+    loop {
+        match write() {
+            Ok(value) => return Ok((value, failures != 0)),
+            Err(error) => {
+                failures += 1;
+                let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                if !policy::retry_storage(failures, elapsed, tasks.is_closing()) {
+                    return Err(error);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if tasks.is_closing() {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
 
 pub async fn handle(
     command: Command<'_>,
@@ -59,8 +88,13 @@ async fn execute(
             // The browser generation is the one observed while accepting the
             // request. Neither HTTP cancellation nor a new peer retries it.
             tokio::spawn(async move {
-                if app.tasks.dispatch(&id, &owner) != Ok(true) {
-                    return;
+                match persist(&app.tasks, || app.tasks.dispatch(&id, &owner)).await {
+                    Ok((true, _)) if !app.tasks.is_closing() => {}
+                    Ok((false, false)) => return,
+                    _ => {
+                        app.tasks.record_storage_failure(&id, &owner, ttl, false);
+                        return;
+                    }
                 }
                 let outcome = match tabs::execute(&app, &client, &params, peers).await {
                     Some(Ok(value)) => Ok(protocol::tool_result(value, json!({}))),
@@ -70,7 +104,14 @@ async fn execute(
                         "Tool execution not implemented in this preview",
                     )),
                 };
-                let _ = app.tasks.finish(&id, &owner, outcome);
+                if persist(&app.tasks, || {
+                    app.tasks.finish(&id, &owner, outcome.clone())
+                })
+                .await
+                .is_err()
+                {
+                    app.tasks.record_storage_failure(&id, &owner, ttl, true);
+                }
             });
             Ok(policy::created(task))
         }

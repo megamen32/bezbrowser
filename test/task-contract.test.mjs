@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 
-async function exercise(binary, faultPhase = null) {
+async function exercise(binary, faultPhase = null, permanent = false) {
   const dir = await mkdtemp(join(tmpdir(), 'bez-task-contract-'));
   const config = join(dir, 'config.json');
   const bearerToken = randomBytes(32).toString('hex');
@@ -100,7 +100,7 @@ async function exercise(binary, faultPhase = null) {
     assert.deepEqual(result.result._meta['io.modelcontextprotocol/related-task'], { taskId });
     assert.deepEqual((await rpc('tasks/list', {}, 'bob')).result?.tasks, []);
 
-    const recoveredIds = [];
+    const recoveredIds = [], failedIds = [];
     if (faultPhase) {
       assert.ok(binary);
       // Fault only the synthetic Rust task-state transaction. Neither a real
@@ -130,12 +130,20 @@ async function exercise(binary, faultPhase = null) {
             await observed;
             if (phase === 'dispatched') assert.equal(effects.get(expression) ?? 0, 0);
             else assert.equal(effects.get(expression), 1);
-            db.exec('DROP TRIGGER fixture_storage_write');
+            if (!permanent) db.exec('DROP TRIGGER fixture_storage_write');
             const recovered = await rpc('tasks/result', { taskId: id });
-            assert.deepEqual(recovered.result?.structuredContent, { value: 42 }, JSON.stringify(recovered));
+            if (permanent) {
+              assert.equal(recovered.error?.data?.code, 'OUTCOME_UNKNOWN', JSON.stringify(recovered));
+              assert.equal(recovered.error?.data?.actionMayHaveOccurred, true);
+              assert.equal((await rpc('tasks/get', { taskId: id })).result?.status, 'failed');
+              assert.equal((await rpc('tasks/get', { taskId: id }, 'bob')).error?.code, -32602);
+              failedIds.push(id);
+            } else {
+              assert.deepEqual(recovered.result?.structuredContent, { value: 42 }, JSON.stringify(recovered));
+              assert.deepEqual(recovered.result._meta['io.modelcontextprotocol/related-task'], { taskId: id });
+              recoveredIds.push(id);
+            }
             assert.equal(effects.get(expression), 1, 'retry only persistence, never the browser effect');
-            assert.deepEqual(recovered.result._meta['io.modelcontextprotocol/related-task'], { taskId: id });
-            recoveredIds.push(id);
           } finally {
             child.stderr.off('data', onStderr);
             db.exec('DROP TRIGGER IF EXISTS fixture_storage_write');
@@ -157,7 +165,7 @@ async function exercise(binary, faultPhase = null) {
     await start();
     const list = await rpc('tasks/list', {});
     assert.deepEqual(new Map(list.result?.tasks.map(task => [task.taskId, task.status])),
-      new Map([[taskId, 'completed'], ...recoveredIds.map(id => [id, 'completed']), [interruptedId, 'failed']]), JSON.stringify(list));
+      new Map([[taskId, 'completed'], ...recoveredIds.map(id => [id, 'completed']), ...failedIds.map(id => [id, 'failed']), [interruptedId, 'failed']]), JSON.stringify(list));
     const recovered = await rpc('tasks/result', { taskId });
     assert.deepEqual(recovered.result?.structuredContent, { value: 42 });
     const failed = await rpc('tasks/result', { taskId: interruptedId });
@@ -181,3 +189,7 @@ for (const phase of ['dispatched', 'completed']) {
     { timeout: 20_000, skip: !process.env.BEZ_RUST_BIN },
     async () => exercise(process.env.BEZ_RUST_BIN, phase));
 }
+
+test('Rust task exposes an unknown outcome after bounded permanent receipt-write failure',
+  { timeout: 20_000, skip: !process.env.BEZ_RUST_BIN },
+  async () => exercise(process.env.BEZ_RUST_BIN, 'completed', true));
