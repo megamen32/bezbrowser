@@ -2,7 +2,9 @@ import { FIRST_EXTENSION_ID } from '../src/own-extension.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir, userInfo } from 'node:os';
+import { createHash } from 'node:crypto';
+import { runExtensionWorker as nativeWorker } from '../scripts/extension-worker.mjs';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -537,6 +539,65 @@ test('claims recheck tab verification before acquiring a lease', async t => {
   });
 });
 
+test('SQLite restart closes a sent native command without a worker receipt or admission', { timeout: 10000 }, async t => {
+  const work = dir(t), stateDir = join(work, 'server'), workerState = join(work, 'worker'), userDataDir = join(work, 'chrome');
+  const executable = join(work, 'chrome-version');
+  mkdirSync(join(userDataDir, 'Default'), { recursive: true });
+  mkdirSync(join(userDataDir, 'Profile 1'));
+  writeFileSync(join(userDataDir, 'Default', 'Preferences'), '{}');
+  writeFileSync(join(userDataDir, 'Profile 1', 'Preferences'), '{}');
+  writeFileSync(join(userDataDir, 'Local State'), '{}');
+  writeFileSync(executable, '#!/bin/sh\nprintf "Google Chrome 157.0.0.0\\n"\n', { mode: 0o700 });
+  const workerUrl = new URL('../scripts/extension-worker.mjs', import.meta.url).href;
+  const script = `
+    let input = ''; process.stdin.on('data', chunk => input += chunk);
+    process.stdin.on('end', async () => {
+      const request = JSON.parse(input);
+      const result = request.action === 'status'
+        ? await (await import(${JSON.stringify(workerUrl)})).runExtensionWorker(request)
+        : request.source === 'simulate-loss'
+          ? { ok: false, error: { code: 'OUTCOME_UNKNOWN', message: 'Simulated lost dispatch' } }
+          : { ok: true, result: ${JSON.stringify(nativeResult)} };
+      process.stdout.write(JSON.stringify(result));
+    });
+  `;
+  const executor = { command: process.execPath, args: ['-e', script] };
+  const first = profile({ browserId: 'b1', expectedHost: hostname(), expectedUid: userInfo().uid, userDataDir,
+    executable, stateDir: workerState, executor });
+  const sibling = { ...first, id: 'sibling', browserId: 'b2', directory: 'Profile 1' };
+  const disk = new LeaseStore(stateDir);
+  disk.commandStart({ id: 'sent-command', requestId: 'no-journal', requestHash: 'not-replayed', principal: 'alice',
+    browserId: 'b1', operation: 'extensions.native.install', connectionEpoch: 'native' });
+  assert.equal(disk.commandFind('no-journal', 'alice').status, 'sent');
+  disk.close();
+  const service = createBrowserService({ stateDir, deviceKey: 'a'.repeat(64), bridge: new Bridge(['b1', 'b2']),
+    extensionProfiles: [first, sibling] });
+  t.after(() => service.close());
+  const call = (action, args) => service.callTool('browser_extensions', { action, ...args }, { principal: 'alice' });
+  // Wait on a normal sibling command, not on status: startup itself must unlock it.
+  assert.equal((await service.callTool('browser_tab_claim', { browserId: 'b2', tabId: 1 }, { principal: 'alice' })).browserId, 'b2');
+  assert.deepEqual((await service.callTool('browser_status')).profileGates, []);
+  const closed = await call('status', { profileId: 'fixture', requestId: 'no-journal', recoverStale: true });
+  assert.equal(closed.status, 'failed');
+  assert.equal(closed.error.code, 'REQUEST_NOT_FOUND');
+  assert.equal(closed.error.details.dispatched, false);
+  assert.equal((await call('install', { profileId: 'sibling', source: '/package', requestId: 'next', verificationTimeoutMs: 1 }))
+    .native.extensionId, extensionId);
+  const nativeId = createHash('sha256').update('alice\0no-journal').digest('hex');
+  const late = await nativeWorker({ version: 1, action: 'install', requestId: nativeId,
+    profile: first, stateDir: workerState, source: '/package' });
+  assert.equal(late.error.code, 'REQUEST_NOT_FOUND');
+  assert.equal(late.error.details.dispatched, false);
+
+  const manual = { profileId: 'fixture', requestId: 'explicit-recovery' };
+  await assert.rejects(call('install', { ...manual, source: 'simulate-loss' }), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(service.store.commandFind(manual.requestId, 'alice').status, 'unknown');
+  const recovered = await call('status', { ...manual, recoverStale: true });
+  assert.equal(recovered.status, 'failed');
+  assert.equal(recovered.error.details.dispatched, false);
+  assert.deepEqual((await service.callTool('browser_status')).profileGates, []);
+});
+
 test('SQLite restart restores an uncertain native gate and status bypasses it without replay or false unlock', { timeout: 10000 }, async t => {
   const work = dir(t), journal = join(work, 'worker-status.json'), mutations = join(work, 'mutations');
   const script = String.raw`
@@ -567,7 +628,10 @@ test('SQLite restart restores an uncertain native gate and status bypasses it wi
   const queued = service.callTool('browser_extensions', { ...args, requestId: 'queued' }, { principal: 'alice' })
     .then(() => ({ unexpected: true }), error => error);
   await within(service.close(), 1000);
-  assert.equal((await queued).code, 'SERVER_CLOSING');
+  const busy = await queued;
+  assert.equal(busy.code, 'PROFILE_BUSY');
+  assert.equal(busy.details.requestId, args.requestId);
+  assert.equal(busy.details.commandId, original.commandId);
   assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1);
   service = make();
   let claimed = false;
