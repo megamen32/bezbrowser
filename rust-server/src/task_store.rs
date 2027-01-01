@@ -252,13 +252,14 @@ impl Store {
             let closing = *changes.borrow_and_update();
             let now = now_ms();
             let task = self.lookup(id, owner, now)?;
+            let expires_at = task.expires_at;
             if let Some(outcome) = task.result() {
                 return outcome;
             }
             if closing {
                 return Err(error(-32603, "Server is shutting down"));
             }
-            match task.expires_at {
+            match expires_at {
                 Some(expires_at) => {
                     let remaining = (expires_at - now) as u64;
                     let _ =

@@ -1,8 +1,8 @@
 //! Single-profile, no-restart native extension operations. The existing worker
 //! owns the idempotency record and the lock across executors and daemon restarts.
-use crate::extension_worker::{self as worker, Observation, Probe, Profile, fail};
+use crate::extension_worker::{self as worker, fail, Observation, Probe, Profile};
 use axum::http::HeaderMap;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
