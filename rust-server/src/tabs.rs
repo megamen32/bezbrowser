@@ -1,7 +1,10 @@
 use crate::{App, catalog::Route, protocol::NAME};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
