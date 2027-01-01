@@ -23,14 +23,17 @@ fn transition(
     now: u64,
     fresh: String,
 ) -> Result<Lease, Value> {
-    let active = old.filter(|l| {
-        l.epoch == epoch
-            && (l.wire["expiresAt"].as_u64().unwrap_or(0) > now
-                || (!claim
-                    && l.wire["expiresAt"] == 0
-                    && l.client == client
-                    && args["leaseId"] == l.wire["leaseId"]))
-    });
+    if let Some(released) = old.filter(|l| {
+        !claim
+            && l.epoch == epoch
+            && l.wire["expiresAt"] == 0
+            && l.client == client
+            && args["leaseId"] == l.wire["leaseId"]
+    }) {
+        return Ok(released.clone());
+    }
+    let active =
+        old.filter(|l| l.epoch == epoch && l.wire["expiresAt"].as_u64().unwrap_or(0) > now);
     let same =
         active.filter(|l| l.client == client && (claim || args["leaseId"] == l.wire["leaseId"]));
     let takeover = |l: &&Lease| l.implicit && args["owner"].is_string();
@@ -482,6 +485,24 @@ mod tests {
         .unwrap();
         assert_eq!(retry.wire["fence"], released.wire["fence"]);
         assert_eq!(retry.wire["leaseId"], released.wire["leaseId"]);
+        for (client, epoch, token) in [
+            ("bob", "epoch", "token"),
+            ("alice", "different-epoch", "token"),
+            ("alice", "epoch", "different-token"),
+        ] {
+            let error = transition(
+                Some(&released),
+                client,
+                epoch,
+                &json!({"leaseId":token}),
+                false,
+                2,
+                "unused".into(),
+            )
+            .err()
+            .expect("a different release must not replay");
+            assert_eq!(error["code"], "LEASE_REQUIRED");
+        }
         let next = transition(
             Some(&released),
             "alice",
