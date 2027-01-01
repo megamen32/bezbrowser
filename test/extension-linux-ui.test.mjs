@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FOLDER_DIALOG, INSTALL_KEYS, LINUX_UI_METHOD, developerModeSetting, developerModeValue, focusVerdict, linuxUiSupport, ownedWindow,
-  pageVerdict, registrationVerdict } from '../scripts/lib/extension-linux-ui-policy.mjs';
-import { withLinuxExtensionInstall } from '../scripts/extension-worker-linux-ui.mjs';
+  pageVerdict, registrationVerdict, removalLaunch, removalNeedsProfileCheck, removalStepFailure, removalVerificationFailure, removalWindow } from '../scripts/lib/extension-linux-ui-policy.mjs';
+import { withLinuxExtensionInstall, withLinuxExtensionRemoval } from '../scripts/extension-worker-linux-ui.mjs';
 
 const linux = { platform: 'linux', family: 'chrome', display: ':0', tools: { xdotool: true, xprop: true } };
 const code = expected => error => error.code === expected;
@@ -22,6 +22,114 @@ test('the owned window is the single window Chrome added for the selected profil
   assert.deepEqual(ownedWindow([1, 2], [1, 2]), { action: 'wait' });
   assert.deepEqual(ownedWindow([2, 1], [1, 3, 2]), { action: 'use', windowId: 3 });
   assert.equal(ownedWindow([1], [1, 4, 5]).code, 'OWNED_WINDOW_NOT_IDENTIFIED');
+});
+
+test('each removal launch carries its own marker in a local, scriptless page', () => {
+  for (const nonce of ['nonce-one', 'nonce-two']) {
+    const { marker, url } = removalLaunch(nonce);
+    assert.equal(marker, 'BezBrowser removal ' + nonce);
+    assert.match(url, /^data:text\/html,/);
+    assert.equal(decodeURIComponent(url.split(',')[1]), '<title>' + marker + '</title>');
+  }
+});
+
+test('removal ownership requires the launch marker in a single new window of the bound profile', () => {
+  const marker = 'BezBrowser removal nonce-one';
+  const window = (id, title) => ({ id, title });
+  const marked = window(7, marker + ' - Google Chrome (Carevio)');
+  const alreadyOpen = window(1, marker + ' - Google Chrome');
+  const unrelated = window(8, 'Extensions - Google Chrome (Carevio)');
+  for (const [windows, expected] of [
+    [[alreadyOpen, unrelated, window(10, marker + '-different - Google Chrome')], { action: 'wait' }],
+    [[alreadyOpen, marked, unrelated], { action: 'use', windowId: 7 }],
+    [[window(7, marker), unrelated], { action: 'use', windowId: 7 }],
+    [[marked, window(9, marker + ' - Google Chrome')], { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED' }],
+    [[window(7, marker + ' - Google Chrome (Other)')], { action: 'fail', code: 'PROFILE_MISMATCH' }],
+  ]) {
+    const { message, ...plan } = removalWindow({ before: [1], windows, marker, profileName: 'Carevio' });
+    assert.deepEqual(plan, expected);
+  }
+});
+
+test('a removal failure needs profile reconciliation starting at the page press', () => {
+  for (const [stderr, dispatched, message] of [
+    [undefined, false, 'The Chrome accessibility step did not finish.'],
+    ['The Remove extension label is not supported.\n', false, 'The Remove extension label is not supported.'],
+    ['Remove page dispatch\nChrome did not expose a unique native Remove confirmation.\n', true,
+      'Chrome did not expose a unique native Remove confirmation.'],
+    ['Remove page dispatch\nRemove confirmation dispatch\n', true, 'Remove confirmation dispatch'],
+  ]) {
+    const failure = removalStepFailure(stderr);
+    assert.deepEqual(failure, { dispatched, message });
+    assert.equal(removalNeedsProfileCheck({ details: failure }), dispatched);
+  }
+  assert.equal(removalNeedsProfileCheck(undefined), true);
+  assert.equal(removalNeedsProfileCheck(new Error('Before page press')), false);
+});
+
+test('a failed removal profile read is uncertain, not proof the extension was retained', () => {
+  const missing = { code: 'NATIVE_UNINSTALL_NOT_OBSERVED' };
+  const dispatched = { code: 'OPERATION_OUTCOME_UNKNOWN' };
+  assert.equal(removalVerificationFailure(dispatched, missing), missing);
+  assert.equal(removalVerificationFailure(undefined, missing), missing);
+  for (const [profileError, cause] of [[new SyntaxError(), 'SyntaxError'], [{ code: 'EIO' }, 'EIO']]) {
+    assert.equal(removalVerificationFailure(dispatched, profileError), dispatched);
+    const error = removalVerificationFailure(undefined, profileError);
+    assert.equal(error.code, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.deepEqual(error.details, { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true, profileVerificationError: cause });
+  }
+});
+
+test('removal uses only its marked window and verifies the profile after a page press', async () => {
+  const marker = 'BezBrowser removal nonce-one';
+  const details = 'chrome://extensions/?id=' + 'a'.repeat(32);
+  const noConfirm = Object.assign(new Error('The dialog was gone before the native step confirmed it.'), {
+    code: 'OPERATION_OUTCOME_UNKNOWN', details: { dispatched: true },
+  });
+  const unsupported = Object.assign(new Error('The Remove extension label is not supported.'), { code: 'FAST_UNINSTALL_UNAVAILABLE' });
+  const stillRegistered = Object.assign(new Error('The profile still holds the extension.'), { code: 'NATIVE_UNINSTALL_NOT_OBSERVED' });
+  for (const { ownedTitle = marker + ' - Google Chrome', stepError, profileError, expectedError, verify } of [
+    { verify: true },
+    { stepError: noConfirm, verify: true },
+    { stepError: noConfirm, profileError: stillRegistered, expectedError: stillRegistered.code, verify: true },
+    { stepError: noConfirm, profileError: new SyntaxError(), expectedError: noConfirm.code, verify: true },
+    { profileError: new SyntaxError(), expectedError: noConfirm.code, verify: true },
+    { stepError: unsupported, expectedError: unsupported.code },
+    { ownedTitle: 'Extensions - Google Chrome', expectedError: 'OWNED_WINDOW_NOT_IDENTIFIED' },
+  ]) {
+    const events = [];
+    let closed = false;
+    const desktop = {
+      visible: async () => [1],
+      windows: async () => [1],
+      visibleTitles: async () => [{ id: 2, title: 'Extensions - Google Chrome' }, { id: 3, title: ownedTitle }],
+      open: async (_pids, before, _executable, args, select) => {
+        assert.match(args.at(-1), /^data:text\/html,/);
+        const plan = await select(before, [1, 2, 3]);
+        return plan.action === 'wait' ? { action: 'fail', code: 'OWNED_WINDOW_NOT_IDENTIFIED' } : plan;
+      },
+      key: async (id, key) => { events.push([id, key]); if (key === 'ctrl+w') closed = true; },
+      type: async (id, text) => { events.push([id, 'type', text]); },
+      remove: async (id, url) => { events.push([id, 'remove', url]); if (stepError) throw stepError; },
+      exists: async id => id === 1 || (id === 3 && !closed),
+    };
+    const run = () => withLinuxExtensionRemoval({
+      extensionId: 'a'.repeat(32), executable: 'chrome', launch: ['--new-window'],
+      beforeRemove: () => { events.push(['journal']); },
+      verifyRemoval: async () => {
+        events.push(['profile']);
+        if (profileError) throw profileError;
+        return { nativeRegistration: 'absent' };
+      },
+    }, {
+      desktop: () => desktop, processes: async () => [{ pid: 7 }], support: async () => ({ ok: true }),
+      wait: async () => {}, nonce: () => 'nonce-one', timing: { closeMs: 0 },
+    });
+    if (expectedError) await assert.rejects(run, code(expectedError));
+    else assert.deepEqual(await run(), { method: LINUX_UI_METHOD, uninstallScope: 'extension', nativeRegistration: 'absent' });
+    assert.deepEqual(events, ownedTitle.startsWith(marker) ? [[3, 'ctrl+l'], [3, 'type', details], [3, 'Delete'], [3, 'Return'],
+      ['journal'], [3, 'remove', details], [3, 'ctrl+w'], ...(verify ? [['profile']] : [])] : []);
+  }
 });
 
 test('keys, focus and page titles decide each install step', () => {
