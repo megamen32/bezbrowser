@@ -4,7 +4,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomBytes,createHmac} from 'node:crypto';
 import WebSocket from 'ws';
-import {mkdtemp,mkdir,writeFile,readFile,rm,cp,appendFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,cp,appendFile,rename} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {setTimeout as delay} from 'node:timers/promises';
 import {hostname,tmpdir,userInfo} from 'node:os';
@@ -225,7 +225,13 @@ async function extensionUpgrade(base,deviceKey,rpc,dir,rust) {
       title:(await step('evaluate',{expression:'document.title'})).result.value,
     }));
   `);
-  await writeFile(manifestPath,JSON.stringify({...manifest,version:'0.4.7'}));
+  // Force Chromium to register a fresh worker for the new unpacked version.
+  // A manifest version bump alone can leave the old cached module graph active.
+  const worker='background-upgrade.js';
+  await rename(join(ext,manifest.background.service_worker),join(ext,worker));
+  await writeFile(manifestPath,JSON.stringify({...manifest,version:'0.4.7',
+    background:{...manifest.background,service_worker:worker},
+  }));
   const upgraded=launch();
   try {
     const next=await registered(upgraded,first.browser);
