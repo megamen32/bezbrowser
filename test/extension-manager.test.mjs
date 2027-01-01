@@ -703,6 +703,55 @@ test('a matching manifest alone cannot verify a live bezbrowser file update', as
   assert.equal(fresh.verification.bootId, 'fresh');
 });
 
+test('a restarted service restores an unknown native lock only across its file scope', async t => {
+  const stateDir = dir(t);
+  const before = new LeaseStore(stateDir);
+  try {
+    before.commandStart({ id: 'command-scoped', requestId: 'scoped-unknown', requestHash: 'hash', principal: 'owner',
+      browserId: 'b1', operation: 'extensions.native.update_files', fileScope: ['Default'] });
+    before.commandFinish('command-scoped', undefined,
+      new BrowserError('OUTCOME_UNKNOWN', 'native result lost', { outcomeUnknown: true }));
+  } finally { before.close(); }
+  const store = new LeaseStore(stateDir);
+  t.after(() => store.close());
+  assert.equal(store.commandFind('scoped-unknown', 'owner').result, undefined);
+  const scopedProfiles = [profile({ browserId: 'b1' }), profile({ id: 'other', directory: 'Profile 1', browserId: 'b2' })];
+  let reserved;
+  const manager = createExtensionManager({ profiles: scopedProfiles, store, bridge: new Bridge(), runWorker: async () => ({ status: 'unknown' }),
+    profileOperation: ids => { reserved = ids; return Promise.resolve(); } });
+  t.after(() => manager.close());
+  assert.ok(reserved.includes('b1'));
+  assert.equal(reserved.includes('b2'), false);
+});
+
+test('a disconnected own update with executor-confirmed reload completes pending without a second reload', async t => {
+  const bridge = new Bridge();
+  const calls = [];
+  bridge.command = async ({ operation }) => {
+    calls.push(operation);
+    if (operation === 'tabs.create') {
+      bridge.connections.delete('b1');
+      throw new BrowserError('CHROME_ERROR', 'profile closed while opening the reload tab');
+    }
+    // The transient connection has no live runtime proof.
+    throw new BrowserError('EXTENSION_RUNTIME_MISMATCH', 'runtime proof not ready');
+  };
+  const confirmed = { ...fileReceipt(selfId), action: 'update_files', version: selfVersion,
+    reloadEvidence: { method: 'chrome-success-notification' } };
+  const { manager, store } = managerFixture(t, async () => {
+    bridge.connections.set('b1', { browserId: 'b1', bootId: 'brief', epoch: 'brief-epoch' });
+    return confirmed;
+  }, [profile({ browserId: 'b1' })], bridge);
+  const fleet = await manager.call('fleet_update', { extensionId: selfId, source: '/new.zip', requestId: 'external-reload', verificationTimeoutMs: 0 });
+  bridge.connections.delete('b1');
+  assert.equal(fleet.profiles[0].status, 'completed');
+  assert.equal(fleet.profiles[0].result.verification.live, 'pending');
+  assert.equal(store.commandFind('external-reload:fixture', 'owner').status, 'completed');
+  // Live verification may poll more than once; it must never open a reload tab.
+  assert.ok(calls.includes('extensions.get'));
+  assert.ok(!calls.includes('tabs.create'));
+});
+
 test('a single file update can run while a different profile is in use', async t => {
   const profiles = [profile({ browserId: 'b1' }), profile({ id: 'busy', directory: 'Profile 1', browserId: 'b2' })];
   const { manager, store } = managerFixture(t, async () => fileReceipt(), profiles, new Bridge(['b1', 'b2']));
@@ -1002,7 +1051,7 @@ for (const [label, lost, phase] of [['lost response', true, 'dispatch_unknown'],
   });
 }
 
-test('a restarted service lifts the host gate of a sent self reload by observation once the replacement worker answers', { timeout: 20000 }, async t => {
+test('a restarted service restores only the file scope and lifts the gate when the replacement worker answers', { timeout: 20000 }, async t => {
   const stateDir = dir(t), mutations = join(dir(t), 'mutations');
   const script = String.raw`
     const fs = require('node:fs');
@@ -1030,22 +1079,19 @@ test('a restarted service lifts the host gate of a sent self reload by observati
   const args = { action: 'update', profileId: 'fixture', extensionId: selfId, source: '/package', requestId: 'observed-reload', verificationTimeoutMs: 1 };
   await assert.rejects(service.callTool('browser_extensions', args, { principal: 'owner' }), { code: 'OUTCOME_UNKNOWN' });
   assert.equal(service.store.commandFind(args.requestId, 'owner').status, 'unknown');
-  // While the request is alive the gate covers the directories of the file update.
-  let claim = claimOn(service, 'b1');
-  await delay(50);
-  assert.equal(await Promise.race([claim, delay(1).then(() => 'queued')]), 'queued', 'the sent reload keeps the updated profile gated');
+  const gatedProfiles = async () => (await service.callTool('browser_status')).profileGates.flatMap(gate => gate.browserIds);
+  assert.deepEqual(await gatedProfiles(), ['b1']);
   await service.close();
   service = make();
-  // After a restart the restored hold covers every profile of the host.
-  claim = claimOn(service, 'b2');
-  await delay(50);
-  assert.equal(await Promise.race([claim, delay(1).then(() => 'queued')]), 'queued', 'a restart restores the gate before the first tab command');
+  t.after(() => service.close());
+  assert.deepEqual(await gatedProfiles(), ['b1'], 'startup retains only the original file scope');
+  assert.equal(await within(claimOn(service, 'b2')), 'claimed', 'a sibling can work before recovery');
+  assert.equal(service.store.commandFind(args.requestId, 'owner').status, 'unknown');
   replacementWorker(fixture.bridge, service.store);
-  assert.equal(await within(claim, 15000), 'claimed', 'recovery releases the gate by observation, without an operator');
+  assert.equal(await within(claimOn(service, 'b1'), 15000), 'claimed', 'recovery releases the gate by observation, without an operator');
   assert.equal(service.store.commandFind(args.requestId, 'owner').status, 'completed');
   assert.deepEqual([fixture.bridge.creates, fixture.bridge.reloads, fixture.bridge.closes], [1, 1, 1]);
   assert.equal(readFileSync(mutations, 'utf8').trim().split('\n').length, 1, 'recovery never stages the files again');
-  await service.close();
 });
 
 
