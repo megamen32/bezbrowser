@@ -6,11 +6,12 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { STEP_ERROR, nativeStepOutcome, appleEventsFailure, permissionRequired,
-  storeNeedsProfileCheck, storeVerificationFailure } from './lib/extension-macos-ui-policy.mjs';
+  storeNeedsProfileCheck, storeVerificationFailure, permissionPreflightFailure, capturePermissionRecheck, mustRefuseBeforeCapture } from './lib/extension-macos-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
 const controls = fileURLToPath(new URL('./macos-extension-tab.jxa', import.meta.url));
+const automationProbe = fileURLToPath(new URL('./macos-extension-permissions.swift', import.meta.url));
 const method = 'macOS-Chrome-extensions-UI';
 
 function failure(reason, dispatched = false) {
@@ -69,12 +70,42 @@ export async function checkMacAccessibility(trusted = accessibilityTrusted) {
   throw Object.assign(new Error(message), { code, details });
 }
 
-async function jxa(action, args) {
-  try {
+async function automationStatus() {
+  const { stdout } = await execute('/usr/bin/swift', [automationProbe], { timeout: 15000, maxBuffer: 64 * 1024 });
+  return JSON.parse(stdout);
+}
+
+export async function checkMacPermissions(trusted = accessibilityTrusted, observeAutomation = automationStatus) {
+  const [accessibility, automation] = await Promise.all([
+    trusted().catch(() => undefined), observeAutomation().catch(() => undefined),
+  ]);
+  const observation = { accessibility, automation };
+  if (mustRefuseBeforeCapture(observation)) {
+    throw permissionPreflightFailure({ ...observation, program: process.execPath });
+  }
+  return observation;
+}
+
+export async function runMacAppleEvents(action, invoke, observeAutomation = automationStatus, preflightAutomation) {
+  try { return await invoke(); }
+  catch (error) {
+    const direct = appleEventsFailure({ stderr: error.stderr, program: process.execPath });
+    if (direct) throw direct;
+    if (capturePermissionRecheck(action, error)) {
+      const automation = (await observeAutomation().catch(() => undefined)) ?? preflightAutomation;
+      const refusal = permissionPreflightFailure({ automation, program: process.execPath });
+      if (refusal) throw refusal;
+    }
+    throw error;
+  }
+}
+
+async function jxa(action, args, preflightAutomation) {
+  return runMacAppleEvents(action, async () => {
     const { stdout } = await execute('/usr/bin/osascript', ['-l', 'JavaScript', controls, action, ...args],
       { timeout: 15000, maxBuffer: 64 * 1024 });
     return JSON.parse(stdout);
-  } catch (error) { throw appleEventsFailure({ stderr: error.stderr, program: process.execPath }) ?? error; }
+  }, automationStatus, preflightAutomation);
 }
 
 // The step runs as a child of this worker, so macOS checks the permission of the Node program that
@@ -100,7 +131,8 @@ async function openOwnedTab(binding, check) {
   const { profileProcessState } = await import('./install-native-profile-template.mjs');
   const state = await profileProcessState(binding.profilePath, binding.browser);
   if (!state.processes.length) throw failure('The bound Chrome data directory has no running browser process.');
-  const capture = await jxa('capture', [JSON.stringify({ candidatePids: state.processes.map(process => process.pid) })]);
+  const preflight = await checkMacPermissions();
+  const capture = await jxa('capture', [JSON.stringify({ candidatePids: state.processes.map(process => process.pid) })], preflight.automation);
   const folder = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bezbrowser-tab-'));
   const markerFile = path.join(folder, 'probe.html');
   const marker = pathToFileURL(markerFile).href;

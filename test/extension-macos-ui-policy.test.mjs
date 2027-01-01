@@ -77,3 +77,21 @@ test('Store verification distinguishes a missing registration from an unreadable
     if (stepError) assert.equal(error.message, stepError.message);
   }
 });
+
+test('preflight recognizes only known denied or consent-required statuses, never unrelated failures', async () => {
+  const { permissionPreflightFailure, capturePermissionRecheck, mustRefuseBeforeCapture } = await import('../scripts/lib/extension-macos-ui-policy.mjs');
+  for (const [status, missing] of [[0, false], [-600, false], [-1743, true], [-1744, true], [-1, false], ['-1743', false]]) {
+    const refusal = permissionPreflightFailure({ automation: { 'com.google.Chrome': status }, program });
+    assert.equal(Boolean(refusal), missing);
+    if (missing) assert.deepEqual(refusal.details.missingPermissions, [{ permission: 'Automation', target: 'Google Chrome' }]);
+  }
+  for (const [accessibility, status, expected] of [
+    [false, 0, true], [true, -1743, true], [true, -1744, false], [undefined, -600, false], [true, 0, false],
+  ]) assert.equal(mustRefuseBeforeCapture({ accessibility, automation: { 'com.google.Chrome': status } }), expected);
+  for (const [action, error, expected] of [
+    ['capture', { killed: true, signal: 'SIGTERM', stderr: '' }, true],
+    ['attach', { killed: true, signal: 'SIGTERM', stderr: '' }, false],
+    ['capture', { killed: false, signal: 'SIGTERM', stderr: '' }, false],
+    ['capture', { killed: true, signal: 'SIGTERM', stderr: 'unrelated error' }, false],
+  ]) assert.equal(capturePermissionRecheck(action, error), expected);
+});

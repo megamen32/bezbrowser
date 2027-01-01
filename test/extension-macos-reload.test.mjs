@@ -362,3 +362,18 @@ test('only a killed first capture with confirmed Automation evidence names permi
   const unrelated = Object.assign(new Error('osascript syntax error'), { stderr: 'Syntax error (-2740)' });
   await assert.rejects(runMacAppleEvents('capture', async () => { throw unrelated; }, denied), error => error === unrelated);
 });
+
+test('not-yet-requested consent may use the ordinary first capture prompt, without granting anything', async () => {
+  const { checkMacPermissions, runMacAppleEvents } = await import('../scripts/extension-worker-macos-reload.mjs');
+  const pending = { 'com.google.Chrome': -1744, 'com.apple.systemevents': -1744 };
+  const observed = await checkMacPermissions(async () => true, async () => pending);
+  assert.deepEqual(observed.automation, pending);
+  const timeout = Object.assign(new Error('osascript timed out'), { killed: true, signal: 'SIGTERM', stderr: '' });
+  await assert.rejects(runMacAppleEvents('capture', async () => { throw timeout; }, async () => undefined, observed.automation), error => {
+    assert.equal(error.code, 'MACOS_PERMISSION_REQUIRED');
+    assert.deepEqual(error.details.missingPermissions, [
+      { permission: 'Automation', target: 'Google Chrome' }, { permission: 'Automation', target: 'System Events' },
+    ]);
+    return true;
+  });
+});
