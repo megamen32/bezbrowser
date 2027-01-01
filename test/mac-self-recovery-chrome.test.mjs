@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,10 +72,19 @@ test('real Chrome recovers the Rust bridge after a silent link loss, extension r
     await writeFile(join(extension, 'test-reload.html'), '<script src="test-reload.js"></script>');
     await writeFile(join(extension, 'test-reload.js'), 'chrome.runtime.reload();');
 
+    // Chrome loads the command-line extension initially, but disables it on
+    // reload unless Developer mode is enabled in the disposable profile.
+    const profile = join(directory, 'profile');
+    const defaultProfile = join(profile, 'Default');
+    await mkdir(defaultProfile, { recursive: true });
+    await writeFile(join(defaultProfile, 'Preferences'), JSON.stringify({
+      extensions: { ui: { developer_mode: true } },
+    }));
+
     async function launch() {
       const { child, closed } = startChild(cleanup, BEZBROWSER_CHROME, [
         '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-        '--no-proxy-server', '--remote-debugging-port=0', '--user-data-dir=' + join(directory, 'profile'),
+        '--no-proxy-server', '--remote-debugging-port=0', '--user-data-dir=' + profile,
         '--disable-extensions-except=' + extension, '--load-extension=' + extension, 'about:blank',
       ], { stdio: ['ignore', 'ignore', 'pipe'] });
       const [, wsUrl] = await nextLine(createInterface({ input: child.stderr })[Symbol.asyncIterator](),
