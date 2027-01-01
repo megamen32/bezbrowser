@@ -5,18 +5,19 @@ mod receipts;
 mod tabs;
 
 mod extension_worker;
-use anyhow::{ensure, Context, Result};
+mod native_extensions;
+use anyhow::{Context, Result, ensure};
 use axum::{
+    Json, Router,
     body::Body,
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use subtle::ConstantTimeEq;
 
@@ -118,6 +119,13 @@ async fn rpc(
     if let Some(probe) = extension_worker::plan(&app.extension_profiles, &request) {
         let outcome = match probe {
             Ok(probe) => extension_worker::run_probe(probe).await,
+            Err(error) => Err(error),
+        };
+        return rpc_response(&request, &app.catalog, Some(outcome));
+    }
+    if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
+        let outcome = match call {
+            Ok(call) => native_extensions::run(call).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
