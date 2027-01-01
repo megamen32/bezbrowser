@@ -123,6 +123,11 @@ async fn rpc(
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
     }
+    if extension_worker::lists_profiles(&request) {
+        let peers = app.bridge.list().await;
+        let outcome = extension_worker::list_profiles(&app.extension_profiles, &peers).await;
+        return rpc_response(&request, &app.catalog, Some(Ok(outcome)));
+    }
     if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
         let outcome = match call {
             Ok(call) => native_extensions::run(call).await,
