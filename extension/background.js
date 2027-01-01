@@ -22,7 +22,7 @@ chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onExtensionLoaded?.addListener(start);
 chrome.runtime.onEnabled?.addListener(start);
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === RECONNECT_ALARM) void transport.reconfigure({ refreshBootstrap: true });
+  if (alarm.name === RECONNECT_ALARM) void recovered.then(() => transport.wake()).catch(() => {});
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && ['serverUrl', 'serverUrls', 'deviceKey', 'browserLabel'].some(key => key in changes)) {

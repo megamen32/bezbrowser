@@ -9,7 +9,8 @@ const script = fileURLToPath(new URL('../scripts/macos-extension-reload.swift', 
 const skip = process.platform !== 'darwin' && 'needs macOS';
 
 test('the native Chrome step compiles without warnings', { skip }, () => {
-  execFileSync('/usr/bin/swiftc', ['-typecheck', '-warnings-as-errors', script], { stdio: 'pipe' });
+  const permissions = fileURLToPath(new URL('../scripts/macos-extension-permissions.swift', import.meta.url));
+  for (const source of [script, permissions]) execFileSync('/usr/bin/swiftc', ['-typecheck', '-warnings-as-errors', source], { stdio: 'pipe' });
 });
 
 test('Store focus accepts the owned window or its native dialog, not another window', { skip }, () => {
