@@ -5,7 +5,8 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { STEP_ERROR, nativeStepOutcome, appleEventsFailure, permissionRequired } from './lib/extension-macos-ui-policy.mjs';
+import { STEP_ERROR, nativeStepOutcome, appleEventsFailure, permissionRequired,
+  storeNeedsProfileCheck, storeVerificationFailure } from './lib/extension-macos-ui-policy.mjs';
 
 const execute = promisify(execFile);
 const swift = fileURLToPath(new URL('./macos-extension-reload.swift', import.meta.url));
@@ -218,10 +219,20 @@ export async function withMacExtensionInstall(binding, { extensionId, extensionN
     await beforeInstall?.();
     const receipt = await api.nativeStep(mode === 'store' ? 'store' : 'install', tab, binding,
       extensionId, directory ?? binding.profilePath, target, extensionName);
-    return { method: 'macOS-Chrome-extensions-UI', installScope: 'extension', ...receipt };
+    return { method, installScope: 'extension', ...receipt };
   } finally {
     if (tab) await api.jxa('close', [JSON.stringify(tab), extensionId]).catch(() => {});
   }
+}
+
+// A confirmed dialog, or a dispatched press followed by a focus change, needs separate profile evidence.
+export async function withMacStoreInstall(binding, options, verifyRegistration, api = native) {
+  const { ui, stepError } = await withMacExtensionInstall(binding, { ...options, mode: 'store' }, api)
+    .then(ui => ({ ui }), stepError => ({ stepError }));
+  if (!storeNeedsProfileCheck(stepError)) throw stepError;
+  const { preferenceStore, ...registration } = await verifyRegistration()
+    .catch(error => { throw storeVerificationFailure(stepError, error, options.extensionId); });
+  return { ...registration, ui: { method, installScope: 'extension', ...ui, nativeRegistration: 'observed', preferenceStore } };
 }
 
 // Chrome lets no extension remove another one without a click, so the removal goes through its own page and dialog.

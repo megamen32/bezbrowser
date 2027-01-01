@@ -28,7 +28,7 @@ jobs:
       - run: cargo test --manifest-path rust-server/bridge/Cargo.toml --locked
       - run: cargo build --manifest-path rust-server/bridge/Cargo.toml --locked --example contract
       - run: RUST_BRIDGE="$PWD/rust-server/bridge/target/debug/examples/contract" node --test test/bridge-contract.test.mjs
-      - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs
+      - run: BEZ_RUST_BIN="$PWD/rust-server/target/debug/bezbrowser" node --test test/http-contract.test.mjs test/lease-restart-contract.test.mjs
 
   macos-native-step:
     runs-on: macos-15-intel
@@ -90,16 +90,18 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xdotool x11-utils openbox
-      - name: Install an extension in a real Chrome
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xdotool x11-utils openbox xauth dbus-daemon libglib2.0-bin at-spi2-core python3-gi gir1.2-atspi-2.0
+      - run: python3 test/linux-extension-remove.test.py
+      - name: Install and remove an extension in a real Chrome
         run: |
-          Xvfb :77 -screen 0 1400x1000x24 >/dev/null 2>&1 &
-          export DISPLAY=:77
-          sleep 2
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1400x1000x24' bash -e <<'X11'
           openbox >/dev/null 2>&1 &
-          sleep 1
+          timeout 10s bash -c 'until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id #"; do sleep 0.1; done'
+          gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress
           google-chrome --version
-          BEZBROWSER_LINUX_UI_CHROME=$(readlink -f "$(command -v google-chrome)") node --test test/linux-install-chrome.test.mjs
+          # Starting the bus alone does not enable Chrome's AT-SPI bridge on this bare desktop.
+          ACCESSIBILITY_ENABLED=1 BEZBROWSER_LINUX_UI_CHROME=$(readlink -f "$(command -v google-chrome)") node --test test/linux-install-chrome.test.mjs
+          X11
 
   test-and-package:
     name: Node 24 tests and package

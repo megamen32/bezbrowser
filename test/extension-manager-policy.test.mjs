@@ -210,6 +210,22 @@ test('own finalization uses the durable reload checkpoint and confirms only a ve
     assert.throws(() => policy.validateNativeConfirmation(receipt, staged, ownId), error => error.code === 'OUTCOME_UNKNOWN' && error.details.outcomeUnknown);
 });
 
+test('confirmed external self reload is not duplicated', () => {
+  const confirmed = { native: { ...native, reloadEvidence: { method: 'chrome-success-notification' } }, verification: { live: 'pending' } };
+  assert.equal(policy.shouldStartOwnReload(true, confirmed, true, ownId), false);
+  assert.deepEqual(policy.ownCompletionPlan(confirmed, ownId), { action: 'complete', confirm: false, cleanup: false });
+});
+
+test('restored native holds prefer the dispatched scope over receipt metadata', () => {
+  for (const [command, expected] of [
+    [{ fileScope: ['Default'] }, ['Default']],
+    [{ fileScope: ['Default'], result: { fileScope: ['Default', 'Profile 1'] } }, ['Default']],
+    [{ result: { fileScope: ['Profile 1'] } }, ['Profile 1']],
+    [{ result: { native: { fileScope: ['Default'] } } }, ['Default']],
+    [{ result: { native: {} } }, undefined],
+  ]) assert.deepEqual(policy.holdFileScope(command), expected);
+});
+
 test('accepted own errors and fleet completeness retain unknown gates until runtime proof', () => {
   const error = { code: 'PACKAGE_CHANGED' }, partial = { native: staged };
   const unknown = policy.acceptedOwnError(partial, error, false, ownId);
@@ -227,4 +243,32 @@ test('accepted own errors and fleet completeness retain unknown gates until runt
     [[{ status: 'completed', result: { verification: { live: 'unbound' }, native } }], 1, false],
     [[{ status: 'unknown', result: { verification: { live: 'verified' } } }], 1, false],
   ]) assert.equal(policy.fleetUpdateComplete(profiles, count), complete);
+});
+
+test('only explicit matching no-dispatch evidence can close an outstanding native request', () => {
+  const prior = { status: 'unknown', operation: 'extensions.native.install' };
+  const missing = { status: 'unknown', requestId: 'worker-id', error: { code: 'REQUEST_NOT_FOUND' } };
+  const proof = { ...missing, error: { ...missing.error, details: { dispatched: false } } };
+  for (const [command, observed, live, expected] of [
+    [prior, missing, false, 'confirm'],
+    [prior, proof, false, 'close'],
+    [{ ...prior, status: 'sent' }, proof, false, 'close'],
+    [prior, proof, true, 'ignore'],
+    [prior, { ...proof, requestId: 'other-id' }, false, 'ignore'],
+    [prior, { ...proof, status: 'running' }, false, 'ignore'],
+    [{ ...prior, status: 'completed' }, proof, false, 'ignore'],
+    [{ ...prior, operation: 'extensions.native.disable' }, proof, false, 'ignore'],
+    [{ ...prior, result: {} }, proof, false, 'ignore'],
+    [{ ...prior, result: { fileScope: ['Default'] } }, proof, false, 'close'],
+    [{ ...prior, result: { native: { action: 'install' }, fileScope: ['Default'] } }, proof, false, 'ignore'],
+    [undefined, proof, false, 'ignore'],
+  ]) assert.equal(policy.missingNativeStatusPlan(command, observed, 'worker-id', live), expected);
+});
+
+test('native admission reports the first uncertain request for this browser group', () => {
+  const gate = { requestId: 'first', commandId: 'row-1' };
+  const holds = [{ group: 'other', gate: { requestId: 'elsewhere' } },
+    { group: 'browser', gate }, { group: 'browser', gate: { requestId: 'second' } }];
+  for (const [group, expected] of [['browser', gate], ['missing', undefined]])
+    assert.deepEqual(policy.nativeHoldBlocker(holds, group), expected);
 });

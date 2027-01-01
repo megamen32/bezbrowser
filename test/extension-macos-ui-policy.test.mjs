@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appleEventsFailure, nativeStepOutcome, stepSucceeded } from '../scripts/lib/extension-macos-ui-policy.mjs';
+import { appleEventsFailure, nativeStepOutcome, stepSucceeded, storeNeedsProfileCheck, storeRegistration, storeVerificationFailure } from '../scripts/lib/extension-macos-ui-policy.mjs';
 
 const program = '/opt/bezbrowser/runtimes/node/bin/node';
 const outcome = (mode, receipt, stderr) => nativeStepOutcome({ mode, stdout: receipt && JSON.stringify(receipt), stderr, program });
 
 test('every native step has exactly one successful status', () => {
   for (const [mode, status] of [['profile', 'ready'], ['probe', 'ready'], ['developer', 'ready'], ['press', 'reloaded'],
-    ['install', 'installed'], ['store', 'installed'], ['remove', 'removed']]) {
+    ['install', 'installed'], ['store', 'confirmed'], ['remove', 'removed']]) {
     assert.equal(stepSucceeded(mode, status), true, mode);
     assert.equal(outcome(mode, { status }).ok, true, mode);
     assert.equal(stepSucceeded(mode, 'unknown'), false, mode);
     assert.equal(stepSucceeded(mode, undefined), false, mode);
   }
+  assert.equal(stepSucceeded('store', 'installed'), false);
   assert.equal(stepSucceeded('press', 'ready'), false);
   assert.equal(stepSucceeded('other', undefined), false);
 });
@@ -39,5 +40,40 @@ test('a refusal is definite, a lost answer after a press is not', () => {
     assert.equal(result.code, code);
     assert.equal(result.details.dispatched, dispatched);
     assert.equal(result.details.outcomeUnknown, outcomeUnknown);
+  }
+});
+
+test('a store dialog receipt does not count as a profile registration', () => {
+  const extensionId = 'a'.repeat(32);
+  const fields = { enabled: true, version: '1.2.0', persistent: true, installType: 'normal', preferenceStore: 'Secure Preferences' };
+  const entry = { ...fields, extensionId };
+  const other = { ...fields, extensionId: 'b'.repeat(32) };
+  for (const [entries, expected] of [[[], undefined], [[other], undefined],
+    [[other, entry], { ...fields, installed: true }]]) {
+    assert.deepEqual(storeRegistration(entries, extensionId), expected);
+  }
+});
+
+test('the Store profile is checked after confirmation or possible dispatch, never after a pre-press failure', () => {
+  for (const [error, check] of [[undefined, true], [{ details: { dispatched: true } }, true],
+    [{ details: { dispatched: false } }, false], [new Error('Navigation failed'), false]]) {
+    assert.equal(storeNeedsProfileCheck(error), check);
+  }
+});
+
+test('Store verification distinguishes a missing registration from an unreadable or uncertain profile', () => {
+  const unknown = outcome('store', { status: 'unknown', dispatched: true, reason: 'Chrome lost focus.' });
+  const missing = { code: 'NATIVE_REGISTRATION_NOT_OBSERVED' };
+  const id = 'a'.repeat(32);
+  assert.equal(storeVerificationFailure(undefined, missing, id), missing);
+  for (const [stepError, profileError, cause] of [
+    [unknown, missing, missing.code], [unknown, new SyntaxError(), 'SyntaxError'],
+    [undefined, { code: 'EIO' }, 'EIO'],
+  ]) {
+    const error = storeVerificationFailure(stepError, profileError, id);
+    assert.equal(error.code, 'OPERATION_OUTCOME_UNKNOWN');
+    assert.deepEqual(error.details, { dispatched: true, outcomeUnknown: true, actionMayHaveOccurred: true,
+      extensionId: id, profileVerificationError: cause });
+    if (stepError) assert.equal(error.message, stepError.message);
   }
 });

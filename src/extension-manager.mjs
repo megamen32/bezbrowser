@@ -178,6 +178,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   const byId = new Map(configured.map(profile => [profile.id, profile]));
   const flights = new Map();
   const holds = new Map();
+  const liveWorkers = new Set();
   const statusReads = new Map();
   const selfFinalizations = new Map();
   const recoveryAbort = new AbortController();
@@ -322,20 +323,27 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     }
     return terminalStatus(profile, store.commandFind(prior.requestId, prior.principal), prior.requestId);
   }
-  function retainHold(profile, prior) {
+  function retainHold(profile, prior, { startup = false } = {}) {
     const key = operationKey(prior.principal, prior.requestId);
     let hold = holds.get(key);
     if (hold) return hold;
-    hold = { ...deferred(), commandId: prior.commandId };
+    const gate = { commandId: prior.commandId, requestId: prior.requestId, operation: prior.operation,
+      profileId: profile.id, since: prior.createdAt };
+    hold = { ...deferred(), commandId: prior.commandId, group: groupKey(profile), gate };
     holds.set(key, hold);
     // Recovery never enters profileOperation: it must be able to release the
-    // very gate being held. A missing/uncertain receipt is never an unlock.
+    // very gate being held. Only a terminal receipt or confirmed absence
+    // releases it; an ordinary not-found reply is not enough.
+    const poll = async () => {
+      try { await nativeStatus(profile, prior.requestId, prior.principal, { timeoutMs: 5000 }); } catch {}
+    };
     void (async () => {
+      if (startup) await poll();
       let waitMs = 1000;
       while (!closing && holds.get(key) === hold) {
         await delay(waitMs, undefined, { signal: recoveryAbort.signal, ref: false });
         if (closing || holds.get(key) !== hold) return;
-        try { await nativeStatus(profile, prior.requestId, prior.principal, { timeoutMs: 5000 }); } catch {}
+        await poll();
         waitMs = Math.min(waitMs * 2, 10000);
       }
     })().catch(() => {});
@@ -357,13 +365,23 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const signal = context.signal ? AbortSignal.any([context.signal, recoveryAbort.signal]) : recoveryAbort.signal;
       const statusRequest = requestFor(profile, 'status', namespace(principal, requestId),
         context.recoverStale ? { recoverStale: true } : {});
-      const result = await runWorker(profile, statusRequest, { signal, timeoutMs: context.timeoutMs });
+      const readWorker = request => runWorker(profile, request, { signal, timeoutMs: context.timeoutMs });
+      let result = await readWorker(statusRequest);
+      const missingPlan = () => updatePolicy.missingNativeStatusPlan(store.commandFind(requestId, principal),
+        result, statusRequest.requestId, liveWorkers.has(key) || !holds.has(key));
+      if (!closing && missingPlan() === 'confirm') {
+        // Older or restricted executors may not support the confirmation.
+        result = await readWorker({ ...statusRequest, confirmNotDispatched: true }).catch(() => result);
+      }
       if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
       // A late direct receipt may have reconciled the command during this read.
       const latest = prior && store.commandFind(requestId, principal);
       const completed = terminalStatus(profile, latest, requestId);
       if (completed) return completed;
       const recovery = { waitMs: context.verificationTimeoutMs ?? RECOVERED_RELOAD_VERIFICATION_MS };
+      if (missingPlan() === 'close')
+        return reconcileReceipt(profile, prior, { error: new BrowserError('REQUEST_NOT_FOUND',
+          'The native worker did not dispatch this operation. Use a new requestId to retry.', { dispatched: false }) }, recovery);
       if (updatePolicy.canReconcileNativeStatus(prior, result))
         return reconcileReceipt(profile, prior, { result: result.result }, recovery);
       if (prior && result?.status === 'failed') {
@@ -383,10 +401,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
   for (const prior of store.commandOutstandingNative()) {
     const profile = configured.find(item => prior.browserId === (item.browserId ?? 'profile:' + item.id));
     if (!profile) continue;
-    const hold = retainHold(profile, prior);
-    void profileOperation([...affected(profile), 'native:' + groupKey(profile)], () => hold.promise, { gate: {
-      commandId: prior.commandId, operation: prior.operation, profileId: profile.id, since: prior.createdAt,
-    } }).catch(() => {});
+    const hold = retainHold(profile, prior, { startup: true });
+    void profileOperation([...affected(profile, updatePolicy.holdFileScope(prior)), 'native:' + hold.group], () => hold.promise, { gate: hold.gate }).catch(() => {});
   }
   async function verifyLive(profile, native, timeoutMs = 30000, previousBootId) {
     const plan = updatePolicy.liveVerificationPlan(profile, native,
@@ -717,8 +733,12 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       fail('OUTCOME_UNKNOWN', 'The original native operation has no terminal receipt. Inspect its status; it was not dispatched again.',
         { commandId: prior.commandId, requestId, nativeStatus: status.status, outcomeUnknown: true });
     }
+    const group = groupKey(profile);
+    const blocker = updatePolicy.nativeHoldBlocker([...holds.values()], group);
+    if (blocker) fail('PROFILE_BUSY', 'An unresolved native request is holding this browser. Check the blocking request status.',
+      { dispatched: false, ...blocker });
     const browserIds = affected(profile, payload.fileScope);
-    const gate = { operation: 'extensions.native.' + payload.action, profileId: profile.id, since: Date.now() };
+    const gate = { requestId, operation: 'extensions.native.' + payload.action, profileId: profile.id, since: Date.now() };
     const execute = async () => {
       if (closing) fail('SERVER_CLOSING', 'The server is closing.', { dispatched: false });
       if (context.signal?.aborted) fail('ABORTED', 'Cancelled before native dispatch.', { dispatched: false });
@@ -751,7 +771,8 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
       const previousBootId = updatePolicy.recordPreviousNativeBoot(action, args.extensionId, ownExtensionId(args.extensionId))
         ? connected(profile.browserId)?.bootId : undefined;
       store.commandStart({ id: commandId, requestId, requestHash, principal, browserId: profile.browserId ?? 'profile:' + profile.id,
-        operation: 'extensions.native.' + payload.action, taskId: context.taskId, connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
+        operation: 'extensions.native.' + payload.action, taskId: context.taskId, fileScope: payload.fileScope,
+        connectionEpoch: previousBootId ? 'native:' + previousBootId : 'native' });
       gate.since = store.commandFind(requestId, principal).createdAt;
       let lateReceipt;
       const onTerminal = receipt => {
@@ -765,7 +786,11 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
           store.commandFinish(commandId, result);
           return result;
         }
-        const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onTerminal });
+        const onSpawn = child => {
+          liveWorkers.add(flightKey);
+          child.once('close', () => liveWorkers.delete(flightKey));
+        };
+        const native = await runWorker(profile, payload, { signal: context.signal, mutation: true, timeoutMs: args.timeoutMs, onSpawn, onTerminal });
         const resultPlan = updatePolicy.nativeUpdateResultPlan(fromFiles, native, args.extensionId, ownExtensionId(native.extensionId));
         let result = { profileId: profile.id, ...(profile.browserId ? { browserId: profile.browserId } : {}), commandId, requestId, native };
         if (resultPlan === 'finalize-own') {
@@ -796,7 +821,7 @@ export function createExtensionManager({ profiles = [], store, bridge, profileOp
     flights.set(flightKey, entry);
     // Only the response is subject to the caller deadline. The gate stays held
     // until native completion, including after transport loss.
-    void profileOperation([...browserIds, 'native:' + groupKey(profile)], async () => {
+    void profileOperation([...browserIds, 'native:' + group], async () => {
       entry.started = true;
       try { response.resolve(await execute()); }
       catch (error) { response.reject(error); }
