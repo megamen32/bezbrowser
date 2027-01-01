@@ -1,5 +1,8 @@
 //! SQLite and wake-ups are the task runtime's effect adapters.
-use crate::task_policy::{PAGE_SIZE, error, interrupted, page, relate, storage_interrupted};
+use crate::task_policy::{
+    PAGE_SIZE, cancellation_phase, error, interrupted, modern_view, page, relate,
+    storage_interrupted,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::{
@@ -67,7 +70,7 @@ impl RowData {
 
     fn view(&self) -> Value {
         let status = match self.phase.as_str() {
-            "queued" | "dispatched" => "working",
+            "queued" | "dispatched" | "cancelling" => "working",
             other => other,
         };
         let mut out = json!({"taskId":self.id,"status":status,"createdAt":self.created,
@@ -78,6 +81,9 @@ impl RowData {
         {
             out["statusMessage"] = json!(message);
         }
+        if status == "cancelled" {
+            out["statusMessage"] = json!("Cancelled before dispatch.");
+        }
         out
     }
 
@@ -85,6 +91,7 @@ impl RowData {
         match self.phase.as_str() {
             "completed" => Some(Ok(relate(self.outcome, &self.id))),
             "failed" => Some(Err(self.outcome)),
+            "cancelled" => Some(Err(error(-32000, "Task was cancelled"))),
             _ => None,
         }
     }
@@ -136,7 +143,11 @@ impl Store {
         )?;
         let recovery = db.transaction()?;
         let now = now_ms();
-        for (phase, dispatched) in [("queued", false), ("dispatched", true)] {
+        for (phase, dispatched) in [
+            ("queued", false),
+            ("dispatched", true),
+            ("cancelling", true),
+        ] {
             recovery.execute(
                 "UPDATE task SET status='failed', outcome=?, updated_at=? WHERE status=?",
                 params![interrupted(dispatched).to_string(), now, phase],
@@ -172,7 +183,7 @@ impl Store {
         // Prefer a durable terminal receipt when that transition is writable.
         // If even the failure cannot be stored, expose it in this process.
         let persisted = self.db.lock().unwrap().execute(
-            "UPDATE task SET status='failed', outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status IN ('queued','dispatched')",
+            "UPDATE task SET status='failed', outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status IN ('queued','dispatched','cancelling')",
             params![failure.to_string(), now, id, owner],
         ).map_err(storage_error);
         if persisted.is_ok() {
@@ -190,7 +201,7 @@ impl Store {
     }
 
     fn with_storage_failure(&self, mut row: RowData, owner: &str) -> RowData {
-        if matches!(row.phase.as_str(), "queued" | "dispatched") {
+        if matches!(row.phase.as_str(), "queued" | "dispatched" | "cancelling") {
             if let Some((_, failure)) = self
                 .failures
                 .lock()
@@ -208,7 +219,7 @@ impl Store {
         let now = now_ms();
         let db = self.db.lock().unwrap();
         db.execute(
-            "DELETE FROM task WHERE expires_at IS NOT NULL AND expires_at<=? AND status IN ('completed','failed')",
+            "DELETE FROM task WHERE expires_at IS NOT NULL AND expires_at<=? AND status IN ('completed','failed','cancelled')",
             [now],
         )
         .map_err(storage_error)?;
@@ -252,28 +263,51 @@ impl Store {
             Err(err) => ("failed", err),
         };
         let result = self.db.lock().unwrap().execute(
-            "UPDATE task SET status=?, outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status='dispatched'",
+            "UPDATE task SET status=?, outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status IN ('dispatched','cancelling')",
             params![status, data.to_string(), now_ms(), id, owner],
         ).map_err(storage_error);
         self.changed.send_modify(|_| {});
         result.map(|_| ())
     }
 
+    fn read_active(db: &Connection, id: &str, owner: &str, now: i64) -> Result<RowData, Value> {
+        db.query_row(
+            &format!(
+                "{SELECT} WHERE task_id=? AND owner=? AND (expires_at IS NULL OR expires_at>?)"
+            ),
+            params![id, owner, now],
+            RowData::read,
+        )
+        .optional()
+        .map_err(storage_error)?
+        .ok_or_else(|| error(-32602, MISSING))
+    }
+
     fn lookup(&self, id: &str, owner: &str, now: i64) -> Result<RowData, Value> {
-        self.db
-            .lock()
-            .unwrap()
-            .query_row(
-                &format!(
-                    "{SELECT} WHERE task_id=? AND owner=? AND (expires_at IS NULL OR expires_at>?)"
-                ),
-                params![id, owner, now],
-                RowData::read,
-            )
-            .optional()
-            .map_err(storage_error)?
-            .ok_or_else(|| error(-32602, MISSING))
+        Self::read_active(&self.db.lock().unwrap(), id, owner, now)
             .map(|row| self.with_storage_failure(row, owner))
+    }
+
+    pub fn get_modern(&self, id: &str, owner: &str) -> Outcome {
+        let row = self.lookup(id, owner, now_ms())?;
+        Ok(modern_view(row.view(), &row.outcome, "complete"))
+    }
+
+    pub fn cancel(&self, id: &str, owner: &str) -> Result<(), Value> {
+        let now = now_ms();
+        let db = self.db.lock().unwrap();
+        let row = self.with_storage_failure(Self::read_active(&db, id, owner, now)?, owner);
+        if let Some(phase) = cancellation_phase(&row.phase) {
+            db.execute(
+                "UPDATE task SET status=?, updated_at=? WHERE task_id=? AND owner=?",
+                params![phase, now, id, owner],
+            )
+            .map_err(storage_error)?;
+            self.changed.send_modify(|_| {});
+        }
+        // Dispatch has no rollback. Keep its observer alive and publish its
+        // actual terminal receipt instead of dropping the bridge response.
+        Ok(())
     }
 
     pub fn get(&self, id: &str, owner: &str) -> Outcome {
@@ -337,6 +371,8 @@ mod tests {
         for (phase, status, outcome) in [
             ("queued", "working", Value::Null),
             ("dispatched", "working", Value::Null),
+            ("cancelling", "working", Value::Null),
+            ("cancelled", "cancelled", Value::Null),
             ("completed", "completed", json!({"content":[]})),
             ("failed", "failed", error(-32603, "Unknown outcome")),
         ] {
@@ -354,10 +390,10 @@ mod tests {
             assert_eq!(view["ttl"], 1000);
             assert_eq!(
                 view["statusMessage"],
-                if phase == "failed" {
-                    json!("Unknown outcome")
-                } else {
-                    Value::Null
+                match phase {
+                    "failed" => json!("Unknown outcome"),
+                    "cancelled" => json!("Cancelled before dispatch."),
+                    _ => Value::Null,
                 }
             );
             assert_eq!(
@@ -365,6 +401,7 @@ mod tests {
                 match phase {
                     "completed" => Some(Ok(relate(outcome, "sample"))),
                     "failed" => Some(Err(outcome)),
+                    "cancelled" => Some(Err(error(-32000, "Task was cancelled"))),
                     _ => None,
                 }
             );

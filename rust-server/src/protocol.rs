@@ -55,6 +55,17 @@ pub fn reply(
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
+pub(crate) fn discover(catalog: &Value) -> Value {
+    use crate::task_policy::{EXTENSION, REVISION};
+    json!({
+        "supportedVersions":[REVISION],
+        "capabilities":{"tools":{"listChanged":true},"extensions":{EXTENSION:{}}},
+        "instructions":catalog["instructions"],
+        "resultType":"complete", "ttlMs":0, "cacheScope":"private",
+        "_meta":{"io.modelcontextprotocol/serverInfo":{"name":NAME,"version":catalog["version"]}}
+    })
+}
+
 pub fn tool_result(mut value: Value, prefix: Value) -> Value {
     let mut content = vec![];
     if value["image"]["data"].is_string() && value["image"]["mimeType"].is_string() {
@@ -77,6 +88,22 @@ pub fn tool_result(mut value: Value, prefix: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_only_advertises_the_supported_modern_revision_and_capabilities() {
+        for (version, instructions) in [("0.8.0", "try"), ("0.8.1", "update")] {
+            let reply = discover(&json!({"version":version,"instructions":instructions}));
+            assert_eq!(reply["supportedVersions"], json!(["2026-07-28"]));
+            assert_eq!(
+                reply["capabilities"],
+                json!({"tools":{"listChanged":true},"extensions":{"io.modelcontextprotocol/tasks":{}}})
+            );
+            assert_eq!(
+                reply["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
+                version
+            );
+            assert_eq!(reply["instructions"], instructions);
+        }
+    }
     #[test]
     fn tool_results_keep_images_and_structured_content() {
         for (value, wanted) in [
