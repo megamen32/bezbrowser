@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { withMacExtensionReload, withMacExtensionInstall, withMacDeveloperMode, checkMacConsoleSession, checkMacAccessibility } from '../scripts/extension-worker-macos-reload.mjs';
+import { withMacExtensionReload, withMacExtensionInstall, withMacStoreInstall, withMacDeveloperMode, checkMacConsoleSession, checkMacAccessibility } from '../scripts/extension-worker-macos-reload.mjs';
 
 const id = 'abcdefghijklmnopabcdefghijklmnop';
 const directory = '/Users/fixture/extensions/demo';
@@ -267,6 +267,42 @@ test('install persists its mutation boundary before an unknown native result and
   }, api), error => error === unknown);
   assert.deepEqual(steps, ['open', 'profile', 'detail', 'journal', 'install', 'close']);
   assert.deepEqual(closed, [7]);
+});
+
+test('Store install waits for the profile even when the Add extension press loses focus', async () => {
+  const url = `https://chromewebstore.google.com/detail/${id}`;
+  const dispatched = Object.assign(new Error('Chrome lost focus.'), { code: 'OUTCOME_UNKNOWN', details: { dispatched: true } });
+  const denied = Object.assign(new Error('Chrome did not show a dialog.'), { code: 'EXTENSION_RELOAD_UNAVAILABLE' });
+  const missing = Object.assign(new Error('The profile does not hold this extension.'), { code: 'NATIVE_REGISTRATION_NOT_OBSERVED' });
+  for (const [stepError, profileError, expectedError, verify] of [
+    [undefined, undefined, undefined, true], [dispatched, undefined, undefined, true],
+    [undefined, missing, missing.code, true], [dispatched, missing, 'OPERATION_OUTCOME_UNKNOWN', true],
+    [denied, undefined, denied.code, false],
+  ]) {
+    const { api, steps } = fixture();
+    api.navigate = async (_tab, target) => { assert.equal(target, url); steps.push('navigate'); };
+    const nativeStep = api.nativeStep;
+    api.nativeStep = async (mode, tab) => {
+      const receipt = await nativeStep(mode, tab);
+      if (mode !== 'store') return receipt;
+      if (stepError) throw stepError;
+      return { status: 'confirmed' };
+    };
+    const install = withMacStoreInstall(binding, { extensionId: id, url }, async () => {
+      steps.push('verify');
+      if (profileError) throw profileError;
+      return { installed: true, preferenceStore: 'Secure Preferences' };
+    }, api);
+    if (expectedError) await assert.rejects(install, { code: expectedError });
+    else {
+      const result = await install;
+      assert.equal(result.installed, true);
+      assert.equal(result.ui.nativeRegistration, 'observed');
+      assert.equal(result.ui.preferenceStore, 'Secure Preferences');
+      assert.equal(result.ui.status, stepError ? undefined : 'confirmed');
+    }
+    assert.deepEqual(steps, ['open', 'profile', 'navigate', 'store', 'close', ...(verify ? ['verify'] : [])]);
+  }
 });
 
 test('a failed install journal write prevents the native install', async () => {

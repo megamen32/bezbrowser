@@ -17,7 +17,7 @@ export function journalInspectionPlan(journal, ownerAlive) {
   return { action: 'return', journal: { ...journal, status: 'unknown', error: { code: 'OPERATION_OUTCOME_UNKNOWN',
     message: 'The original executor exited without a final receipt. Inspect this operation before issuing another mutation.',
     details: { outcomeUnknown: true, actionMayHaveOccurred: journal.shutdownStarted === true || Boolean(journal.fileUpdate?.backupPath) ||
-      ['reloading-extension', 'installing-extension', 'adopting-existing'].includes(journal.phase),
+      ['reloading-extension', 'installing-extension', 'uninstalling-extension', 'adopting-existing'].includes(journal.phase),
     phase: journal.phase, journalPath: journal.journalPath, importReceiptPath: journal.importReceiptPath } } } };
 }
 
@@ -132,7 +132,8 @@ export const restartRequested = request => request.lifecycle === 'restart' || re
 export function uninstallPlan({ platform, family, request, installed }) {
   if (restartRequested(request)) return { action: 'restart' };
   if (!installed) return { action: 'absent' };
-  if (platform === 'darwin' && family === 'chrome') return { action: 'ui' };
+  if (family === 'chrome' && platform === 'darwin') return { action: 'mac-ui' };
+  if (family === 'chrome' && platform === 'linux') return { action: 'linux-ui' };
   return { action: 'stop', code: 'UNINSTALL_NEEDS_RESTART', next_action: 'lifecycle:"restart"',
     message: 'This browser removes an extension only with a restart, so nothing was removed. '
       + 'Repeat with lifecycle:"restart" and confirmRestart:true: that closes and reopens every window of this browser.' };
@@ -222,4 +223,13 @@ export function restartGuardPlan({ confirmRestart = false, browserRunning = fals
       + 'including every open window of the other profiles of the same user-data directory: ' + peers.join(', ') + '. '
       + 'Repeat with confirmRestart:true, or leave the restart out: install without lifecycle and a files update keep the browser open.',
     details: { peerProfiles: peers, restartScope: 'browser', dispatched: false } };
+}
+
+// The operation slot is either a directory claimed by a mutation or an
+// exclusive, empty file that prevents a late mutation from claiming it.
+export function missingReceiptPlan({ entry, uid, guiReserved, confirmNotDispatched }) {
+  if (entry?.isDirectory()) return 'read-journal';
+  if (entry?.isFile() && entry.uid === uid && entry.size === 0) return 'not-dispatched';
+  if (guiReserved) return 'unknown';
+  return !entry && confirmNotDispatched === true ? 'reserve-absence' : 'unknown';
 }
