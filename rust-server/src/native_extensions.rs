@@ -78,7 +78,13 @@ fn namespace(principal: &str, request_id: &str) -> String {
 fn payload(action: Action, args: &Value, worker_id: &str) -> Result<Value, Value> {
     let extra: &[&str] = match action {
         Action::Install => &["extensionId", "source", "lifecycle"],
-        Action::Update => &["extensionId", "source", "lifecycle", "updateMode", "verificationTimeoutMs"],
+        Action::Update => &[
+            "extensionId",
+            "source",
+            "lifecycle",
+            "updateMode",
+            "verificationTimeoutMs",
+        ],
         Action::Uninstall => &["extensionId", "lifecycle"],
         Action::Status => &["verificationTimeoutMs"],
     };
@@ -278,7 +284,14 @@ pub(crate) async fn run(
             let mut status = status_result(profile, request_id, &worker_id, result)?;
             if status["result"]["native"]["action"] == "update_files" {
                 let result = status["result"].take();
-                status["result"] = crate::native_update::verify(bridge, catalog, result, None, verification_timeout_ms).await?;
+                status["result"] = crate::native_update::verify(
+                    bridge,
+                    catalog,
+                    result,
+                    None,
+                    verification_timeout_ms,
+                )
+                .await?;
             }
             Ok(status)
         }
@@ -287,7 +300,8 @@ pub(crate) async fn run(
             crate::native_update::ordinary_extension(catalog, id)?;
             let observed = worker::observe_mutation(invocation).await;
             let result = mutation_receipt(profile, request_id, &worker_id, observed)?;
-            crate::native_update::verify(bridge, catalog, result, Some(id), verification_timeout_ms).await
+            crate::native_update::verify(bridge, catalog, result, Some(id), verification_timeout_ms)
+                .await
         }
         Action::Install | Action::Uninstall => {
             let observed = worker::observe_mutation(invocation).await;
