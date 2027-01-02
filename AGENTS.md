@@ -11,7 +11,7 @@
 
 ## Which server to edit
 
-Before editing, use the `current-implementation` skill and read [IMPLEMENTATION.json](IMPLEMENTATION.json). Follow `develop` for server work and verify `runtime` separately before making deployment claims. For a necessary legacy fix, explain it in the PR description on a `Legacy-Change:` line.
+Before editing, identify the implementation to develop separately from the actually shipped or running version. New server work goes to `rust-server/src/` (Cargo manifest `rust-server/Cargo.toml`, integration branch `main`). Verify a release and its entry point before claiming deployment: Node still ships via `src/cli.mjs`, Rust production acceptance and rollback remain separate. [CI marks](ci-marks.toml) freeze the exact retiring Node files; an exception must be explicit, reviewed, and follow the shared CI-mark protocol. The shared SDK, extension, and catalog are not retired; [migration plan](docs/RUST_SERVER_MIGRATION.md).
 
 ## Требования владельца — в дереве пастуха
 

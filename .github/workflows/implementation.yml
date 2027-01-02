@@ -13,8 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      - run: python3 scripts/check_implementation.py "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          LEGACY_PR_BODY: ${{ github.event.pull_request.body }}
+          fetch-depth: 0
+      - uses: megamen32/agent-herder/.github/actions/ci-marks@459dde0939c05481dfa8caaa4b9d1a9d19164ca7
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          strict: 'true'
