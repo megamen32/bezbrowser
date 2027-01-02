@@ -553,11 +553,13 @@ test('native extension update requires an exact live metadata receipt', async ()
     await writeFile(executor,`
       import fs from 'node:fs';
       const r=JSON.parse(fs.readFileSync(0,'utf8'));
-      if(r.action!=='update') throw Error('unexpected action');
+      if(r.action!=='update_files') throw Error('unexpected action');
       fs.appendFileSync(process.argv[2],r.requestId+'\\n');
       process.stdout.write(JSON.stringify({ok:true,result:{requestId:r.requestId,
-        action:'update',extensionId:r.extensionId,version:'2.0',enabled:true}}));
+        action:'update_files',extensionId:r.extensionId,version:'2.0',enabled:true,
+        reloadScope:'extension',reloadEvidence:{kind:'synthetic'},afterFingerprint:'0'.repeat(64)}}));
     `);
+    await mkdir(join(dir,'package'));
     return {extensionProfiles:[{id:'bound',browserId:fixtureBrowserId,
       userDataDir:dir,directory:'Default',expectedHost:hostname(),expectedUid:userInfo().uid,
       executor:{command:process.execPath,args:[executor,join(dir,'calls')]}}]};
@@ -567,7 +569,7 @@ test('native extension update requires an exact live metadata receipt', async ()
     const ws=await fixturePeer(base,deviceKey,'update-fixture',[],'0.4.6',extension);
     try {
       const args={action:'update',profileId:'bound',extensionId,requestId:'update-fixture',
-        source:{query:'synthetic fixture'},verificationTimeoutMs:1000};
+        source:join(dir,'package'),updateMode:'files',verificationTimeoutMs:1000};
       const call=async arguments_=>(await rpc('tools/call',{name:'browser_extensions',arguments:arguments_})).result;
       const updated=await call(args);
       assert.equal(updated.isError,undefined,JSON.stringify(updated));

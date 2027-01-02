@@ -12,6 +12,7 @@ mod task_store;
 mod extension_reads;
 mod extension_worker;
 mod native_extensions;
+mod native_update;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -148,7 +149,7 @@ async fn rpc(
     }
     if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
         let outcome = match call {
-            Ok(call) => native_extensions::run(call).await,
+            Ok(call) => native_extensions::run(call, &app.bridge, &app.catalog).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));

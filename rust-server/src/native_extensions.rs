@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Install,
+    Update,
     Uninstall,
     Status,
 }
@@ -18,6 +19,8 @@ pub(crate) struct Call<'a> {
     request_id: &'a str,
     worker_id: String,
     invocation: Probe<'a>,
+    extension_id: Option<&'a str>,
+    verification_timeout_ms: u64,
 }
 
 fn action(profiles: &[Profile], request: &Value) -> Option<Action> {
@@ -31,6 +34,7 @@ fn action(profiles: &[Profile], request: &Value) -> Option<Action> {
     let args = &params["arguments"];
     match args["action"].as_str()? {
         "install" => Some(Action::Install),
+        "update" => Some(Action::Update),
         "status" => Some(Action::Status),
         "uninstall"
             if ["profile", "profileIds", "profileId"]
@@ -74,8 +78,9 @@ fn namespace(principal: &str, request_id: &str) -> String {
 fn payload(action: Action, args: &Value, worker_id: &str) -> Result<Value, Value> {
     let extra: &[&str] = match action {
         Action::Install => &["extensionId", "source", "lifecycle"],
+        Action::Update => &["extensionId", "source", "lifecycle", "updateMode", "verificationTimeoutMs"],
         Action::Uninstall => &["extensionId", "lifecycle"],
-        Action::Status => &[],
+        Action::Status => &["verificationTimeoutMs"],
     };
     let allowed = ["action", "profileId", "browserId", "requestId", "timeoutMs"];
     if args.as_object().is_none_or(|fields| {
@@ -99,6 +104,7 @@ fn payload(action: Action, args: &Value, worker_id: &str) -> Result<Value, Value
     let mut input = json!({
         "action": match action {
             Action::Install => "install",
+            Action::Update => "update_files",
             Action::Uninstall => "uninstall",
             Action::Status => "status",
         },
@@ -120,7 +126,10 @@ fn payload(action: Action, args: &Value, worker_id: &str) -> Result<Value, Value
             .cloned()
             .ok_or_else(|| fail("SOURCE_REQUIRED", "Supply an extension source for install."))?;
     }
-    if action == Action::Uninstall || args.get("extensionId").is_some() {
+    if action == Action::Update {
+        input["source"] = crate::native_update::file_source(args)?;
+    }
+    if matches!(action, Action::Uninstall | Action::Update) || args.get("extensionId").is_some() {
         let id = args["extensionId"]
             .as_str()
             .filter(|id| id.len() == 32 && id.bytes().all(|c| (b'a'..=b'p').contains(&c)))
@@ -173,6 +182,7 @@ pub(crate) fn plan<'a>(
         let worker_id = namespace(&principal(headers)?, request_id);
         let input = payload(action, args, &worker_id)?;
         let profile = worker::select_profile(profiles, args)?;
+        let verification_timeout_ms = crate::native_update::verification_timeout(args)?;
         let invocation = worker::invocation(profile, args, input)?;
         Ok(Call {
             action,
@@ -180,6 +190,8 @@ pub(crate) fn plan<'a>(
             request_id,
             worker_id,
             invocation,
+            extension_id: args["extensionId"].as_str(),
+            verification_timeout_ms,
         })
     })())
 }
@@ -246,18 +258,36 @@ fn mutation_receipt(
     }
 }
 
-pub(crate) async fn run(call: Call<'_>) -> Result<Value, Value> {
+pub(crate) async fn run(
+    call: Call<'_>,
+    bridge: &bezbrowser_bridge::Bridge,
+    catalog: &Value,
+) -> Result<Value, Value> {
     let Call {
         action,
         profile,
         request_id,
         worker_id,
         invocation,
+        extension_id,
+        verification_timeout_ms,
     } = call;
     match action {
         Action::Status => {
             let result = worker::run_probe(invocation).await?;
-            status_result(profile, request_id, &worker_id, result)
+            let mut status = status_result(profile, request_id, &worker_id, result)?;
+            if status["result"]["native"]["action"] == "update_files" {
+                let result = status["result"].take();
+                status["result"] = crate::native_update::verify(bridge, catalog, result, None, verification_timeout_ms).await?;
+            }
+            Ok(status)
+        }
+        Action::Update => {
+            let id = extension_id.expect("validated update extension id");
+            crate::native_update::ordinary_extension(catalog, id)?;
+            let observed = worker::observe_mutation(invocation).await;
+            let result = mutation_receipt(profile, request_id, &worker_id, observed)?;
+            crate::native_update::verify(bridge, catalog, result, Some(id), verification_timeout_ms).await
         }
         Action::Install | Action::Uninstall => {
             let observed = worker::observe_mutation(invocation).await;
