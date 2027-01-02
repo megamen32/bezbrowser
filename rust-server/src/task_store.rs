@@ -13,13 +13,14 @@ use std::{
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 type Outcome = Result<Value, Value>;
 
 pub struct Store {
     db: Mutex<Connection>,
     changed: watch::Sender<bool>,
+    updates: broadcast::Sender<(String, String)>,
     // When the disk cannot take a final write after bounded retries, expose
     // the failure to this exact task's owner until restart/expiry. A restart
     // still uses the durable queued/dispatched recovery rule.
@@ -158,9 +159,23 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             changed,
+            updates: broadcast::channel(256).0,
             failures: Mutex::new(BTreeMap::new()),
             _state_lock: state_lock,
         })
+    }
+
+    pub(crate) fn updates(&self) -> broadcast::Receiver<(String, String)> {
+        self.updates.subscribe()
+    }
+
+    fn wake_task(&self, id: &str, owner: &str) {
+        self.changed.send_modify(|_| {});
+        let _ = self.updates.send((owner.to_owned(), id.to_owned()));
+    }
+
+    pub(crate) fn changes(&self) -> watch::Receiver<bool> {
+        self.changed.subscribe()
     }
 
     pub fn close_waiters(&self) {
@@ -187,7 +202,7 @@ impl Store {
             params![failure.to_string(), now, id, owner],
         ).map_err(storage_error);
         if persisted.is_ok() {
-            self.changed.send_modify(|_| {});
+            self.wake_task(id, owner);
             return;
         }
         let mut failures = self.failures.lock().unwrap();
@@ -197,7 +212,7 @@ impl Store {
             (ttl.map(|value| now.saturating_add(value as i64)), failure),
         );
         drop(failures);
-        self.changed.send_modify(|_| {});
+        self.wake_task(id, owner);
     }
 
     fn with_storage_failure(&self, mut row: RowData, owner: &str) -> RowData {
@@ -266,7 +281,7 @@ impl Store {
             "UPDATE task SET status=?, outcome=?, updated_at=? WHERE task_id=? AND owner=? AND status IN ('dispatched','cancelling')",
             params![status, data.to_string(), now_ms(), id, owner],
         ).map_err(storage_error);
-        self.changed.send_modify(|_| {});
+        self.wake_task(id, owner);
         result.map(|_| ())
     }
 
@@ -303,7 +318,7 @@ impl Store {
                 params![phase, now, id, owner],
             )
             .map_err(storage_error)?;
-            self.changed.send_modify(|_| {});
+            self.wake_task(id, owner);
         }
         // Dispatch has no rollback. Keep its observer alive and publish its
         // actual terminal receipt instead of dropping the bridge response.

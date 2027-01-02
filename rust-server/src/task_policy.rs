@@ -135,13 +135,20 @@ fn capability(params: &Value) -> bool {
         .is_some_and(|entry| entry.is_empty())
 }
 
-fn modern_command<'a>(method: &str, params: &'a Value) -> Command<'a> {
+pub(crate) fn require_capability(params: &Value) -> Result<(), Value> {
     if !capability(params) {
         let mut failure = error(
             -32021,
             "The request must declare the Tasks extension capability",
         );
         failure["data"] = json!({"requiredCapabilities":{"extensions":{EXTENSION:{}}}});
+        return Err(failure);
+    }
+    Ok(())
+}
+
+fn modern_command<'a>(method: &str, params: &'a Value) -> Command<'a> {
+    if let Err(failure) = require_capability(params) {
         return Command::Error(failure);
     }
     let Some(id) = params["taskId"].as_str().filter(|id| !id.is_empty()) else {

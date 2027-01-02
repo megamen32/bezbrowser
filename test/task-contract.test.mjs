@@ -214,7 +214,7 @@ async function exercise(binary, faultPhase = null, permanent = false, subscripti
       subscriptionTaskId = selectedId;
       assert.ok(selectedId, JSON.stringify(queued));
       await subscriptionDispatch;
-      const params = {notifications:{taskIds:[selectedId]}};
+      const params = {notifications:{taskIds:[selectedId, selectedId], toolsListChanged:true}};
       assert.equal((await modern('subscriptions/listen',params,{client:'bob'})).error?.code,-32602);
       assert.equal((await modern('subscriptions/listen',params,{capabilities:{}})).error?.code,-32021);
       const controller = new AbortController();
@@ -244,15 +244,37 @@ async function exercise(binary, faultPhase = null, permanent = false, subscripti
           }
         }
       }
+      let extra;
       try {
         await collect(list=>list.length>0);
         assert.equal(messages[0].method,'notifications/subscriptions/acknowledged');
-        assert.deepEqual(messages[0].params.notifications.taskIds,[selectedId]);
+        assert.deepEqual(messages[0].params.notifications,{taskIds:[selectedId], toolsListChanged:true});
+        await collect(list=>list.some(m=>m.method==='notifications/tasks'&&m.params.status==='working'));
         browser.send(JSON.stringify({type:'result',id:subscriptionFrame.id,epoch:subscriptionFrame.epoch,result:{value:42}}));
         await collect(list=>list.some(m=>m.method==='notifications/tasks'&&m.params.status==='completed'));
+        const completedNotice=messages.find(m=>m.method==='notifications/tasks'&&m.params.status==='completed');
+        assert.deepEqual(completedNotice.params.result.structuredContent,{value:42});
         assert.ok(messages.filter(m=>m.method==='notifications/tasks').every(m=>m.params.taskId===selectedId));
-        assert.ok(messages.every(m=>m.params?._meta?.['io.modelcontextprotocol/subscriptionId']!==undefined));
-      } finally {controller.abort();await reader.cancel().catch(()=>{});}
+        if (binary) {
+          const extraId='catalog-peer', extraBoot='second';
+          extra=new WebSocket(base.replace('http:', 'ws:')+'/bridge');
+          const receiveExtra=async()=>JSON.parse((await once(extra,'message',{signal:AbortSignal.timeout(5000)}))[0]);
+          const challenge=await receiveExtra();
+          const proof=createHmac('sha256',deviceKey)
+            .update(`bezbrowser:v1:${challenge.nonce}:${extraId}:${extraBoot}`).digest('hex');
+          extra.send(JSON.stringify({type:'hello',protocol:1,browserId:extraId,bootId:extraBoot,proof,
+            tabTools:[{...tabTools[0],name:'browser_subscription_fixture'}]}));
+          assert.equal((await receiveExtra()).type,'welcome');
+          await collect(list=>list.some(m=>m.method==='notifications/tools/list_changed'));
+          const listing=await modern('tools/list',{});
+          assert.ok(listing.result.tools.some(tool=>tool.name==='browser_subscription_fixture'));
+        }
+        assert.ok(messages.every(m=>m.params?._meta?.['io.modelcontextprotocol/subscriptionId']===id));
+      } finally {
+        extra?.terminate();
+        controller.abort();
+        await reader.cancel().catch(()=>{});
+      }
       assert.equal(effects.get('subscription-held'),1);
     }
     const interrupted = await evaluate('held');

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
@@ -30,6 +30,7 @@ struct Peer {
 
 #[derive(Clone)]
 pub struct Bridge {
+    connections: watch::Sender<()>,
     key: hmac::Key,
     peers: Arc<Mutex<Vec<Peer>>>,
 }
@@ -70,6 +71,7 @@ impl Bridge {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, device_key.as_bytes()),
             peers: Default::default(),
+            connections: watch::Sender::new(()),
         }
     }
     pub fn router(self) -> Router {
@@ -81,6 +83,11 @@ impl Bridge {
             }),
         )
     }
+    /// A coalesced wake-up; consumers read the current authenticated peer set.
+    pub fn connections(&self) -> watch::Receiver<()> {
+        self.connections.subscribe()
+    }
+
     pub async fn list(&self) -> Vec<Value> {
         self.peers
             .lock()
@@ -172,6 +179,7 @@ impl Bridge {
                 pending: HashMap::new(),
             });
         }
+        self.connections.send_replace(());
         let reason = if send(&mut socket, welcome).await {
             eprintln!(
                 "[bezbrowser] bridge connected browserId={browser} bootId={boot} epoch={epoch}"
@@ -184,6 +192,7 @@ impl Bridge {
             .lock()
             .unwrap()
             .retain(|p| p.info["epoch"] != epoch);
+        self.connections.send_replace(());
         eprintln!(
             "[bezbrowser] bridge disconnected browserId={browser} bootId={boot} epoch={epoch} reason={reason}"
         );

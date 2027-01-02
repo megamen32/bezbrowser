@@ -2,7 +2,8 @@
 use crate::extension_worker::fail;
 use bezbrowser_bridge::Bridge;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+use tokio::time::{Instant, sleep, timeout_at};
 
 pub(crate) fn file_source(args: &Value) -> Result<Value, Value> {
     if args.get("updateMode").is_some_and(|mode| mode != "files") {
@@ -101,6 +102,18 @@ fn epoch(peers: &[Value], browser_id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn observed_metadata(
+    native: &Value,
+    queried_generation: &str,
+    current_generation: Option<&str>,
+    read: Result<Value, Value>,
+) -> Result<Option<Value>, Value> {
+    if current_generation != Some(queried_generation) {
+        return Ok(None);
+    }
+    read.ok().map(|raw| metadata(native, raw)).transpose()
+}
+
 pub(crate) async fn verify(
     bridge: &Bridge,
     catalog: &Value,
@@ -118,21 +131,30 @@ pub(crate) async fn verify(
     let Some(browser_id) = result["browserId"].as_str() else {
         return Ok(result);
     };
-    let Some(generation) = epoch(&bridge.list().await, browser_id) else {
-        return Ok(result);
-    };
-    let read = bridge
-        .command(json!({"operation":"extensions.get","browserId":browser_id,
-        "expectedEpoch":generation,"args":{"extensionId":id},"timeoutMs":timeout_ms}))
-        .await;
-    // A read addressed to the exact generation cannot silently verify another browser.
-    if epoch(&bridge.list().await, browser_id).as_deref() != Some(&generation) {
-        return Ok(result);
-    }
-    if let Ok(raw) = read {
-        let actual = metadata(native, raw)?;
-        result["verification"] = json!({"nativeReceipt":true,"live":"verified",
-            "extension":actual,"browserId":browser_id});
+    let mut connections = bridge.connections();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if let Some(generation) = epoch(&bridge.list().await, browser_id) {
+            let read_timeout = (remaining.as_millis() as u64).clamp(1, 10_000);
+            let request = json!({"operation":"extensions.get","browserId":browser_id,
+                "expectedEpoch":generation,"args":{"extensionId":id},"timeoutMs":read_timeout});
+            if let Ok(read) = timeout_at(deadline, bridge.command(request)).await {
+                let current = epoch(&bridge.list().await, browser_id);
+                if let Some(actual) =
+                    observed_metadata(native, &generation, current.as_deref(), read)?
+                {
+                    result["verification"] = json!({"nativeReceipt":true,"live":"verified",
+                        "extension":actual,"browserId":browser_id});
+                    break;
+                }
+            }
+        }
+        // Only the read is retryable. The physical update was already
+        // accepted by the worker and is never dispatched again here.
+        tokio::select! {
+            _ = connections.changed() => {},
+            _ = sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()))) => {},
+        }
     }
     Ok(result)
 }
@@ -160,6 +182,24 @@ mod tests {
         assert!(ordinary_extension(&json!({"ownExtensionIds":["own"]}), "other").is_ok());
         assert!(ordinary_extension(&json!({"ownExtensionIds":["own"]}), "own").is_err());
         assert!(ordinary_extension(&json!({}), "other").is_err());
+    }
+    #[test]
+    fn live_observation_belongs_to_the_queried_generation() {
+        let native = json!({"extensionId":"fixture","version":"2.0","enabled":true});
+        let matching = json!({"id":"fixture","version":"2.0","enabled":true});
+        for (current, read, verified) in [
+            (Some("first"), Ok(matching.clone()), true),
+            (Some("second"), Ok(matching.clone()), false),
+            (None, Ok(matching), false),
+            (Some("first"), Err(json!({"code":"BROWSER_OFFLINE"})), false),
+        ] {
+            assert_eq!(
+                observed_metadata(&native, "first", current, read)
+                    .unwrap()
+                    .is_some(),
+                verified
+            );
+        }
     }
     #[test]
     fn receipt_and_metadata_check_exact_identity_and_version() {

@@ -245,6 +245,12 @@ async function extensionUpgrade(base,deviceKey,rpc,dir,rust) {
     if(rust) {
       assert.ok((await names()).includes(tool),'running Rust server did not discover the new declaration');
       assert.deepEqual(await call(tool,next.args),{title:'Catalog proof'});
+    } else {
+      // The shipped Node server does not implement extension-defined dispatch.
+      // A newer hello must still connect and run the shared tool above.
+      assert.ok(!(await names()).includes(tool));
+      const unknown=await rpc('tools/call',{name:tool,arguments:next.args});
+      assert.ok(unknown.error||unknown.result?.isError,JSON.stringify(unknown));
     }
   } finally { await stop(upgraded); }
 }
@@ -553,11 +559,24 @@ test('native extension update requires an exact live metadata receipt', async ()
     await writeFile(executor,`
       import fs from 'node:fs';
       const r=JSON.parse(fs.readFileSync(0,'utf8'));
-      if(r.action!=='update_files') throw Error('unexpected action');
-      fs.appendFileSync(process.argv[2],r.requestId+'\\n');
-      process.stdout.write(JSON.stringify({ok:true,result:{requestId:r.requestId,
-        action:'update_files',extensionId:r.extensionId,version:'2.0',enabled:true,
-        reloadScope:'extension',reloadEvidence:{kind:'synthetic'},afterFingerprint:'0'.repeat(64)}}));
+      const journal=process.argv[2]+'.'+r.requestId;
+      const previous=fs.existsSync(journal)?JSON.parse(fs.readFileSync(journal,'utf8')):null;
+      const send=result=>process.stdout.write(JSON.stringify({ok:true,result}));
+      if(r.action==='status'){
+        send({requestId:r.requestId,status:previous?'completed':'unknown',...(previous?{result:previous}:{})});
+      } else if(r.action==='update_files'){
+        if(previous){
+          send({...previous,idempotentReplay:true});
+        } else {
+          const receipt={requestId:r.requestId,action:'update_files',extensionId:r.extensionId,version:'2.0',
+            enabled:true,reloadScope:'extension',reloadEvidence:{kind:'synthetic'},afterFingerprint:'0'.repeat(64)};
+          fs.writeFileSync(journal,JSON.stringify(receipt),{flag:'wx'});
+          fs.appendFileSync(process.argv[2],r.requestId+'\\n');
+          send(receipt);
+        }
+      } else {
+        throw Error('unexpected action');
+      }
     `);
     await mkdir(join(dir,'package'));
     return {extensionProfiles:[{id:'bound',browserId:fixtureBrowserId,
@@ -576,6 +595,11 @@ test('native extension update requires an exact live metadata receipt', async ()
       assert.equal(updated.structuredContent.verification.live,'verified');
       assert.deepEqual(updated.structuredContent.verification.extension,extension);
       const before=await readFile(join(dir,'calls'),'utf8');
+      const status=await call({action:'status',profileId:'bound',requestId:args.requestId,verificationTimeoutMs:1000});
+      assert.equal(status.structuredContent.status,'completed',JSON.stringify(status));
+      assert.equal(status.structuredContent.result.verification.live,'verified');
+      assert.equal((await call(args)).structuredContent.verification.live,'verified');
+      assert.equal(await readFile(join(dir,'calls'),'utf8'),before);
       extension.version='1.0';
       const mismatch=await call({...args,requestId:'mismatch'});
       assert.equal(mismatch.isError,true,JSON.stringify(mismatch));
