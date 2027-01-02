@@ -89,6 +89,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bezbrowser-bridge",
+ "futures-util",
  "reqwest",
  "ring",
  "rusqlite",

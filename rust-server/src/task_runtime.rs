@@ -57,7 +57,7 @@ pub async fn handle(
     }
 }
 
-fn identity(headers: &HeaderMap) -> Result<(&str, String), Value> {
+pub(crate) fn identity(headers: &HeaderMap) -> Result<(&str, String), Value> {
     let mut ids = headers.get_all("x-bezbrowser-client-id").iter();
     let client = ids
         .next()

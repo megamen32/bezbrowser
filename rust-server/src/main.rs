@@ -4,6 +4,7 @@ mod protocol;
 mod receipts;
 mod stdio;
 mod stdio_wire;
+mod subscriptions;
 mod tabs;
 mod task_policy;
 mod task_runtime;
@@ -12,6 +13,7 @@ mod task_store;
 mod extension_reads;
 mod extension_worker;
 mod native_extensions;
+mod native_update;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -61,6 +63,7 @@ struct App {
     extension_profiles: Vec<extension_worker::Profile>,
     receipts: receipts::Store,
     tasks: task_store::Store,
+    subscription_slots: Arc<tokio::sync::Semaphore>,
     bridge: bezbrowser_bridge::Bridge,
     leases: lease_store::Store,
     port: u16,
@@ -123,13 +126,16 @@ async fn rpc(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
-    let (mut catalog, peers) = catalog::for_peers(&app.catalog, app.bridge.list().await);
     let modern = task_policy::modern(
         headers
             .get("mcp-protocol-version")
             .and_then(|v| v.to_str().ok()),
         &request,
     );
+    if let Some(plan) = subscriptions::plan(&request, &headers, modern) {
+        return subscriptions::serve(app, &headers, &request, plan).await;
+    }
+    let (mut catalog, peers) = catalog::for_peers(&app.catalog, app.bridge.list().await);
     if let Some(command) = task_policy::plan(&request, modern, &catalog["tools"], &peers) {
         return Json(task_runtime::handle(command, app, &headers, &request, catalog, peers).await)
             .into_response();
@@ -148,7 +154,7 @@ async fn rpc(
     }
     if let Some(call) = native_extensions::plan(&app.extension_profiles, &request, &headers) {
         let outcome = match call {
-            Ok(call) => native_extensions::run(call).await,
+            Ok(call) => native_extensions::run(call, &app.bridge, &app.catalog).await,
             Err(error) => Err(error),
         };
         return rpc_response(&request, &app.catalog, Some(outcome));
@@ -242,6 +248,7 @@ async fn serve(config_path: &std::path::Path) -> Result<()> {
         extension_profiles: config.extension_profiles,
         receipts: receipts::Store::open(&config.state_dir)?,
         tasks: task_store::Store::open(&config.state_dir)?,
+        subscription_slots: Arc::new(tokio::sync::Semaphore::new(subscriptions::MAX_OPEN)),
         bridge: bezbrowser_bridge::Bridge::new(config.device_key),
         leases: lease_store::Store::open(std::path::Path::new(&config.state_dir))?,
         port,

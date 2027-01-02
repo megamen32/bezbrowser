@@ -82,7 +82,7 @@ const tabSchema=(name,properties={})=>({name,description:'Fixture',inputSchema:{
   type:'object',required:['tabId'],properties:{tabId:{type:'integer'},...properties},
 }});
 
-async function fixturePeer(base,key,bootId,tabTools,version) {
+async function fixturePeer(base,key,bootId,tabTools,version,extension) {
   const ws=new WebSocket(base.replace('http:', 'ws:')+'/bridge');
   const receive=async()=>JSON.parse((await once(ws,'message',{signal:AbortSignal.timeout(3000)}))[0]);
   const proof=s=>createHmac('sha256',key).update(s).digest('hex');
@@ -101,6 +101,9 @@ async function fixturePeer(base,key,bootId,tabTools,version) {
         assert.ok(tabTools.some(tool=>tool.name===command.args.name),'call must target a tool declared by this generation');
         assert.equal(command.lease.tabId,fixtureTabId);
         result={bootId,tool:command.args.name};
+      }else if(extension && command.operation==='extensions.get'){
+        assert.equal(command.args.extensionId,extension.id);
+        result=extension;
       }else{
         assert.equal(command.operation,'tabs.list');
         result=[{tabId:fixtureTabId,url:'https://example.org/',title:'test',windowId:1}];
@@ -242,6 +245,12 @@ async function extensionUpgrade(base,deviceKey,rpc,dir,rust) {
     if(rust) {
       assert.ok((await names()).includes(tool),'running Rust server did not discover the new declaration');
       assert.deepEqual(await call(tool,next.args),{title:'Catalog proof'});
+    } else {
+      // The shipped Node server does not implement extension-defined dispatch.
+      // A newer hello must still connect and run the shared tool above.
+      assert.ok(!(await names()).includes(tool));
+      const unknown=await rpc('tools/call',{name:tool,arguments:next.args});
+      assert.ok(unknown.error||unknown.result?.isError,JSON.stringify(unknown));
     }
   } finally { await stop(upgraded); }
 }
@@ -540,4 +549,64 @@ test('browser_extensions reads only the selected live browser profile', async ()
 
   await exercise(undefined, false, {configure, verify});
   if (process.env.BEZ_RUST_BIN) await exercise(process.env.BEZ_RUST_BIN, false, {configure, verify});
+});
+
+
+test('native extension update requires an exact live metadata receipt', async () => {
+  const extensionId='a'.repeat(32);
+  const configure=async dir=>{
+    const executor=join(dir,'fixture-executor.mjs');
+    await writeFile(executor,`
+      import fs from 'node:fs';
+      const r=JSON.parse(fs.readFileSync(0,'utf8'));
+      const journal=process.argv[2]+'.'+r.requestId;
+      const previous=fs.existsSync(journal)?JSON.parse(fs.readFileSync(journal,'utf8')):null;
+      const send=result=>process.stdout.write(JSON.stringify({ok:true,result}));
+      if(r.action==='status'){
+        send({requestId:r.requestId,status:previous?'completed':'unknown',...(previous?{result:previous}:{})});
+      } else if(r.action==='update_files'){
+        if(previous){
+          send({...previous,idempotentReplay:true});
+        } else {
+          const receipt={requestId:r.requestId,action:'update_files',extensionId:r.extensionId,version:'2.0',
+            enabled:true,reloadScope:'extension',reloadEvidence:{kind:'synthetic'},afterFingerprint:'0'.repeat(64)};
+          fs.writeFileSync(journal,JSON.stringify(receipt),{flag:'wx'});
+          fs.appendFileSync(process.argv[2],r.requestId+'\\n');
+          send(receipt);
+        }
+      } else {
+        throw Error('unexpected action');
+      }
+    `);
+    await mkdir(join(dir,'package'));
+    return {extensionProfiles:[{id:'bound',browserId:fixtureBrowserId,
+      userDataDir:dir,directory:'Default',expectedHost:hostname(),expectedUid:userInfo().uid,
+      executor:{command:process.execPath,args:[executor,join(dir,'calls')]}}]};
+  };
+  const verify=async(rpc,dir,{base,deviceKey})=>{
+    const extension={id:extensionId,version:'2.0',enabled:true};
+    const ws=await fixturePeer(base,deviceKey,'update-fixture',[],'0.4.6',extension);
+    try {
+      const args={action:'update',profileId:'bound',extensionId,requestId:'update-fixture',
+        source:join(dir,'package'),updateMode:'files',verificationTimeoutMs:1000};
+      const call=async arguments_=>(await rpc('tools/call',{name:'browser_extensions',arguments:arguments_})).result;
+      const updated=await call(args);
+      assert.equal(updated.isError,undefined,JSON.stringify(updated));
+      assert.equal(updated.structuredContent.verification.live,'verified');
+      assert.deepEqual(updated.structuredContent.verification.extension,extension);
+      const before=await readFile(join(dir,'calls'),'utf8');
+      const status=await call({action:'status',profileId:'bound',requestId:args.requestId,verificationTimeoutMs:1000});
+      assert.equal(status.structuredContent.status,'completed',JSON.stringify(status));
+      assert.equal(status.structuredContent.result.verification.live,'verified');
+      assert.equal((await call(args)).structuredContent.verification.live,'verified');
+      assert.equal(await readFile(join(dir,'calls'),'utf8'),before);
+      extension.version='1.0';
+      const mismatch=await call({...args,requestId:'mismatch'});
+      assert.equal(mismatch.isError,true,JSON.stringify(mismatch));
+      assert.equal(mismatch.structuredContent.error.code,'EXTENSION_VERIFY_MISMATCH');
+      assert.notEqual(await readFile(join(dir,'calls'),'utf8'),before);
+    } finally { ws.terminate(); }
+  };
+  await exercise(undefined,false,{configure,verify});
+  if(process.env.BEZ_RUST_BIN)await exercise(process.env.BEZ_RUST_BIN,false,{configure,verify});
 });
