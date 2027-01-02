@@ -17,4 +17,5 @@ jobs:
       - uses: megamen32/agent-herder/.github/actions/ci-marks@9af489658b7de0c05a129c30d0235cab48edd9c7
         with:
           base: ${{ github.event.pull_request.base.sha }}
-          strict: 'true'
+        env:
+          CI_MARK_STRICT: 'true'
