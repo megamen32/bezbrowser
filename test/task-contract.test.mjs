@@ -15,7 +15,7 @@ const modernVersion = '2026-07-28';
 const tasksExtension = 'io.modelcontextprotocol/tasks';
 const tasksCapability = { extensions: { [tasksExtension]: {} } };
 
-async function exercise(binary, faultPhase = null, permanent = false) {
+async function exercise(binary, faultPhase = null, permanent = false, subscriptions = false) {
   const dir = await mkdtemp(join(tmpdir(), 'bez-task-contract-'));
   const config = join(dir, 'config.json');
   const bearerToken = randomBytes(32).toString('hex');
@@ -83,11 +83,19 @@ async function exercise(binary, faultPhase = null, permanent = false) {
     const dispatched = once(events, 'dispatched', { signal: AbortSignal.timeout(5000) });
     dispatched.catch(() => {});
     const effects = new Map();
+    let subscriptionFrame;
+    const subscriptionDispatch = subscriptions ? once(events, 'subscription', {signal: AbortSignal.timeout(5000)}) : null;
+    subscriptionDispatch?.catch(() => {});
     browser.on('message', raw => {
       const frame = JSON.parse(raw);
       if (frame.type !== 'command') return;
       const expression = (frame.args?.arguments ?? frame.args)?.expression;
       if (expression) effects.set(expression, (effects.get(expression) ?? 0) + 1);
+      if (expression === 'subscription-held') {
+        subscriptionFrame = frame;
+        events.emit('subscription');
+        return;
+      }
       if (expression === 'held') {
         events.emit('dispatched');
         return;
@@ -199,6 +207,54 @@ async function exercise(binary, faultPhase = null, permanent = false) {
     assert.equal(finished.result?.status, 'completed', JSON.stringify(finished));
     assert.deepEqual(finished.result?.result?.structuredContent, { value: 42 });
 
+    let subscriptionTaskId;
+    if (subscriptions) {
+      const queued = await evaluate('subscription-held');
+      const selectedId = queued.result?.task?.taskId;
+      subscriptionTaskId = selectedId;
+      assert.ok(selectedId, JSON.stringify(queued));
+      await subscriptionDispatch;
+      const params = {notifications:{taskIds:[selectedId]}};
+      assert.equal((await modern('subscriptions/listen',params,{client:'bob'})).error?.code,-32602);
+      assert.equal((await modern('subscriptions/listen',params,{capabilities:{}})).error?.code,-32021);
+      const controller = new AbortController();
+      const id = 316;
+      const headers = {authorization: `Bearer ${bearerToken}`, 'content-type':'application/json',
+        accept:'application/json, text/event-stream','x-bezbrowser-client-id':'alice',
+        'mcp-protocol-version':modernVersion,'mcp-method':'subscriptions/listen'};
+      const response = await fetch(`${base}/mcp`, {method:'POST',headers,
+        signal:AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]),
+        body:JSON.stringify({jsonrpc:'2.0',id,method:'subscriptions/listen',params:{...params,
+          _meta:{'io.modelcontextprotocol/protocolVersion':modernVersion,
+            'io.modelcontextprotocol/clientCapabilities':tasksCapability}}})});
+      assert.equal(response.status,200);
+      assert.match(response.headers.get('content-type'), /text\/event-stream/);
+      const reader=response.body.getReader(), messages=[];
+      let buffer='';
+      const decoder=new TextDecoder();
+      async function collect(predicate) {
+        while (!predicate(messages)) {
+          const next=await reader.read();
+          assert.equal(next.done,false,'subscription closed before required notification');
+          buffer += decoder.decode(next.value,{stream:true});
+          let end;
+          while ((end=buffer.indexOf('\n\n'))!==-1) {
+            const frame=buffer.slice(0,end);buffer=buffer.slice(end+2);
+            for (const line of frame.split('\n')) if (line.startsWith('data: ')) messages.push(JSON.parse(line.slice(6)));
+          }
+        }
+      }
+      try {
+        await collect(list=>list.length>0);
+        assert.equal(messages[0].method,'notifications/subscriptions/acknowledged');
+        assert.deepEqual(messages[0].params.notifications.taskIds,[selectedId]);
+        browser.send(JSON.stringify({type:'result',id:subscriptionFrame.id,epoch:subscriptionFrame.epoch,result:{value:42}}));
+        await collect(list=>list.some(m=>m.method==='notifications/tasks'&&m.params.status==='completed'));
+        assert.ok(messages.filter(m=>m.method==='notifications/tasks').every(m=>m.params.taskId===selectedId));
+        assert.ok(messages.every(m=>m.params?._meta?.['io.modelcontextprotocol/subscriptionId']!==undefined));
+      } finally {controller.abort();await reader.cancel().catch(()=>{});}
+      assert.equal(effects.get('subscription-held'),1);
+    }
     const interrupted = await evaluate('held');
     const interruptedId = interrupted.result?.task?.taskId;
     assert.ok(interruptedId, JSON.stringify(interrupted));
@@ -214,6 +270,7 @@ async function exercise(binary, faultPhase = null, permanent = false) {
     const list = await rpc('tasks/list', {});
     assert.deepEqual(new Map(list.result?.tasks.map(task => [task.taskId, task.status])),
       new Map([[taskId, 'completed'], [modernId, 'completed'],
+        ...(subscriptionTaskId ? [[subscriptionTaskId, 'completed']] : []),
         ...recoveredIds.map(id => [id, 'completed']), ...failedIds.map(id => [id, 'failed']),
         [interruptedId, 'failed']]), JSON.stringify(list));
     const recovered = await rpc('tasks/result', { taskId });
@@ -249,3 +306,9 @@ for (const phase of ['dispatched', 'completed']) {
 test('Rust task exposes an unknown outcome after bounded permanent receipt-write failure',
   { timeout: 20_000, skip: !process.env.BEZ_RUST_BIN },
   async () => exercise(process.env.BEZ_RUST_BIN, 'completed', true));
+
+test('modern task listen acknowledges first and delivers scoped terminal state',
+  { timeout: 20_000 }, async () => {
+    await exercise(undefined,null,false,true);
+    if (process.env.BEZ_RUST_BIN) await exercise(process.env.BEZ_RUST_BIN,null,false,true);
+  });
