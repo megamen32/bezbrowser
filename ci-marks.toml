@@ -1,0 +1,11 @@
+# Develop the Rust server; shipped Node remains until production and rollback acceptance.
+[[mark]]
+kind = "frozen"
+id = "node-server"
+paths = ["src/bridge.mjs", "src/browser.mjs", "src/cli.mjs", "src/mcp-http.mjs", "src/mcp-stdio.mjs", "src/mcp-subscriptions.mjs", "src/mcp-tasks-server.d.mts", "src/mcp-tasks-server.mjs", "src/mcp.mjs", "src/server.mjs", "src/tasks.mjs"]
+to = "rust-server/"
+size = "L"
+item = "rust-server-replaces-node"
+parent = "rust-server-replaces-node"
+by = "2027-01-31"
+text = "Retire the shipped Node server after Rust production acceptance and verified rollback. Shared SDK, extension and catalog are not retired."
